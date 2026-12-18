@@ -1,9 +1,12 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
+import type { InstallmentPlanType } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import type { CardMovement } from "./card-debt-delta.util";
 import { cardDebtDelta, netCardDebtDelta } from "./card-debt-delta.util";
+import type { FinancedPlan } from "./financed-principal.util";
 import { financedPrincipalForPeriod, remainingPrincipal } from "./financed-principal.util";
 import { formatInstallmentDescription, splitInstallment } from "./installment-billing.util";
 
@@ -20,7 +23,7 @@ const EXCLUDE_INSTALLMENTS = { not: "INSTALLMENT" as const };
 /** Default catch-up limit when env var is not set. */
 const DEFAULT_MAX_CATCH_UP_PERIODS = 12;
 
-interface CreditCardForGeneration {
+export interface CreditCardForGeneration {
 	id: string;
 	accountId: string;
 	cutDay: number;
@@ -31,15 +34,39 @@ interface CreditCardForGeneration {
 }
 
 /** Minimum shape of the statement preceding a period (drives the interest trigger). */
-interface PreviousStatement {
+export interface PreviousStatement {
 	periodEnd: Date;
 	paymentDueDate: Date | null;
 	noInterestPayment: Decimal;
 }
 
-interface Period {
+export interface Period {
 	periodStart: Date;
 	periodEnd: Date;
+}
+
+/** Installment plan as it stood at the cut (ACTIVE plans are the ones billed there). */
+export type PeriodPlan = FinancedPlan & { type: InstallmentPlanType; monthlyAmount: Decimal };
+
+/** Data a period's figures are computed from, as seen right before its cut is posted. */
+export interface PeriodInputs {
+	/** account.balance without any cut charge posted at or after this period's cut. */
+	currentBalance: Decimal | number;
+	/** Non-installment card movements dated inside the period. */
+	periodTransactions: Array<CardMovement & { date: Date }>;
+	/** Non-installment card movements dated after the cut (rolled back). */
+	laterTransactions: CardMovement[];
+	/** Plans purchased on or before the cut: ACTIVE, PAID_OFF or CANCELLED. */
+	plans: PeriodPlan[];
+}
+
+/** Frozen figures of a statement. */
+export interface PeriodFigures {
+	balance: Decimal;
+	minPayment: Decimal;
+	noInterestPayment: Decimal;
+	interestAmount: Decimal;
+	paymentDueDate: Date;
 }
 
 /**
@@ -182,14 +209,6 @@ export class StatementGenerationService {
 		const laterTransactions = await tx.transaction.findMany({
 			where: { OR: involvesCard, type: EXCLUDE_INSTALLMENTS, date: { gt: period.periodEnd } },
 		});
-		// Principal at the cut, before this period's interest (the INTEREST_CHARGE of a
-		// previous cut is dated on that cut, so it is carried here, never re-counted).
-		const statementBalance = new Decimal(account?.balance ?? 0)
-			.sub(netCardDebtDelta(laterTransactions, card.accountId))
-			.toDecimalPlaces(2);
-		const startingBalance = statementBalance.sub(
-			netCardDebtDelta(periodTransactions, card.accountId),
-		);
 
 		// Plans purchased on or before the cut. ACTIVE ones feed PNGI and billing; the
 		// others only matter for the financed principal of this period's ADB.
@@ -200,6 +219,96 @@ export class StatementGenerationService {
 			},
 			include: { transaction: true },
 		});
+		const activePlans = plans.filter((p) => p.status === "ACTIVE");
+
+		const figures = await this.computePeriodFigures(tx, card, period, previous, {
+			currentBalance: account?.balance ?? 0,
+			periodTransactions,
+			laterTransactions,
+			plans,
+		});
+		const interestTotal = figures.interestAmount;
+		const noInterestPayment = figures.noInterestPayment;
+
+		// Create the frozen statement
+		const statement = await tx.cardStatement.create({
+			data: {
+				creditCardId: card.id,
+				periodStart: period.periodStart,
+				periodEnd: period.periodEnd,
+				balance: figures.balance,
+				minPayment: figures.minPayment,
+				noInterestPayment,
+				interestAmount: interestTotal,
+				paymentDueDate: figures.paymentDueDate,
+				// Nothing owed (PNGI 0, e.g. saldo a favor) means the statement is settled
+				remainingBalance: noInterestPayment,
+				isPaid: noInterestPayment.lte(0),
+				isGenerated: true,
+			},
+		});
+
+		if (interestTotal.gt(0)) {
+			await this.postInterestCharge(
+				tx,
+				card.accountId,
+				statement.id,
+				period.periodEnd,
+				interestTotal,
+			);
+		}
+
+		// Link transactions to the generated statement
+		if (periodTransactions.length > 0) {
+			await tx.transaction.updateMany({
+				where: { id: { in: periodTransactions.map((t) => t.id) } },
+				data: { statementId: statement.id },
+			});
+		}
+
+		// Bill one installment per active plan, then advance it (currentMonth++, COMPLETED at the end)
+		for (const plan of activePlans) {
+			await this.billInstallment(tx, card.accountId, statement.id, period.periodEnd, plan);
+
+			const nextMonth = plan.currentMonth + 1;
+			if (nextMonth >= plan.totalMonths) {
+				await tx.installmentPlan.update({
+					where: { id: plan.id },
+					data: { currentMonth: nextMonth, status: "COMPLETED" },
+				});
+			} else {
+				await tx.installmentPlan.update({
+					where: { id: plan.id },
+					data: { currentMonth: nextMonth },
+				});
+			}
+		}
+
+		return statement;
+	}
+
+	/**
+	 * Computes the frozen figures of one period: balance rollback, average daily
+	 * balance without financed principal, conditional interest + IVA, PNGI, minimum
+	 * payment and due date. Writes nothing; shared by generation and the backfill so
+	 * both use exactly the same math.
+	 */
+	async computePeriodFigures(
+		tx: Prisma.TransactionClient,
+		card: CreditCardForGeneration,
+		period: Period,
+		previous: PreviousStatement | null,
+		inputs: PeriodInputs,
+	): Promise<PeriodFigures> {
+		const { periodTransactions, laterTransactions, plans } = inputs;
+		// Principal at the cut, before this period's interest (the INTEREST_CHARGE of a
+		// previous cut is dated on that cut, so it is carried here, never re-counted).
+		const statementBalance = new Decimal(inputs.currentBalance)
+			.sub(netCardDebtDelta(laterTransactions, card.accountId))
+			.toDecimalPlaces(2);
+		const startingBalance = statementBalance.sub(
+			netCardDebtDelta(periodTransactions, card.accountId),
+		);
 		const activePlans = plans.filter((p) => p.status === "ACTIVE");
 
 		// Financed installment principal does not accrue ordinary interest: remove it
@@ -276,75 +385,43 @@ export class StatementGenerationService {
 			card.paymentDueDays ?? 20,
 		);
 
-		// Create the frozen statement
-		const statement = await tx.cardStatement.create({
+		return {
+			balance: statementBalance.add(interestTotal).add(msciInterest).toDecimalPlaces(2),
+			minPayment,
+			noInterestPayment,
+			interestAmount: interestTotal,
+			paymentDueDate,
+		};
+	}
+
+	/**
+	 * Interest charge: creates a traceable Transaction linked to the statement and
+	 * increments the account balance (positive = debt). Bank charges (interest,
+	 * commissions) MUST be allowed to exceed the credit limit; this row is created
+	 * directly via tx (not TransactionsService.create), so it bypasses validateOverLimit.
+	 */
+	async postInterestCharge(
+		tx: Prisma.TransactionClient,
+		accountId: string,
+		statementId: string,
+		cutDate: Date,
+		amount: Decimal,
+	): Promise<void> {
+		await tx.transaction.create({
 			data: {
-				creditCardId: card.id,
-				periodStart: period.periodStart,
-				periodEnd: period.periodEnd,
-				balance: statementBalance.add(interestTotal).add(msciInterest).toDecimalPlaces(2),
-				minPayment,
-				noInterestPayment,
-				interestAmount: interestTotal,
-				paymentDueDate,
-				// Nothing owed (PNGI 0, e.g. saldo a favor) means the statement is settled
-				remainingBalance: noInterestPayment,
-				isPaid: noInterestPayment.lte(0),
-				isGenerated: true,
+				accountId,
+				type: "EXPENSE",
+				amount,
+				description: "Interest charge for period",
+				date: cutDate,
+				commissionType: "INTEREST_CHARGE",
+				statementId,
 			},
 		});
-
-		// Interest charge: create a traceable Transaction and increment account balance.
-		// Bank charges (interest, commissions) MUST be allowed to exceed the credit limit.
-		// This transaction is created directly via tx (not TransactionsService.create),
-		// so it bypasses validateOverLimit naturally.
-		if (interestTotal.gt(0)) {
-			await tx.transaction.create({
-				data: {
-					accountId: card.accountId,
-					type: "EXPENSE",
-					amount: interestTotal,
-					description: "Interest charge for period",
-					date: period.periodEnd,
-					commissionType: "INTEREST_CHARGE",
-					statementId: statement.id,
-				},
-			});
-
-			// Increment account balance (positive = debt, interest increases debt)
-			await tx.account.update({
-				where: { id: card.accountId },
-				data: { balance: { increment: interestTotal.toNumber() } },
-			});
-		}
-
-		// Link transactions to the generated statement
-		if (periodTransactions.length > 0) {
-			await tx.transaction.updateMany({
-				where: { id: { in: periodTransactions.map((t) => t.id) } },
-				data: { statementId: statement.id },
-			});
-		}
-
-		// Bill one installment per active plan, then advance it (currentMonth++, COMPLETED at the end)
-		for (const plan of activePlans) {
-			await this.billInstallment(tx, card.accountId, statement.id, period.periodEnd, plan);
-
-			const nextMonth = plan.currentMonth + 1;
-			if (nextMonth >= plan.totalMonths) {
-				await tx.installmentPlan.update({
-					where: { id: plan.id },
-					data: { currentMonth: nextMonth, status: "COMPLETED" },
-				});
-			} else {
-				await tx.installmentPlan.update({
-					where: { id: plan.id },
-					data: { currentMonth: nextMonth },
-				});
-			}
-		}
-
-		return statement;
+		await tx.account.update({
+			where: { id: accountId },
+			data: { balance: { increment: amount.toNumber() } },
+		});
 	}
 
 	/**

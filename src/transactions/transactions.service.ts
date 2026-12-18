@@ -29,7 +29,7 @@ const Decimal = Prisma.Decimal;
 type Decimal = Prisma.Decimal;
 
 /** A PAYMENT being applied to a credit card statement. */
-interface PaymentToApply {
+export interface PaymentToApply {
 	id: string;
 	date: Date;
 	amount: number;
@@ -717,8 +717,10 @@ export class TransactionsService {
 	 * Previous payments' stored breakdowns are subtracted first. Only up to the
 	 * PNGI still owed is applied; any excess only lowers the card balance (future
 	 * debt or saldo a favor). The breakdown is stored on the payment so it can be reversed.
+	 *
+	 * Public so the statement backfill re-applies payments with this same routine.
 	 */
-	private async applyPaymentToStatement(
+	async applyPaymentToStatement(
 		tx: Prisma.TransactionClient,
 		payment: PaymentToApply,
 	): Promise<Transaction | null> {
