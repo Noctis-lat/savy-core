@@ -8,8 +8,10 @@ import {
 	IsNumber,
 	IsOptional,
 	IsString,
+	Matches,
 	Max,
 	Min,
+	ValidateNested,
 } from "class-validator";
 
 enum CreditCardSortBy {
@@ -20,6 +22,62 @@ enum CreditCardSortBy {
 enum SortOrder {
 	asc = "asc",
 	desc = "desc",
+}
+
+const LOCAL_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Latest bank statement of a card that already carries debt (imported on create). */
+export class OpeningStatementDto {
+	@ApiProperty({ example: "2026-12-05", description: "Last cut date (YYYY-MM-DD, already over)" })
+	@Matches(LOCAL_DATE, { message: "cutDate must be YYYY-MM-DD" })
+	cutDate!: string;
+
+	@ApiProperty({ example: 12000, description: "Statement balance at the cut (saldo al corte)" })
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0)
+	statementBalance!: number;
+
+	@ApiProperty({ example: 11500, description: "Payment to avoid interest (PNGI)" })
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0)
+	noInterestPayment!: number;
+
+	@ApiProperty({ example: 600, description: "Minimum payment" })
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0)
+	minPayment!: number;
+
+	@ApiPropertyOptional({
+		example: "2026-12-26",
+		description:
+			"Payment due date (YYYY-MM-DD, after the cut and before the next cut). Defaults to the cut + the card's payment offset",
+	})
+	@IsOptional()
+	@Matches(LOCAL_DATE, { message: "paymentDueDate must be YYYY-MM-DD" })
+	paymentDueDate?: string;
+
+	@ApiPropertyOptional({
+		example: 5000,
+		default: 0,
+		description: "Amount already paid toward this statement since the cut",
+	})
+	@IsOptional()
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0)
+	paidAmount?: number;
+
+	@ApiPropertyOptional({
+		example: "2026-12-15",
+		description:
+			"When paidAmount was paid (YYYY-MM-DD, after the cut). When omitted, the payment is assumed to have been made on time.",
+	})
+	@IsOptional()
+	@Matches(LOCAL_DATE, { message: "paymentDate must be YYYY-MM-DD" })
+	paymentDate?: string;
 }
 
 export class CreateCreditCardDto {
@@ -69,6 +127,16 @@ export class CreateCreditCardDto {
 	@IsString()
 	@IsNotEmpty()
 	paymentAccountId?: string;
+
+	@ApiPropertyOptional({
+		type: () => OpeningStatementDto,
+		description:
+			"Latest bank statement, for a card that already carries debt. The account's balance stays the current balance (saldo actual).",
+	})
+	@IsOptional()
+	@ValidateNested()
+	@Type(() => OpeningStatementDto)
+	lastStatement?: OpeningStatementDto;
 }
 
 export class UpdateCreditCardDto {

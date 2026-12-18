@@ -6,6 +6,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { CreditCalculationService } from "./calculations/credit-calculation.service";
 import { calculatePaymentDueDays, nextCutDate } from "./calculations/payment-due-days.util";
 import { CreateCreditCardDto, UpdateCreditCardDto } from "./dto/credit-card.dto";
+import { importOpeningStatement } from "./opening-statement";
 
 const Decimal = Prisma.Decimal;
 
@@ -235,7 +236,31 @@ export class CreditCardsService {
 
 		// Entity-superior: the card takes its identity from the account once, then owns it.
 		// paymentDay is converted to the paymentDueDays offset and not persisted.
-		const card = await this.prisma.creditCard.create({
+		const timeZone = resolveTimeZone(account.profile?.timezone);
+		const { lastStatement } = dto;
+		const card = lastStatement
+			? await this.prisma.$transaction(async (tx) => {
+					const created = await this.createCard(tx, dto, account, timeZone);
+					await importOpeningStatement(
+						tx,
+						lastStatement,
+						{ card: created, account, timeZone },
+						this.calculationService,
+					);
+					return created;
+				})
+			: await this.createCard(this.prisma, dto, account, timeZone);
+
+		return this.toResponseDto(card, card.account, null);
+	}
+
+	private createCard(
+		tx: Prisma.TransactionClient,
+		dto: CreateCreditCardDto,
+		account: Pick<Account, "name" | "color" | "icon">,
+		timeZone: string,
+	) {
+		return tx.creditCard.create({
 			data: {
 				accountId: dto.accountId,
 				name: account.name,
@@ -243,18 +268,12 @@ export class CreditCardsService {
 				icon: account.icon,
 				creditLimit: dto.creditLimit,
 				cutDay: dto.cutDay,
-				paymentDueDays: calculatePaymentDueDays(
-					dto.cutDay,
-					dto.paymentDay,
-					resolveTimeZone(account.profile?.timezone),
-				),
+				paymentDueDays: calculatePaymentDueDays(dto.cutDay, dto.paymentDay, timeZone),
 				interestRate: dto.interestRate,
 				...(dto.paymentAccountId ? { paymentAccountId: dto.paymentAccountId } : {}),
 			},
 			include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 		});
-
-		return this.toResponseDto(card, card.account, null);
 	}
 
 	async update(
@@ -415,13 +434,16 @@ export class CreditCardsService {
 		accountId: string,
 		profileId: string,
 	): Promise<
-		Pick<Account, "id" | "type" | "name" | "color" | "icon"> & { profile?: { timezone: string } }
+		Pick<Account, "id" | "type" | "name" | "color" | "icon" | "createdAt"> & {
+			profile?: { timezone: string };
+		}
 	> {
 		const account = await this.prisma.account.findFirst({
 			where: { id: accountId, profileId },
 			select: {
 				id: true,
 				type: true,
+				createdAt: true,
 				name: true,
 				color: true,
 				icon: true,

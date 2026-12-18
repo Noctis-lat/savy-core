@@ -1,9 +1,15 @@
 import { ConfigService } from "@nestjs/config";
 import { Test } from "@nestjs/testing";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
+import type {
+	OpeningStatementContext,
+	OpeningStatementInput,
+} from "../credit-cards/opening-statement";
+import { importOpeningStatement } from "../credit-cards/opening-statement";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { TransactionsService } from "../transactions/transactions.service";
+import { netCardDebtDelta } from "./card-debt-delta.util";
 import { StatementBackfillService } from "./statement-backfill.service";
 import { StatementGenerationService } from "./statement-generation.service";
 
@@ -171,6 +177,12 @@ class FakeDb {
 				const row = byId(where);
 				this.tables[model] = this.tables[model].filter((r) => r !== row);
 				return row;
+			},
+			deleteMany: async ({ where }: { where: Obj }) => {
+				const kept = this.tables[model].filter((r) => !this.matches(model, r, where));
+				const count = this.tables[model].length - kept.length;
+				this.tables[model] = kept;
+				return { count };
 			},
 			aggregate: async ({ where, _sum }: { where: Obj; _sum: Obj }) => {
 				const rows = this.find(model, { where });
@@ -598,5 +610,185 @@ describe("StatementBackfillService (integration)", () => {
 
 		expect(summary.failures).toEqual([{ cardId: card.id, error: "boom" }]);
 		expect(summary.cards.map((c) => c.cardId)).toEqual([other.id]);
+	});
+});
+
+// ─── Card registered with debt: imported last statement ─────────────────
+
+describe("Opening statement import (integration)", () => {
+	const REGISTERED = new Date(2026, 11, 10, 10); // card created Dec 10, cut day 5
+	const ACCOUNT_CREATED = new Date(2026, 11, 10, 9);
+	const NEXT_CUT_READ = new Date(2027, 0, 6); // after the Jan 5 cut
+	let db: FakeDb;
+	let h: Harness;
+	let card: { id: string; accountId: string };
+
+	beforeEach(async () => {
+		db = new FakeDb();
+		card = seedCard(db, "card-i");
+		Object.assign(db.tables.creditCard[0], { cutDay: 5, createdAt: REGISTERED });
+		Object.assign(db.tables.account[0], { createdAt: ACCOUNT_CREATED });
+		// What AccountsService.create posts for a 15,000 current balance
+		db.expense(card.accountId, 15000, ACCOUNT_CREATED).description = "Opening balance";
+		h = await buildHarness(db);
+	});
+
+	const base: OpeningStatementInput = {
+		cutDate: "2026-12-05",
+		statementBalance: 12000,
+		noInterestPayment: 11500,
+		minPayment: 600,
+	};
+
+	function importStatement(input: Partial<OpeningStatementInput>): Promise<Row> {
+		const ctx = {
+			card: db.tables.creditCard[0],
+			account: db.tables.account[0],
+			timeZone: PROCESS_TZ,
+		} as unknown as OpeningStatementContext;
+		return inTx(db, (tx) =>
+			importOpeningStatement(tx, { ...base, ...input }, ctx, new CreditCalculationService()),
+		) as Promise<Row>;
+	}
+
+	const cardRows = () =>
+		db.tables.transaction.filter(
+			(t) => t.accountId === card.accountId || t.destinationAccountId === card.accountId,
+		) as unknown as Parameters<typeof netCardDebtDelta>[0];
+
+	it("keeps account.balance and redistributes the opening balance", async () => {
+		const imported = await importStatement({ paidAmount: 11500, paymentDate: "2026-12-08" });
+
+		expect(db.balance(card.accountId)).toBe("15000.00");
+		expect(netCardDebtDelta(cardRows(), card.accountId).toFixed(2)).toBe("15000.00");
+		expect(db.tables.transaction.map((t) => [t.type, Number(t.amount), t.description])).toEqual([
+			["EXPENSE", 12000, "Balance at last cut"],
+			["INCOME", 11500, "Payment registered at card import"],
+			["EXPENSE", 14500, "Purchases since last cut (imported)"],
+		]);
+		expect(db.tables.transaction[0].statementId).toBe(imported.id);
+		expect(imported).toMatchObject({ isImported: true, isPaid: true, interestAmount: 0 });
+		expect(imported.periodStart).toEqual(new Date(2026, 10, 6));
+		expect(imported.periodEnd).toEqual(new Date(2026, 11, 5, 23, 59, 59, 999));
+	});
+
+	it("PNGI paid on time: first generated statement has no interest and is estimated", async () => {
+		const imported = await importStatement({ paidAmount: 11500, paymentDate: "2026-12-08" });
+		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
+
+		const next = db.tables.cardStatement[1];
+		expect(next.periodStart).toEqual(new Date((imported.periodEnd as Date).getTime() + 1));
+		expect(next.isEstimated).toBe(true);
+		expect(new Decimal(next.interestAmount as Decimal).toFixed(2)).toBe("0.00");
+		expect(new Decimal(next.balance as Decimal).toFixed(2)).toBe("15000.00");
+	});
+
+	it("partial payment: interest on the first statement walks from the imported balance", async () => {
+		await importStatement({ paidAmount: 5000, paymentDate: "2026-12-08" });
+		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
+
+		const next = db.tables.cardStatement[1];
+		// Dec 6-7 × 12,000 + Dec 8-9 × 7,000 + Dec 10 - Jan 5 (27 days) × 15,000 = 443,000
+		// × 0.36 / 360 = 443.00 pre-IVA; × 1.16 = 513.88
+		expect(new Decimal(next.interestAmount as Decimal).toFixed(2)).toBe("513.88");
+		expect(next.isEstimated).toBe(true);
+	});
+
+	it("PNGI 0 is settled", async () => {
+		const imported = await importStatement({
+			statementBalance: 0,
+			noInterestPayment: 0,
+			minPayment: 0,
+		});
+		expect(imported).toMatchObject({ isPaid: true });
+		expect(Number(imported.remainingBalance)).toBe(0);
+		expect(db.balance(card.accountId)).toBe("15000.00");
+	});
+
+	it.each([
+		[{ cutDate: "2026-12-04" }, "cut day"],
+		[{ cutDate: "2026-12-10" }, "past date"],
+		[{ cutDate: "2026-11-05" }, "most recent cut"],
+		[{ noInterestPayment: 12500 }, "noInterestPayment cannot exceed"],
+		[{ minPayment: 12000 }, "minPayment cannot exceed"],
+		[{ statementBalance: 0, noInterestPayment: 0, minPayment: 10 }, "minPayment must be 0"],
+		[{ paymentDueDate: "2027-01-05" }, "before the next cut"],
+	])("rejects %j", async (input, message) => {
+		await expect(importStatement(input)).rejects.toThrow(message);
+		expect(db.tables.cardStatement).toHaveLength(0);
+	});
+
+	it("without paymentDate, a card registered after the due date still paid on time", async () => {
+		await importStatement({ paidAmount: 11500, paymentDueDate: "2026-12-08" });
+		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
+
+		const payment = db.tables.transaction.find((t) => t.type === "INCOME") as Row;
+		expect(payment.date).toEqual(new Date(2026, 11, 8, 12));
+		expect(new Decimal(db.tables.cardStatement[1].interestAmount as Decimal).toFixed(2)).toBe(
+			"0.00",
+		);
+	});
+
+	it("debt below statementBalance − paidAmount is extra credit to the statement", async () => {
+		const imported = await importStatement({ statementBalance: 16000, noInterestPayment: 15500 });
+
+		expect(Number(imported.paidAmount)).toBe(1000);
+		expect(Number(imported.remainingBalance)).toBe(14500);
+		expect(imported.isPaid).toBe(false);
+		expect(db.tables.transaction.map((t) => [t.type, Number(t.amount), t.description])).toEqual([
+			["EXPENSE", 16000, "Balance at last cut"],
+			["INCOME", 1000, "Payment registered at card import"],
+		]);
+		expect(db.balance(card.accountId)).toBe("15000.00");
+	});
+
+	it("extra credit above the PNGI caps paidAmount and keeps the full row", async () => {
+		const imported = await importStatement({
+			statementBalance: 16000,
+			noInterestPayment: 500,
+			minPayment: 100,
+			paidAmount: 200,
+		});
+
+		expect(imported).toMatchObject({ isPaid: true });
+		expect(Number(imported.paidAmount)).toBe(500);
+		expect(Number(imported.remainingBalance)).toBe(0);
+		const credit = db.tables.transaction.filter((t) => t.type === "INCOME");
+		expect(credit.map((t) => Number(t.amount))).toEqual([1000]); // 200 paid + 800 extra credit
+		expect(netCardDebtDelta(cardRows(), card.accountId).toFixed(2)).toBe("15000.00");
+	});
+
+	it("rejects an account with movements on or before the cut", async () => {
+		db.expense(card.accountId, 100, new Date(2026, 11, 1));
+		await expect(importStatement({})).rejects.toThrow("movements on or before the cut");
+	});
+
+	it("without an import, the first statement after an opening balance is estimated", async () => {
+		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
+
+		const [first] = db.tables.cardStatement;
+		expect(first.isEstimated).toBe(true);
+		expect(new Decimal(first.interestAmount as Decimal).toFixed(2)).toBe("0.00");
+	});
+
+	it("backfill keeps the imported statement and recomputes nothing else", async () => {
+		await importStatement({ paidAmount: 5000, paymentDate: "2026-12-08" });
+		const payment = db.payment(card.accountId, 1000, new Date(2026, 11, 20));
+		await inTx(db, (tx) =>
+			h.transactions.applyPaymentToStatement(tx, {
+				id: payment.id,
+				date: payment.date as Date,
+				amount: 1000,
+				destinationAccountId: card.accountId,
+			}),
+		);
+		expect(Number(db.tables.cardStatement[0].paidAmount)).toBe(6000);
+		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
+		const expected = view(db);
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(expected);
 	});
 });

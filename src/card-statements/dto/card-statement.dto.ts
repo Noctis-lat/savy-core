@@ -93,6 +93,19 @@ export class CardStatementResponseDto {
 	})
 	isGenerated?: boolean;
 
+	@ApiProperty({
+		example: false,
+		description: "Imported from the user's last bank statement when the card was registered",
+	})
+	isImported!: boolean;
+
+	@ApiProperty({
+		example: false,
+		description:
+			"Interest is approximate: the period starts before the card was registered, so daily balances before registration are estimated",
+	})
+	isEstimated!: boolean;
+
 	@ApiPropertyOptional({
 		example: "2026-10-15T12:00:00.000Z",
 		description: "Last update timestamp",

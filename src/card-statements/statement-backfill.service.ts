@@ -175,6 +175,11 @@ export class StatementBackfillService {
 		let interestDelta = new Decimal(0);
 		let previous: PreviousStatement | null = null;
 		for (const statement of before) {
+			if (statement.isImported) {
+				await this.resetImportedPaidAmount(tx, statement);
+				previous = statement;
+				continue;
+			}
 			// Generation treats the first period after skipped catch-up periods (a gap
 			// before this statement) as a first statement: no interest trigger.
 			const consecutive =
@@ -329,6 +334,7 @@ export class StatementBackfillService {
 		const pngi = figures.noInterestPayment;
 		await tx.cardStatement.update({
 			where: { id: statement.id },
+			// isEstimated is not recomputed: pre-existing statements keep their stored flag
 			data: {
 				balance: figures.balance,
 				minPayment: figures.minPayment,
@@ -383,6 +389,40 @@ export class StatementBackfillService {
 			if (plan.createdAt > statement.createdAt) return [];
 			if (plan.status === "PAID_OFF" || plan.status === "CANCELLED") return [asOfCut];
 			return asOfCut.currentMonth < plan.totalMonths ? [{ ...asOfCut, status: "PAID_OFF" }] : [];
+		});
+	}
+
+	/**
+	 * Imported statements keep their bank figures. Their paidAmount is the amount paid
+	 * before registration plus the PAYMENTs applied since; only the latter are
+	 * re-applied by reapplyPayments, so reset it to the imported part first.
+	 */
+	private async resetImportedPaidAmount(
+		tx: Prisma.TransactionClient,
+		statement: CardStatement,
+	): Promise<void> {
+		const applied = await tx.transaction.aggregate({
+			where: { appliedStatementId: statement.id },
+			_sum: {
+				appliedCommissions: true,
+				appliedInterest: true,
+				appliedPrincipal: true,
+				appliedInstallments: true,
+			},
+		});
+		const total = Object.values(applied._sum).reduce<Decimal>(
+			(sum, value) => sum.add(value ?? 0),
+			new Decimal(0),
+		);
+		const paid = Decimal.max(new Decimal(statement.paidAmount).sub(total), 0);
+		const pngi = new Decimal(statement.noInterestPayment);
+		await tx.cardStatement.update({
+			where: { id: statement.id },
+			data: {
+				paidAmount: paid,
+				remainingBalance: Decimal.max(pngi.sub(paid), 0),
+				isPaid: paid.gte(pngi),
+			},
 		});
 	}
 

@@ -379,6 +379,11 @@ model CardStatement {
   isGenerated      Boolean   @default(false) @map("is_generated")
   updatedAt        DateTime? @updatedAt @map("updated_at")
 
+  // Imported from the user's last bank statement at card registration (figures are frozen)
+  isImported       Boolean   @default(false) @map("is_imported")
+  // Interest approximated: daily balances before the card's registration are not exact
+  isEstimated      Boolean   @default(false) @map("is_estimated")
+
   // Soft delete (anulado/cancelado)
   isActive          Boolean   @default(true) @map("is_active")
 

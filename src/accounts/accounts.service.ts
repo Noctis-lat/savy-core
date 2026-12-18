@@ -15,6 +15,7 @@ import type {
 } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import type { AccountsInfoDto, CreateAccountDto, UpdateAccountDto } from "./dto/account.dto";
+import { OPENING_BALANCE_DESCRIPTION } from "./opening-balance.util";
 
 /** Aggregate filters applied to all active accounts (ignores page/type/bankId filters). */
 const INFO_WHERE = (profileId: string): Prisma.AccountWhereInput => ({
@@ -195,7 +196,7 @@ export class AccountsService {
 					accountId: account.id,
 					type: openingType,
 					amount: Math.abs(initialBalance),
-					description: "Opening balance",
+					description: OPENING_BALANCE_DESCRIPTION,
 					date: account.createdAt,
 				},
 			});

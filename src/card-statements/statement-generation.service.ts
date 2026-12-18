@@ -1,5 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
+import { isOpeningBalanceRow } from "../accounts/opening-balance.util";
 import type { LocalDate } from "../common/utils/timezone.util";
 import {
 	addLocalDays,
@@ -57,6 +58,8 @@ export interface PreviousStatement {
 	periodEnd: Date;
 	paymentDueDate: Date | null;
 	noInterestPayment: Decimal;
+	/** Imported from the user's bank statement at card registration. */
+	isImported?: boolean;
 }
 
 export interface Period {
@@ -233,7 +236,7 @@ export class StatementGenerationService {
 		// to get the opening balance for the average daily balance walk.
 		const account = await tx.account.findFirst({
 			where: { id: card.accountId },
-			select: { balance: true },
+			select: { balance: true, createdAt: true },
 		});
 		const laterTransactions = await tx.transaction.findMany({
 			where: { OR: involvesCard, type: EXCLUDE_INSTALLMENTS, date: { gt: period.periodEnd } },
@@ -258,6 +261,7 @@ export class StatementGenerationService {
 		});
 		const interestTotal = figures.interestAmount;
 		const noInterestPayment = figures.noInterestPayment;
+		const isEstimated = await this.isEstimatedPeriod(tx, card, period, previous, account);
 
 		// Create the frozen statement
 		const statement = await tx.cardStatement.create({
@@ -274,6 +278,7 @@ export class StatementGenerationService {
 				remainingBalance: noInterestPayment,
 				isPaid: noInterestPayment.lte(0),
 				isGenerated: true,
+				isEstimated,
 			},
 		});
 
@@ -515,6 +520,34 @@ export class StatementGenerationService {
 				data: { balance: { increment: interest.toNumber() } },
 			});
 		}
+	}
+
+	/**
+	 * A period that starts before the card's registration has approximate daily
+	 * balances: the debt carried in at registration (an imported statement's purchases
+	 * since the cut, or the account's opening balance) is lumped on a single date.
+	 */
+	private async isEstimatedPeriod(
+		tx: Prisma.TransactionClient,
+		card: CreditCardForGeneration,
+		period: Period,
+		previous: PreviousStatement | null,
+		account: { createdAt?: Date } | null,
+	): Promise<boolean> {
+		if (period.periodStart >= card.createdAt) {
+			return false;
+		}
+		if (previous) {
+			return previous.isImported === true;
+		}
+		const createdAt = account?.createdAt;
+		if (!createdAt) {
+			return false;
+		}
+		const unlinked = await tx.transaction.findMany({
+			where: { accountId: card.accountId, statementId: null, date: { lte: period.periodEnd } },
+		});
+		return unlinked.some((t) => isOpeningBalanceRow(t, { id: card.accountId, createdAt }));
 	}
 
 	/** Transactions that move this card's debt (see cardDebtDelta for the signs). */
