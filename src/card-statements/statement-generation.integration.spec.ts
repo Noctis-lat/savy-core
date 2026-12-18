@@ -144,6 +144,48 @@ class FakeStore {
 		return t;
 	}
 
+	/** Adds any movement; `debtDelta` is its expected effect on the card debt. */
+	addMovement(
+		type: FakeTransaction["type"],
+		accountId: string,
+		destinationAccountId: string | null,
+		amount: number,
+		date: Date,
+		debtDelta: number,
+	): FakeTransaction {
+		const t: FakeTransaction = {
+			id: this.nextId("tx"),
+			accountId,
+			destinationAccountId,
+			type,
+			amount: new Decimal(amount),
+			date,
+			statementId: null,
+			commissionType: null,
+		};
+		this.transactions.push(t);
+		this.accountBalance = this.accountBalance.add(debtDelta);
+		return t;
+	}
+
+	/** Seeds an unpaid statement ending on `periodEnd` so the next period charges interest. */
+	seedUnpaidStatement(periodStart: Date, periodEnd: Date): void {
+		this.statements.push({
+			id: this.nextId("stmt"),
+			creditCardId: CARD_ID,
+			periodStart,
+			periodEnd,
+			balance: this.accountBalance,
+			minPayment: new Decimal(0),
+			noInterestPayment: new Decimal(1000),
+			interestAmount: new Decimal(0),
+			paymentDueDate: null,
+			paidAmount: new Decimal(0),
+			isPaid: false,
+			isGenerated: true,
+		});
+	}
+
 	addPlan(
 		transactionId: string,
 		plan: Pick<FakePlan, "type" | "totalMonths" | "monthlyAmount" | "interestRate">,
@@ -283,13 +325,13 @@ class FakeStore {
 
 // ─── Harness ────────────────────────────────────────────────────────────
 
-async function buildHarness(store: FakeStore, cutDay = 15) {
+async function buildHarness(store: FakeStore, cutDay = 15, rate = "0.36", creditLimit = 20000) {
 	const card = {
 		id: CARD_ID,
 		accountId: CARD_ACCOUNT_ID,
 		cutDay,
-		interestRate: new Decimal("0.36"),
-		creditLimit: new Decimal(20000),
+		interestRate: new Decimal(rate),
+		creditLimit: new Decimal(creditLimit),
 		paymentDueDays: 20,
 	};
 	const prisma = {
@@ -399,13 +441,14 @@ describe("Statement generation lifecycle (integration)", () => {
 		const s2 = store.statements[1];
 		expect(s2.periodStart).toEqual(new Date(2026, 9, 16));
 
-		// Balance at cut = 3500 + 400 - 1000
-		expect(s2.balance.toFixed(2)).toBe("2900.00");
+		// Principal at cut = 3500 + 400 - 1000 = 2900; balance includes the period interest
+		expect(s2.balance.toFixed(2)).toBe("3014.72");
 		// Daily balances (31 days): 9 × 3900 (Oct 16-24) + 22 × 2900 (Oct 25 - Nov 15) = 98,900
 		// ADB × (0.36 / 360) × 31 = 98.90 pre-IVA; × 1.16 = 114.724 → 114.72
 		expect(s2.interestAmount.toFixed(2)).toBe("114.72");
-		expect(s2.noInterestPayment.toFixed(2)).toBe("2900.00");
-		// (a) = 1.5% × 2900 + 114.724 = 158.22 < (b) = 250
+		// PNGI = 2900 principal + 114.72 interest
+		expect(s2.noInterestPayment.toFixed(2)).toBe("3014.72");
+		// (a) = 1.5% × 2900 + 114.72 = 158.22 < (b) = 250
 		expect(s2.minPayment.toFixed(2)).toBe("250.00");
 		// Nov 15 + 20 days = Sat Dec 5 → next business day Mon Dec 7
 		expect(s2.paymentDueDate).toEqual(new Date(2026, 11, 7));
@@ -459,10 +502,12 @@ describe("Statement generation lifecycle (integration)", () => {
 
 		// Each period is frozen at its own cut, not at today's balance
 		expect(p1.balance.toFixed(2)).toBe("1200.00");
-		// p2: 1200 (p1) + 800 expense = 2000. Interest is charged after freeze, not included.
-		expect(p2.balance.toFixed(2)).toBe("2000.00");
-		// p3: 2000 + 57.07 interest from p2 (materialized as transaction, incremented account balance)
-		expect(p3.balance.toFixed(2)).toBe("2057.07");
+		// p2: 1200 (p1) + 800 expense = 2000 principal + 57.07 period interest
+		expect(p2.balance.toFixed(2)).toBe("2057.07");
+		// p3: carries p2 exactly once (its INTEREST_CHARGE is dated on the p2 cut) + 71.59
+		expect(p3.balance.toFixed(2)).toBe("2128.66");
+		expect(p3.noInterestPayment.toFixed(2)).toBe("2128.66");
+		expect(store.accountBalance.toFixed(2)).toBe("2128.66");
 
 		// Previous statement carried nothing to pay → no interest on period 1
 		expect(p1.interestAmount.toFixed(2)).toBe("0.00");
@@ -501,13 +546,71 @@ describe("Statement generation lifecycle (integration)", () => {
 		await generateAt(service, new Date(2026, 9, 16));
 
 		const s = latest(store);
-		// Full purchase consumed the card immediately
-		expect(s.balance.toFixed(2)).toBe("6000.00");
+		// Full purchase + the MSCI interest share billed at this cut
+		expect(s.balance.toFixed(2)).toBe("6060.00");
 		// PNGI = 6000 - 6000 (remaining principal) + 560 (current mensualidad)
 		expect(s.noInterestPayment.toFixed(2)).toBe("560.00");
 		// Plan advanced one month
 		expect(store.plans[0].currentMonth).toBe(1);
 		expect(store.plans[0].status).toBe("ACTIVE");
+	});
+});
+
+// ─── Statement math against a real bank statement ───────────────────────
+
+describe("Statement math (integration)", () => {
+	const seedStart = new Date(2026, 7, 16);
+	const seedEnd = new Date(2026, 8, 15, 23, 59, 59, 999);
+
+	// Period Sep 16 – Oct 15 (30 days). Day convention: day 1 = Sep 16, a movement
+	// applies on its own day, so day 10 = Sep 25 and day 20 = Oct 5.
+	it("reference scenario: interest is part of balance, PNGI and minimum payment", async () => {
+		const store = new FakeStore(new Decimal(10000));
+		store.seedUnpaidStatement(seedStart, seedEnd);
+		store.addPayment(4000, new Date(2026, 8, 25)); // day 10
+		store.addExpense(2000, new Date(2026, 9, 5)); // day 20
+		const { service } = await buildHarness(store, 15, "0.60", 30000);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		const s = latest(store);
+		// ADB = (9 × 10000 + 10 × 6000 + 11 × 8000) / 30 = 7933.33 → 396.67 + IVA = 460.13
+		expect(s.interestAmount.toFixed(2)).toBe("460.13");
+		// Principal at cut 8000 + interest
+		expect(s.balance.toFixed(2)).toBe("8460.13");
+		expect(s.noInterestPayment.toFixed(2)).toBe("8460.13");
+		// max(1.5% × 8000 + 460.13, 1.25% × 30000 = 375)
+		expect(s.minPayment.toFixed(2)).toBe("580.13");
+		expect(store.accountBalance.toFixed(2)).toBe("8460.13");
+	});
+
+	it("counts cash advances and refunds when reconstructing the opening balance", async () => {
+		const store = new FakeStore(new Decimal(0));
+		store.seedUnpaidStatement(seedStart, seedEnd);
+		// Cash advance out of the card to the debit account on day 10
+		store.addMovement(
+			"TRANSFER",
+			CARD_ACCOUNT_ID,
+			DEBIT_ACCOUNT_ID,
+			1000,
+			new Date(2026, 8, 25),
+			1000,
+		);
+		// Refund on day 20
+		store.addMovement("INCOME", CARD_ACCOUNT_ID, null, 500, new Date(2026, 9, 5), -500);
+		// Refund after the cut: rolled back, not part of this statement
+		store.addMovement("INCOME", CARD_ACCOUNT_ID, null, 200, new Date(2026, 9, 20), -200);
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		const s = latest(store);
+		// Opening 0: ADB = (9 × 0 + 10 × 1000 + 11 × 500) / 30 = 516.67
+		// 516.67 × 0.001 × 30 = 15.50 × 1.16 = 17.98
+		expect(s.interestAmount.toFixed(2)).toBe("17.98");
+		expect(s.balance.toFixed(2)).toBe("517.98");
+		// Cash advance, in-period refund and the INTEREST_CHARGE are linked; the later refund is not
+		expect(store.transactions.filter((t) => t.statementId === s.id)).toHaveLength(3);
 	});
 });
 
@@ -709,8 +812,8 @@ describe("Installment transactions billed at each cut (integration)", () => {
 		const s1 = latest(store);
 		// Interest component is new debt charged at the cut
 		expect(store.accountBalance.toFixed(2)).toBe("6060.00");
-		// Frozen balance excludes cut-time charges (same as INTEREST_CHARGE)
-		expect(s1.balance.toFixed(2)).toBe("6000.00");
+		// Frozen balance includes cut-time charges (same as INTEREST_CHARGE)
+		expect(s1.balance.toFixed(2)).toBe("6060.00");
 		expect(s1.noInterestPayment.toFixed(2)).toBe("560.00");
 		const [row1] = installmentRows(store);
 		expect(row1.amount.toString()).toBe("560");
@@ -721,8 +824,8 @@ describe("Installment transactions billed at each cut (integration)", () => {
 
 		await generateAt(service, new Date(2026, 10, 16));
 		const s2 = latest(store);
-		// 6060 - 560 paid: the carried interest is now part of the opening balance
-		expect(s2.balance.toFixed(2)).toBe("5500.00");
+		// 6060 - 560 paid = 5500 principal (carried interest included) + 60 MSCI interest of cut 2
+		expect(s2.balance.toFixed(2)).toBe("5560.00");
 		// PNGI = 5500 - 5500 remaining principal + 560 → no double counted interest
 		expect(s2.noInterestPayment.toFixed(2)).toBe("560.00");
 		expect(s2.interestAmount.toFixed(2)).toBe("0.00");

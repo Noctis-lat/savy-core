@@ -3,6 +3,7 @@ import { ConfigService } from "@nestjs/config";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { cardDebtDelta, netCardDebtDelta } from "./card-debt-delta.util";
 import { formatInstallmentDescription, splitInstallment } from "./installment-billing.util";
 
 type Decimal = Prisma.Decimal;
@@ -133,11 +134,9 @@ export class StatementGenerationService {
 			return existing;
 		}
 
-		// Transactions that move this card's debt: its own charges and payments received.
-		const involvesCard = [
-			{ accountId: card.accountId },
-			{ destinationAccountId: card.accountId, type: "PAYMENT" as const },
-		];
+		// Transactions that move this card's debt: any movement out of the card and any
+		// payment/transfer received (see cardDebtDelta for the signs).
+		const involvesCard = [{ accountId: card.accountId }, { destinationAccountId: card.accountId }];
 
 		// Unlinked transactions inside the period
 		const periodTransactions = await tx.transaction.findMany({
@@ -159,18 +158,20 @@ export class StatementGenerationService {
 		const laterTransactions = await tx.transaction.findMany({
 			where: { OR: involvesCard, type: EXCLUDE_INSTALLMENTS, date: { gt: period.periodEnd } },
 		});
+		// Principal at the cut, before this period's interest (the INTEREST_CHARGE of a
+		// previous cut is dated on that cut, so it is carried here, never re-counted).
 		const statementBalance = new Decimal(account?.balance ?? 0)
-			.sub(this.netDebtEffect(laterTransactions, card.accountId))
+			.sub(netCardDebtDelta(laterTransactions, card.accountId))
 			.toDecimalPlaces(2);
 		const startingBalance = statementBalance.sub(
-			this.netDebtEffect(periodTransactions, card.accountId),
+			netCardDebtDelta(periodTransactions, card.accountId),
 		);
 
 		// Calculate totals via the pure calculation engine
 		const avgDailyBalance = this.calculationService.calculateAverageDailyBalance(
 			period.periodStart,
 			period.periodEnd,
-			periodTransactions.map((t) => ({ date: t.date, type: t.type, amount: t.amount })),
+			periodTransactions.map((t) => ({ date: t.date, delta: cardDebtDelta(t, card.accountId) })),
 			startingBalance,
 		);
 
@@ -195,27 +196,48 @@ export class StatementGenerationService {
 			include: { transaction: true },
 		});
 
-		const pngi = this.calculationService.calculatePngi({
-			totalSaldoDeudor: statementBalance,
-			installmentPlans: activePlans.map((p) => ({
-				type: p.type,
-				// Remaining principal; monthlyAmount would wrongly include MSCI interest
-				remainingBalance: new Decimal(p.transaction.amount)
-					.mul(p.totalMonths - p.currentMonth)
-					.div(p.totalMonths),
-				currentMensualidad: p.monthlyAmount,
-				status: p.status,
-			})),
-		});
+		const planInputs = activePlans.map((p) => ({
+			type: p.type,
+			// Remaining principal; monthlyAmount would wrongly include MSCI interest
+			remainingBalance: new Decimal(p.transaction.amount)
+				.mul(p.totalMonths - p.currentMonth)
+				.div(p.totalMonths),
+			currentMensualidad: p.monthlyAmount,
+			status: p.status,
+		}));
 
-		// A saldo a favor (negative balance) owes nothing
-		const noInterestPayment = Decimal.max(pngi, 0).toDecimalPlaces(2);
+		// PNGI = revolving principal + interest + mensualidades, floored at 0. The MSCI
+		// interest share is already inside currentMensualidad.
+		const noInterestPayment = this.calculationService
+			.calculatePngi({
+				totalSaldoDeudor: statementBalance,
+				periodInterest: interestTotal,
+				installmentPlans: planInputs,
+			})
+			.toDecimalPlaces(2);
 		const minPayment = this.calculationService.calculateMinimumPayment({
-			revolvingBalance: Decimal.max(pngi, 0),
+			revolvingPrincipal: this.calculationService.calculateRevolvingPrincipal(
+				statementBalance,
+				planInputs,
+			),
 			periodInterest: interestTotal,
 			creditLimit: card.creditLimit,
-			statementBalance: Decimal.max(statementBalance, 0),
 		});
+
+		// Cut-time charges are part of this statement's balance: period interest (posted
+		// below as INTEREST_CHARGE) and the MSCI interest share billed in billInstallment.
+		const msciInterest = activePlans.reduce(
+			(sum, p) =>
+				sum.add(
+					splitInstallment({
+						type: p.type,
+						monthlyAmount: p.monthlyAmount,
+						purchaseAmount: p.transaction.amount,
+						totalMonths: p.totalMonths,
+					}).interest,
+				),
+			new Decimal(0),
+		);
 
 		const paymentDueDate = this.calculationService.calculatePaymentDueDate(
 			period.periodEnd,
@@ -228,7 +250,7 @@ export class StatementGenerationService {
 				creditCardId: card.id,
 				periodStart: period.periodStart,
 				periodEnd: period.periodEnd,
-				balance: statementBalance,
+				balance: statementBalance.add(interestTotal).add(msciInterest).toDecimalPlaces(2),
 				minPayment,
 				noInterestPayment,
 				interestAmount: interestTotal,
@@ -300,12 +322,10 @@ export class StatementGenerationService {
 	 * account.balance). For MSCI, the interest component of the mensualidad is new
 	 * debt and is added to account.balance here.
 	 *
-	 * Frozen balance choice: like INTEREST_CHARGE, this interest is charged AFTER the
-	 * statement balance is frozen, so it is NOT part of this statement's `balance`.
-	 * It is still billed in this statement through PNGI (currentMensualidad includes
-	 * it) and it carries into the next period's opening balance. Including it in the
-	 * frozen balance as well would count it twice in PNGI
-	 * (saldo − remaining principal + mensualidad).
+	 * Frozen balance choice: like INTEREST_CHARGE, this interest is part of this
+	 * statement's `balance` (added in generatePeriod), but NOT of the principal used
+	 * for PNGI, which already bills it through currentMensualidad. It carries into the
+	 * next period's opening balance via account.balance.
 	 */
 	private async billInstallment(
 		tx: Prisma.TransactionClient,
@@ -363,30 +383,6 @@ export class StatementGenerationService {
 			return false;
 		}
 		return new Decimal(previous.paidAmount).lt(new Decimal(previous.noInterestPayment));
-	}
-
-	/**
-	 * Net effect of transactions on the card's debt (positive balance = debt):
-	 * charges on the card add debt, payments received reduce it.
-	 */
-	private netDebtEffect(
-		transactions: Array<{
-			type: string;
-			amount: Decimal;
-			accountId: string;
-			destinationAccountId: string | null;
-		}>,
-		cardAccountId: string,
-	): Decimal {
-		return transactions.reduce((sum, t) => {
-			if (t.type === "EXPENSE" && t.accountId === cardAccountId) {
-				return sum.add(t.amount);
-			}
-			if (t.type === "PAYMENT" && t.destinationAccountId === cardAccountId) {
-				return sum.sub(t.amount);
-			}
-			return sum;
-		}, new Decimal(0));
 	}
 
 	// ─── Period computation helpers (extracted in T-029) ───

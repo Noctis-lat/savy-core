@@ -30,6 +30,7 @@ describe("StatementGenerationService", () => {
 		calculateAverageDailyBalance: jest.Mock;
 		calculateInterest: jest.Mock;
 		calculatePngi: jest.Mock;
+		calculateRevolvingPrincipal: jest.Mock;
 		calculateMinimumPayment: jest.Mock;
 		calculatePaymentDueDate: jest.Mock;
 	};
@@ -44,6 +45,7 @@ describe("StatementGenerationService", () => {
 				total: new Decimal(116),
 			}),
 			calculatePngi: jest.fn().mockReturnValue(new Decimal(1000)),
+			calculateRevolvingPrincipal: jest.fn().mockReturnValue(new Decimal(1000)),
 			calculateMinimumPayment: jest.fn().mockReturnValue(new Decimal(250)),
 			calculatePaymentDueDate: jest.fn().mockReturnValue(new Date(2026, 10, 4)),
 		};

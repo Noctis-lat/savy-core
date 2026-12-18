@@ -37,21 +37,27 @@ interface InterestResult {
 }
 
 interface MinimumPaymentInput {
-	revolvingBalance: Decimal;
+	/** Statement principal outside active installment plans (may be negative). */
+	revolvingPrincipal: Decimal;
+	/** Period interest, IVA included. */
 	periodInterest: Decimal;
 	creditLimit: Decimal;
-	statementBalance: Decimal;
+}
+
+interface InstallmentPlanInput {
+	type: "MSI" | "MSCI";
+	remainingBalance: Decimal;
+	currentMensualidad: Decimal;
+	// Only ACTIVE plans count; COMPLETED, CANCELLED and PAID_OFF are ignored
+	status: InstallmentPlanStatus;
 }
 
 interface PngiInput {
+	/** Principal owed at the cut, before this period's interest. */
 	totalSaldoDeudor: Decimal;
-	installmentPlans: Array<{
-		type: "MSI" | "MSCI";
-		remainingBalance: Decimal;
-		currentMensualidad: Decimal;
-		// Only ACTIVE plans count; COMPLETED, CANCELLED and PAID_OFF are ignored
-		status: InstallmentPlanStatus;
-	}>;
+	/** Period interest, IVA included. */
+	periodInterest: Decimal;
+	installmentPlans: InstallmentPlanInput[];
 }
 
 interface WaterfallInput {
@@ -77,16 +83,17 @@ export class CreditCalculationService {
 	/**
 	 * Calculates the average daily balance over a statement period.
 	 *
-	 * For each day in the period, the running balance is tracked. EXPENSE increases
-	 * the balance, PAYMENT decreases it. Negative balances (saldo a favor) are
-	 * clamped to 0 for interest calculation purposes.
+	 * For each day in the period, the running balance is tracked by applying each
+	 * movement's signed debt delta (positive = more debt) on its own day, before
+	 * that day's balance is counted. Negative balances (saldo a favor) are clamped
+	 * to 0 for interest calculation purposes.
 	 *
 	 * @returns The average daily balance as a Decimal.
 	 */
 	calculateAverageDailyBalance(
 		periodStart: Date,
 		periodEnd: Date,
-		transactions: Array<{ date: Date; type: string; amount: Decimal }>,
+		movements: Array<{ date: Date; delta: Decimal }>,
 		startingBalance: Decimal,
 	): Decimal {
 		const start = stripTime(periodStart);
@@ -94,7 +101,7 @@ export class CreditCalculationService {
 		const periodDays = daysBetween(start, end) + 1; // inclusive
 
 		// Sort transactions by date
-		const sorted = [...transactions].sort(
+		const sorted = [...movements].sort(
 			(a, b) => stripTime(a.date).getTime() - stripTime(b.date).getTime(),
 		);
 
@@ -110,12 +117,7 @@ export class CreditCalculationService {
 				txIndex < sorted.length &&
 				stripTime(sorted[txIndex].date).getTime() === currentDay.getTime()
 			) {
-				const tx = sorted[txIndex];
-				if (tx.type === "EXPENSE") {
-					runningBalance = runningBalance.add(tx.amount);
-				} else if (tx.type === "PAYMENT") {
-					runningBalance = runningBalance.sub(tx.amount);
-				}
+				runningBalance = runningBalance.add(sorted[txIndex].delta);
 				txIndex++;
 			}
 
@@ -139,40 +141,58 @@ export class CreditCalculationService {
 		return { preIva, iva, total };
 	}
 
-	calculatePngi(input: PngiInput): Decimal {
-		const activePlans = input.installmentPlans.filter((p) => p.status === "ACTIVE");
-		const planBalances = activePlans.reduce(
-			(sum, p) => sum.add(p.remainingBalance),
-			new Decimal(0),
-		);
-		const mensualidades = activePlans.reduce(
-			(sum, p) => sum.add(p.currentMensualidad),
-			new Decimal(0),
-		);
-		return input.totalSaldoDeudor.sub(planBalances).add(mensualidades);
+	/**
+	 * Revolving principal = principal at the cut minus the remaining principal of
+	 * ACTIVE installment plans (which is financed, not revolving). May be negative
+	 * (saldo a favor).
+	 */
+	calculateRevolvingPrincipal(
+		statementBalance: Decimal,
+		installmentPlans: InstallmentPlanInput[],
+	): Decimal {
+		return installmentPlans
+			.filter((p) => p.status === "ACTIVE")
+			.reduce((sum, p) => sum.sub(p.remainingBalance), new Decimal(statementBalance));
 	}
 
+	/**
+	 * PNGI = revolving principal + period interest + current mensualidades of
+	 * ACTIVE plans, floored at 0 (a saldo a favor owes nothing).
+	 */
+	calculatePngi(input: PngiInput): Decimal {
+		const mensualidades = input.installmentPlans
+			.filter((p) => p.status === "ACTIVE")
+			.reduce((sum, p) => sum.add(p.currentMensualidad), new Decimal(0));
+		const pngi = this.calculateRevolvingPrincipal(input.totalSaldoDeudor, input.installmentPlans)
+			.add(input.periodInterest)
+			.add(mensualidades);
+		return Decimal.max(pngi, 0);
+	}
+
+	/**
+	 * Banxico minimum payment: max(1.5% × revolving + interest, 1.25% × credit
+	 * limit), capped at max(revolving + interest, 0) so it never exceeds PNGI.
+	 * Mensualidades are excluded on purpose: regulation separates "pago mínimo" from
+	 * "pago mínimo + compras a meses".
+	 */
 	calculateMinimumPayment(input: MinimumPaymentInput): Decimal {
-		// Zero balance → zero minimum payment (credit limit floor does NOT override)
-		if (input.statementBalance.eq(0) && input.periodInterest.eq(0)) {
+		const revolving = Decimal.max(input.revolvingPrincipal, 0);
+		// Signed: a saldo a favor absorbs the interest first
+		const owed = Decimal.max(input.revolvingPrincipal.add(input.periodInterest), 0);
+
+		// Nothing revolving and no interest → zero (credit limit floor does NOT override)
+		if (owed.lte(0)) {
 			return new Decimal(0);
 		}
 
-		// Formula (a): 1.5% × revolvingBalance + periodInterest (IVA-inclusive)
-		const formulaA = input.revolvingBalance
-			.mul(MIN_PAYMENT_REVOLVING_PERCENT)
-			.add(input.periodInterest);
+		// Formula (a): 1.5% × revolving principal + periodInterest (IVA-inclusive)
+		const formulaA = revolving.mul(MIN_PAYMENT_REVOLVING_PERCENT).add(input.periodInterest);
 
 		// Formula (b): 1.25% × creditLimit
 		const formulaB = input.creditLimit.mul(MIN_PAYMENT_CREDIT_LIMIT_PERCENT);
 
-		// Take the greater of the two formulas
-		const formulaResult = formulaA.gte(formulaB) ? formulaA : formulaB;
-
-		// Cap at statement balance — minimum payment must not exceed what is owed
-		const capped = formulaResult.lte(input.statementBalance)
-			? formulaResult
-			: input.statementBalance;
+		// Greater of the two, capped at what is revolving plus interest
+		const capped = Decimal.min(Decimal.max(formulaA, formulaB), owed);
 
 		// Round to 2 decimal places (no intermediate rounding until final result)
 		return capped.toDecimalPlaces(MONEY_DECIMAL_PLACES);

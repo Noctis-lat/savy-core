@@ -16,9 +16,7 @@ describe("CreditCalculationService", () => {
 			const periodStart = new Date(2026, 0, 1); // Jan 1
 			const periodEnd = new Date(2026, 0, 30); // Jan 30 (30-day period)
 			const startingBalance = new Decimal(0);
-			const transactions = [
-				{ date: new Date(2026, 0, 15), type: "EXPENSE", amount: new Decimal(3000) },
-			];
+			const transactions = [{ date: new Date(2026, 0, 15), delta: new Decimal(3000) }];
 			const result = service.calculateAverageDailyBalance(
 				periodStart,
 				periodEnd,
@@ -34,8 +32,8 @@ describe("CreditCalculationService", () => {
 			const periodEnd = new Date(2026, 0, 30);
 			const startingBalance = new Decimal(0);
 			const transactions = [
-				{ date: new Date(2026, 0, 5), type: "EXPENSE", amount: new Decimal(1000) },
-				{ date: new Date(2026, 0, 20), type: "EXPENSE", amount: new Decimal(2000) },
+				{ date: new Date(2026, 0, 5), delta: new Decimal(1000) },
+				{ date: new Date(2026, 0, 20), delta: new Decimal(2000) },
 			];
 			const result = service.calculateAverageDailyBalance(
 				periodStart,
@@ -50,9 +48,7 @@ describe("CreditCalculationService", () => {
 			const periodStart = new Date(2026, 0, 1);
 			const periodEnd = new Date(2026, 0, 30);
 			const startingBalance = new Decimal(5000);
-			const transactions = [
-				{ date: new Date(2026, 0, 10), type: "PAYMENT", amount: new Decimal(2000) },
-			];
+			const transactions = [{ date: new Date(2026, 0, 10), delta: new Decimal(-2000) }];
 			const result = service.calculateAverageDailyBalance(
 				periodStart,
 				periodEnd,
@@ -66,9 +62,7 @@ describe("CreditCalculationService", () => {
 			const periodStart = new Date(2026, 0, 1);
 			const periodEnd = new Date(2026, 0, 30);
 			const startingBalance = new Decimal(-1000);
-			const transactions = [
-				{ date: new Date(2026, 0, 15), type: "EXPENSE", amount: new Decimal(2000) },
-			];
+			const transactions = [{ date: new Date(2026, 0, 15), delta: new Decimal(2000) }];
 			const result = service.calculateAverageDailyBalance(
 				periodStart,
 				periodEnd,
@@ -83,7 +77,7 @@ describe("CreditCalculationService", () => {
 			const periodStart = new Date(2026, 0, 1);
 			const periodEnd = new Date(2026, 0, 30);
 			const startingBalance = new Decimal(-500);
-			const transactions: Array<{ date: Date; type: string; amount: Decimal }> = [];
+			const transactions: Array<{ date: Date; delta: Decimal }> = [];
 			const result = service.calculateAverageDailyBalance(
 				periodStart,
 				periodEnd,
@@ -133,6 +127,7 @@ describe("CreditCalculationService", () => {
 		it("no plans → pngi = saldoDeudor (5000.00)", () => {
 			const result = service.calculatePngi({
 				totalSaldoDeudor: new Decimal(5000),
+				periodInterest: new Decimal(0),
 				installmentPlans: [],
 			});
 			expect(result.toFixed(2)).toBe("5000.00");
@@ -141,6 +136,7 @@ describe("CreditCalculationService", () => {
 		it("MSI exclusion: 8000 - 6000 + 500 = 2500.00", () => {
 			const result = service.calculatePngi({
 				totalSaldoDeudor: new Decimal(8000),
+				periodInterest: new Decimal(0),
 				installmentPlans: [
 					{
 						type: "MSI",
@@ -156,6 +152,7 @@ describe("CreditCalculationService", () => {
 		it("multiple plans: 10000 - 3000 - 4000 + 500 + 700 = 4200.00", () => {
 			const result = service.calculatePngi({
 				totalSaldoDeudor: new Decimal(10000),
+				periodInterest: new Decimal(0),
 				installmentPlans: [
 					{
 						type: "MSI",
@@ -177,6 +174,7 @@ describe("CreditCalculationService", () => {
 		it("COMPLETED and CANCELLED plans excluded", () => {
 			const result = service.calculatePngi({
 				totalSaldoDeudor: new Decimal(10000),
+				periodInterest: new Decimal(0),
 				installmentPlans: [
 					{
 						type: "MSI",
@@ -203,66 +201,138 @@ describe("CreditCalculationService", () => {
 		});
 	});
 
+	describe("calculateRevolvingPrincipal / PNGI with interest", () => {
+		const msiPlan = {
+			type: "MSI" as const,
+			remainingBalance: new Decimal(6000),
+			currentMensualidad: new Decimal(1000),
+			status: "ACTIVE" as const,
+		};
+
+		it("revolving principal excludes the remaining principal of ACTIVE plans: 14000 - 6000 = 8000", () => {
+			const result = service.calculateRevolvingPrincipal(new Decimal(14000), [msiPlan]);
+			expect(result.toFixed(2)).toBe("8000.00");
+		});
+
+		it("PNGI adds period interest: 14000 - 6000 + 460.13 + 1000 = 9460.13", () => {
+			const result = service.calculatePngi({
+				totalSaldoDeudor: new Decimal(14000),
+				periodInterest: new Decimal("460.13"),
+				installmentPlans: [msiPlan],
+			});
+			expect(result.toFixed(2)).toBe("9460.13");
+		});
+
+		it("PNGI is floored at 0 on a saldo a favor", () => {
+			const result = service.calculatePngi({
+				totalSaldoDeudor: new Decimal(-1500),
+				periodInterest: new Decimal(0),
+				installmentPlans: [],
+			});
+			expect(result.toFixed(2)).toBe("0.00");
+		});
+	});
+
 	describe("calculateMinimumPayment", () => {
+		const minPayment = (revolving: number | string, interest: number | string, limit: number) =>
+			service
+				.calculateMinimumPayment({
+					revolvingPrincipal: new Decimal(revolving),
+					periodInterest: new Decimal(interest),
+					creditLimit: new Decimal(limit),
+				})
+				.toFixed(2);
+
 		it("formula (a) wins: 1.5%×5000 + 52.20 = 127.20 > 1.25%×10000 = 125.00", () => {
-			const result = service.calculateMinimumPayment({
-				revolvingBalance: new Decimal(5000),
-				periodInterest: new Decimal(52.2),
-				creditLimit: new Decimal(10000),
-				statementBalance: new Decimal(5000),
-			});
-			expect(result.toFixed(2)).toBe("127.20");
+			expect(minPayment(5000, "52.2", 10000)).toBe("127.20");
 		});
 
-		it("formula (b) wins: 1.5%×1000 + 0 = 15.00 < 1.25%×20000 = 250.00", () => {
-			const result = service.calculateMinimumPayment({
-				revolvingBalance: new Decimal(1000),
-				periodInterest: new Decimal(0),
-				creditLimit: new Decimal(20000),
-				statementBalance: new Decimal(1000),
-			});
-			expect(result.toFixed(2)).toBe("250.00");
+		it("1.25% credit limit floor wins: 1.5%×1000 = 15.00 < 1.25%×20000 = 250.00", () => {
+			expect(minPayment(1000, 0, 20000)).toBe("250.00");
 		});
 
-		it("balance cap: formula (b) 625.00 capped to 500.00", () => {
-			const result = service.calculateMinimumPayment({
-				revolvingBalance: new Decimal(500),
-				periodInterest: new Decimal(0),
-				creditLimit: new Decimal(50000),
-				statementBalance: new Decimal(500),
-			});
-			expect(result.toFixed(2)).toBe("500.00");
+		it("cap at revolving + interest: floor 625.00 capped to 500 + 20 = 520.00", () => {
+			expect(minPayment(500, 20, 50000)).toBe("520.00");
 		});
 
-		it("zero balance → 0.00", () => {
-			const result = service.calculateMinimumPayment({
-				revolvingBalance: new Decimal(0),
-				periodInterest: new Decimal(0),
-				creditLimit: new Decimal(10000),
-				statementBalance: new Decimal(0),
-			});
-			expect(result.toFixed(2)).toBe("0.00");
+		it("zero revolving and no interest → 0.00 (floor does not apply)", () => {
+			expect(minPayment(0, 0, 50000)).toBe("0.00");
 		});
 
-		it("zero balance with high credit limit → 0.00", () => {
-			const result = service.calculateMinimumPayment({
-				revolvingBalance: new Decimal(0),
-				periodInterest: new Decimal(0),
-				creditLimit: new Decimal(50000),
-				statementBalance: new Decimal(0),
-			});
-			expect(result.toFixed(2)).toBe("0.00");
+		it("saldo a favor → 0.00", () => {
+			expect(minPayment(-1500, 0, 20000)).toBe("0.00");
 		});
 
-		it("no intermediate rounding: 3333.33 × 1.5% + 0 = 49.99995 → 50.00 (formula A wins with low credit limit)", () => {
-			const result = service.calculateMinimumPayment({
-				revolvingBalance: new Decimal(3333.33),
-				periodInterest: new Decimal(0),
-				creditLimit: new Decimal(1000), // formula B = 12.50 < 49.99995
-				statementBalance: new Decimal(3333.33),
+		it("saldo a favor larger than interest → 0.00, never above PNGI (-500 + 100)", () => {
+			expect(minPayment(-500, 100, 20000)).toBe("0.00");
+		});
+
+		it("no intermediate rounding: 3333.33 × 1.5% = 49.99995 → 50.00", () => {
+			expect(minPayment("3333.33", 0, 1000)).toBe("50.00");
+		});
+	});
+
+	/**
+	 * Reference scenario (Banxico C13/C34 regulation research). Day convention: a
+	 * movement applies on its own day, before that day's balance is counted, so
+	 * day 1 = periodStart and "payment on day 10" changes the balance from day 10.
+	 * 30-day period, rate 0.60, previous PNGI not paid, revolving balance 10,000.
+	 * One MSI plan: monthly 1,000, remaining principal 6,000 (incl. current
+	 * mensualidad), so principal at cut = 14,000 and revolving principal = 8,000.
+	 */
+	describe("reference statement scenario", () => {
+		it("ADB 7933.33 → interest 460.13 → min payment 580.13 → PNGI 9460.13", () => {
+			const periodStart = new Date(2026, 0, 1);
+			const periodEnd = new Date(2026, 0, 30);
+			const adb = service.calculateAverageDailyBalance(
+				periodStart,
+				periodEnd,
+				[
+					{ date: new Date(2026, 0, 10), delta: new Decimal(-4000) }, // payment, day 10
+					{ date: new Date(2026, 0, 20), delta: new Decimal(2000) }, // purchase, day 20
+				],
+				new Decimal(10000),
+			);
+			// (9 × 10000 + 10 × 6000 + 11 × 8000) / 30 = 238000 / 30
+			expect(adb.toFixed(2)).toBe("7933.33");
+
+			const interest = service.calculateInterest({
+				averageDailyBalance: adb,
+				annualRate: new Decimal("0.60"),
+				periodDays: 30,
 			});
-			// 3333.33 × 0.015 = 49.99995 → rounded to 50.00
-			expect(result.toFixed(2)).toBe("50.00");
+			expect(interest.preIva.toFixed(2)).toBe("396.67");
+			expect(interest.iva.toFixed(2)).toBe("63.47");
+			// Total is rounded once (396.666… + 63.466… = 460.133…), not per component
+			const interestTotal = interest.total.toDecimalPlaces(2);
+			expect(interestTotal.toFixed(2)).toBe("460.13");
+
+			const plans = [
+				{
+					type: "MSI" as const,
+					remainingBalance: new Decimal(6000),
+					currentMensualidad: new Decimal(1000),
+					status: "ACTIVE" as const,
+				},
+			];
+			const statementBalance = new Decimal(14000);
+			const revolving = service.calculateRevolvingPrincipal(statementBalance, plans);
+			expect(revolving.toFixed(2)).toBe("8000.00");
+
+			// max(1.5% × 8000 + 460.13 = 580.13, 1.25% × 30000 = 375) → 580.13
+			const minPayment = service.calculateMinimumPayment({
+				revolvingPrincipal: revolving,
+				periodInterest: interestTotal,
+				creditLimit: new Decimal(30000),
+			});
+			expect(minPayment.toFixed(2)).toBe("580.13");
+
+			const pngi = service.calculatePngi({
+				totalSaldoDeudor: statementBalance,
+				periodInterest: interestTotal,
+				installmentPlans: plans,
+			});
+			expect(pngi.toFixed(2)).toBe("9460.13");
 		});
 	});
 
