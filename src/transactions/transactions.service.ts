@@ -4,6 +4,7 @@ import {
 	NotFoundException,
 	UnprocessableEntityException,
 } from "@nestjs/common";
+import { StatementGenerationService } from "../card-statements/statement-generation.service";
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
@@ -24,11 +25,44 @@ const ASSET_TYPES: AccountType[] = ["DEBIT", "CASH"];
 /** Account types that represent money you OWE (positive balance = liability). */
 const LIABILITY_TYPES: AccountType[] = ["CREDIT", "LOAN"];
 
+const Decimal = Prisma.Decimal;
+type Decimal = Prisma.Decimal;
+
+/** A PAYMENT being applied to a credit card statement. */
+interface PaymentToApply {
+	id: string;
+	date: Date;
+	amount: number;
+	destinationAccountId: string;
+}
+
+/** Breakdown fields stored on a PAYMENT applied to a statement. */
+type AppliedBreakdown = Pick<
+	Transaction,
+	"appliedCommissions" | "appliedInterest" | "appliedPrincipal" | "appliedInstallments"
+>;
+
+const CLEARED_APPLICATION = {
+	appliedStatementId: null,
+	appliedCommissions: 0,
+	appliedInterest: 0,
+	appliedPrincipal: 0,
+	appliedInstallments: 0,
+};
+
+function appliedTotal(b: AppliedBreakdown): Decimal {
+	return new Decimal(b.appliedCommissions)
+		.add(b.appliedInterest)
+		.add(b.appliedPrincipal)
+		.add(b.appliedInstallments);
+}
+
 @Injectable()
 export class TransactionsService {
 	constructor(
 		private readonly prisma: PrismaService,
 		private readonly calculationService: CreditCalculationService,
+		private readonly statementGeneration: StatementGenerationService,
 	) {}
 
 	async findAllByProfile(
@@ -186,6 +220,13 @@ export class TransactionsService {
 			}
 
 			await this.validateCategoryOwnership(tx, dto.categoryId, profileId, dto.type);
+			const date = dto.date ? new Date(dto.date) : new Date();
+
+			// Statements must exist before the payment is stored and its balance effect
+			// applied: generation rebuilds each cut by rolling back the current balance.
+			if (dto.type === "PAYMENT" && destinationAccount?.type === "CREDIT") {
+				await this.statementGeneration.generateForAccount(tx, destinationAccount.id);
+			}
 
 			// Over-limit validation: EXPENSE on CREDIT accounts.
 			// Commissions and interest charges are bank charges — they MUST be allowed
@@ -203,7 +244,7 @@ export class TransactionsService {
 					amount: dto.amount,
 					description: dto.description,
 					note: dto.note,
-					date: dto.date ? new Date(dto.date) : new Date(),
+					date,
 					commissionType: dto.commissionType ?? null,
 				},
 			});
@@ -224,15 +265,18 @@ export class TransactionsService {
 				destinationAccount?.type ?? null,
 			);
 
-			// PAYMENT waterfall: apply payment to latest unpaid statement on CREDIT dest
 			if (dto.type === "PAYMENT" && dto.destinationAccountId) {
-				await this.applyPaymentToStatement(
+				const applied = await this.applyCardPayment(
 					tx,
-					dto.destinationAccountId,
-					dto.amount,
+					{
+						id: transaction.id,
+						date,
+						amount: dto.amount,
+						destinationAccountId: dto.destinationAccountId,
+					},
 					destinationAccount,
 				);
-				await this.payOffInstallmentPlans(tx, dto.destinationAccountId, destinationAccount);
+				return applied ?? transaction;
 			}
 
 			return transaction;
@@ -243,6 +287,24 @@ export class TransactionsService {
 		return this.prisma.$transaction(async (tx) => {
 			const existing = await this.findOne(id, profileId);
 			this.assertUserManaged(existing);
+
+			// Generate pending statements of every card the payment touches before any
+			// balance effect is reversed or applied (see create)
+			const cardAccountIds = new Set<string>();
+			if (existing.type === "PAYMENT" && existing.destinationAccountId) {
+				cardAccountIds.add(existing.destinationAccountId);
+			}
+			const nextDestinationId =
+				dto.destinationAccountId !== undefined
+					? dto.destinationAccountId
+					: existing.destinationAccountId;
+			if ((dto.type ?? existing.type) === "PAYMENT" && nextDestinationId) {
+				await this.validateAccountOwnership(tx, nextDestinationId, profileId);
+				cardAccountIds.add(nextDestinationId);
+			}
+			for (const accountId of cardAccountIds) {
+				await this.statementGeneration.generateForAccount(tx, accountId);
+			}
 
 			// Reverse old balance effect — need old account types
 			const oldAccount = await this.validateAccountOwnership(tx, existing.accountId, profileId);
@@ -265,6 +327,9 @@ export class TransactionsService {
 				oldAccount.type,
 				oldDestType,
 			);
+			if (existing.type === "PAYMENT") {
+				await this.reverseCardPayment(tx, existing);
+			}
 
 			// Build new values
 			const accountId = dto.accountId ?? existing.accountId;
@@ -318,6 +383,16 @@ export class TransactionsService {
 				destinationAccount?.type ?? null,
 			);
 
+			// Edit = reverse (above) then reapply with the new values
+			if (type === "PAYMENT" && destinationAccountId) {
+				const applied = await this.applyCardPayment(
+					tx,
+					{ id, date: updated.date, amount, destinationAccountId },
+					destinationAccount,
+				);
+				return applied ?? updated;
+			}
+
 			return updated;
 		});
 	}
@@ -348,6 +423,9 @@ export class TransactionsService {
 				account.type,
 				destType,
 			);
+			if (transaction.type === "PAYMENT") {
+				await this.reverseCardPayment(tx, transaction);
+			}
 
 			await tx.transaction.delete({ where: { id } });
 		});
@@ -607,134 +685,271 @@ export class TransactionsService {
 	}
 
 	/**
-	 * Applies a PAYMENT to the latest unpaid statement on a CREDIT account.
-	 * Uses the payment waterfall (interest → commissions → ordinary → MSI → MSCI)
-	 * to determine coverage. Updates paidAmount, remainingBalance, isPaid, updatedAt.
+	 * Applies a PAYMENT to its credit card statement and settles installment plans
+	 * if the card is cleared. Returns the payment row with its applied breakdown,
+	 * or null when it was not applied to any statement.
+	 */
+	private async applyCardPayment(
+		tx: Prisma.TransactionClient,
+		payment: PaymentToApply,
+		destAccount: Account | null,
+	): Promise<Transaction | null> {
+		if (destAccount?.type !== "CREDIT") {
+			return null;
+		}
+		const applied = await this.applyPaymentToStatement(tx, payment);
+		await this.payOffInstallmentPlans(tx, payment);
+		return applied;
+	}
+
+	/**
+	 * Applies a PAYMENT to the most recent active statement cut before the payment
+	 * date. Each statement's PNGI already carries every older unpaid balance, so the
+	 * latest statement is the one a payment settles; paying an older one instead
+	 * would leave the latest unpaid even after its PNGI was covered.
 	 *
-	 * If no unpaid statement exists, the payment creates a saldo a favor
-	 * (negative balance) — no statement update is made.
+	 * Amounts owed come from the statement itself:
+	 * - commissions: linked EXPENSE rows with a commissionType other than INTEREST_CHARGE
+	 * - interest: statement.interestAmount (IVA included)
+	 * - mensualidades: linked INSTALLMENT rows (MSCI before MSI)
+	 * - revolving principal: PNGI − the above, floored at 0 (includes carried-over debt)
+	 *
+	 * Previous payments' stored breakdowns are subtracted first. Only up to the
+	 * PNGI still owed is applied; any excess only lowers the card balance (future
+	 * debt or saldo a favor). The breakdown is stored on the payment so it can be reversed.
 	 */
 	private async applyPaymentToStatement(
 		tx: Prisma.TransactionClient,
-		destAccountId: string,
-		amount: number,
-		destAccount: Account | null,
-	): Promise<void> {
-		if (!destAccount || destAccount.type !== "CREDIT") {
-			return;
-		}
-
-		// Find the latest unpaid statement for this credit card
-		const latestUnpaid = await tx.cardStatement.findFirst({
+		payment: PaymentToApply,
+	): Promise<Transaction | null> {
+		const statement = await tx.cardStatement.findFirst({
 			where: {
-				creditCard: { accountId: destAccountId },
-				isPaid: false,
+				creditCard: { accountId: payment.destinationAccountId },
+				isActive: true,
+				periodEnd: { lt: payment.date },
 			},
 			orderBy: { periodEnd: "desc" },
-			take: 1,
 		});
-
-		if (!latestUnpaid) {
-			// No unpaid statement — payment creates saldo a favor
-			return;
+		if (!statement || statement.isPaid) {
+			return null;
 		}
 
-		// Query period transactions to compute waterfall category totals
-		const periodTransactions = await tx.transaction.findMany({
-			where: {
-				statementId: latestUnpaid.id,
-				type: "EXPENSE",
+		const linked = await tx.transaction.findMany({
+			where: { statementId: statement.id, type: { in: ["EXPENSE", "INSTALLMENT"] } },
+			include: { billedPlan: { select: { type: true } } },
+		});
+		const sum = (rows: typeof linked): Decimal =>
+			rows.reduce((total, t) => total.add(t.amount), new Decimal(0));
+		const installments = linked.filter((t) => t.type === "INSTALLMENT");
+		const commissions = sum(
+			linked.filter(
+				(t) =>
+					t.type === "EXPENSE" &&
+					t.commissionType !== null &&
+					t.commissionType !== "INTEREST_CHARGE",
+			),
+		);
+		const msci = sum(installments.filter((t) => t.billedPlan?.type === "MSCI"));
+		const msi = sum(installments).sub(msci);
+		const interest = new Decimal(statement.interestAmount);
+		const pngi = new Decimal(statement.noInterestPayment);
+		const revolving = Decimal.max(pngi.sub(interest).sub(commissions).sub(msci).sub(msi), 0);
+
+		const prior = await tx.transaction.aggregate({
+			where: { appliedStatementId: statement.id },
+			_sum: {
+				appliedCommissions: true,
+				appliedInterest: true,
+				appliedPrincipal: true,
+				appliedInstallments: true,
 			},
 		});
-
-		const paymentAmount = new Prisma.Decimal(amount);
-		const interestAmount = new Prisma.Decimal(latestUnpaid.interestAmount);
-		const commissionTotal = periodTransactions
-			.filter((t) => t.commissionType !== null)
-			.reduce((sum, t) => sum.add(new Prisma.Decimal(t.amount)), new Prisma.Decimal(0));
-		const ordinaryBalance = periodTransactions
-			.filter((t) => t.commissionType === null)
-			.reduce((sum, t) => sum.add(new Prisma.Decimal(t.amount)), new Prisma.Decimal(0));
-
-		// Fetch active installment plans for mensualidad totals
-		const activePlans = await tx.installmentPlan.findMany({
-			where: {
-				transaction: { accountId: destAccountId },
-				status: "ACTIVE",
-			},
-		});
-		const msiMensualidadTotal = activePlans
-			.filter((p) => p.type === "MSI")
-			.reduce((sum, p) => sum.add(new Prisma.Decimal(p.monthlyAmount)), new Prisma.Decimal(0));
-		const msciMensualidadTotal = activePlans
-			.filter((p) => p.type === "MSCI")
-			.reduce((sum, p) => sum.add(new Prisma.Decimal(p.monthlyAmount)), new Prisma.Decimal(0));
+		const priorOf = (value: Decimal | null | undefined): Decimal => new Decimal(value ?? 0);
+		const priorInstallments = priorOf(prior._sum.appliedInstallments);
 
 		const waterfall = this.calculationService.applyPaymentWaterfall({
-			paymentAmount,
-			interestAmount,
-			commissionTotal,
-			ordinaryBalance,
-			msiMensualidadTotal,
-			msciMensualidadTotal,
+			paymentAmount: Decimal.min(payment.amount, Decimal.max(pngi.sub(statement.paidAmount), 0)),
+			commissionTotal: commissions.sub(priorOf(prior._sum.appliedCommissions)),
+			interestAmount: interest.sub(priorOf(prior._sum.appliedInterest)),
+			revolvingPrincipal: revolving.sub(priorOf(prior._sum.appliedPrincipal)),
+			msciMensualidadTotal: msci.sub(priorInstallments),
+			msiMensualidadTotal: msi.sub(Decimal.max(priorInstallments.sub(msci), 0)),
 		});
+		const breakdown = {
+			appliedCommissions: waterfall.commissionsApplied,
+			appliedInterest: waterfall.interestApplied,
+			appliedPrincipal: waterfall.principalApplied,
+			appliedInstallments: waterfall.msciApplied.add(waterfall.msiApplied),
+		};
 
-		// Only the amount actually applied by the waterfall counts as paid toward
-		// this statement. The remainder becomes saldo a favor (negative balance).
-		const actualApplied = waterfall.interestApplied
-			.add(waterfall.commissionsApplied)
-			.add(waterfall.ordinaryApplied)
-			.add(waterfall.msiApplied)
-			.add(waterfall.msciApplied);
+		const applied = await tx.transaction.update({
+			where: { id: payment.id },
+			data: { appliedStatementId: statement.id, ...breakdown },
+		});
+		await this.setStatementPaidAmount(
+			tx,
+			statement,
+			new Decimal(statement.paidAmount).add(appliedTotal(breakdown)),
+		);
+		return applied;
+	}
 
-		// Update the statement with payment tracking
-		const currentPaid = new Prisma.Decimal(latestUnpaid.paidAmount);
-		const newPaidAmount = currentPaid.add(actualApplied);
-		const statementBalance = new Prisma.Decimal(latestUnpaid.balance);
-		const remainingBalance = statementBalance.sub(newPaidAmount);
-		const isPaid = newPaidAmount.gte(statementBalance);
-
+	/** Derives remainingBalance and isPaid from the PNGI for a new paidAmount. */
+	private async setStatementPaidAmount(
+		tx: Prisma.TransactionClient,
+		statement: { id: string; noInterestPayment: Decimal },
+		paidAmount: Decimal,
+	): Promise<void> {
+		const paid = Decimal.max(paidAmount, 0);
+		const pngi = new Decimal(statement.noInterestPayment);
 		await tx.cardStatement.update({
-			where: { id: latestUnpaid.id },
+			where: { id: statement.id },
 			data: {
-				paidAmount: { increment: actualApplied.toNumber() },
-				remainingBalance: remainingBalance.toDecimalPlaces(2),
-				isPaid,
-				updatedAt: new Date(),
+				paidAmount: paid,
+				remainingBalance: Decimal.max(pngi.sub(paid), 0),
+				isPaid: paid.gte(pngi),
 			},
+		});
+	}
+
+	/**
+	 * Undoes what a PAYMENT did to its credit card: removes its stored breakdown
+	 * from the statement, re-applies the other payments of that statement's window
+	 * that were left unapplied, and handles the plans it paid off. Runs after the
+	 * balance effect has been reversed.
+	 */
+	private async reverseCardPayment(
+		tx: Prisma.TransactionClient,
+		payment: Transaction,
+	): Promise<void> {
+		if (payment.appliedStatementId) {
+			const statement = await tx.cardStatement.findFirst({
+				where: { id: payment.appliedStatementId },
+			});
+			await tx.transaction.update({ where: { id: payment.id }, data: CLEARED_APPLICATION });
+			if (statement) {
+				await this.setStatementPaidAmount(
+					tx,
+					statement,
+					new Decimal(statement.paidAmount).sub(appliedTotal(payment)),
+				);
+				await this.reapplyStatementWindow(tx, statement, payment.id);
+			}
+		}
+
+		if (payment.destinationAccountId) {
+			await this.reassignPaidOffPlans(tx, payment.id, payment.destinationAccountId);
+		}
+	}
+
+	/**
+	 * Re-applies, oldest first, the unapplied PAYMENTs dated in a statement's
+	 * window (after its cut, up to the next cut), so application does not depend
+	 * on the order payments were recorded or removed.
+	 */
+	private async reapplyStatementWindow(
+		tx: Prisma.TransactionClient,
+		statement: { creditCardId: string; periodEnd: Date },
+		excludeId: string,
+	): Promise<void> {
+		const next = await tx.cardStatement.findFirst({
+			where: {
+				creditCardId: statement.creditCardId,
+				isActive: true,
+				periodEnd: { gt: statement.periodEnd },
+			},
+			orderBy: { periodEnd: "asc" },
+		});
+		const card = await tx.creditCard.findFirst({ where: { id: statement.creditCardId } });
+		if (!card) {
+			return;
+		}
+		const pending = await tx.transaction.findMany({
+			where: {
+				id: { not: excludeId },
+				type: "PAYMENT",
+				destinationAccountId: card.accountId,
+				appliedStatementId: null,
+				date: { gt: statement.periodEnd, ...(next ? { lte: next.periodEnd } : {}) },
+			},
+			orderBy: [{ date: "asc" }, { createdAt: "asc" }],
+		});
+		for (const p of pending) {
+			await this.applyPaymentToStatement(tx, {
+				id: p.id,
+				date: p.date,
+				amount: Number(p.amount),
+				destinationAccountId: card.accountId,
+			});
+		}
+	}
+
+	/**
+	 * Plans paid off by a payment being undone reopen when the card owes money
+	 * again. Otherwise the card is still cleared, so they stay PAID_OFF and are
+	 * re-stamped to the most recent remaining credit into the card (unstamped if
+	 * there is none) instead of losing the stamp to SetNull.
+	 */
+	private async reassignPaidOffPlans(
+		tx: Prisma.TransactionClient,
+		paymentId: string,
+		cardAccountId: string,
+	): Promise<void> {
+		const card = await tx.account.findFirst({
+			where: { id: cardAccountId },
+			select: { balance: true },
+		});
+		if (!card) {
+			return;
+		}
+		const where = { paidOffByTransactionId: paymentId, status: "PAID_OFF" as const };
+		if (new Decimal(card.balance).gt(0)) {
+			await tx.installmentPlan.updateMany({
+				where,
+				data: { status: "ACTIVE", paidOffByTransactionId: null },
+			});
+			return;
+		}
+		const latestCredit = await tx.transaction.findFirst({
+			where: {
+				id: { not: paymentId },
+				OR: [
+					{ type: "PAYMENT", destinationAccountId: cardAccountId },
+					{ type: "INCOME", accountId: cardAccountId },
+				],
+			},
+			orderBy: [{ date: "desc" }, { createdAt: "desc" }],
+			select: { id: true },
+		});
+		await tx.installmentPlan.updateMany({
+			where,
+			data: { paidOffByTransactionId: latestCredit?.id ?? null },
 		});
 	}
 
 	/**
 	 * Early payoff: when a PAYMENT leaves the CREDIT card balance at <= 0 (debt fully
 	 * paid, or saldo a favor), every ACTIVE installment plan of that card is settled
-	 * as PAID_OFF. PAID_OFF plans stop billing installments and are excluded from PNGI.
+	 * as PAID_OFF and stamped with the payment, so undoing the payment can reopen it.
+	 * PAID_OFF plans stop billing installments and are excluded from PNGI.
 	 *
 	 * The balance is read back inside the same Prisma transaction, after applyBalance.
-	 *
-	 * Known limitation: deleting or editing that payment later does NOT reopen the
-	 * plans (PAID_OFF is not reverted).
 	 */
 	private async payOffInstallmentPlans(
 		tx: Prisma.TransactionClient,
-		destAccountId: string,
-		destAccount: Account | null,
+		payment: PaymentToApply,
 	): Promise<void> {
-		if (destAccount?.type !== "CREDIT") {
-			return;
-		}
-
 		const current = await tx.account.findFirst({
-			where: { id: destAccountId },
+			where: { id: payment.destinationAccountId },
 			select: { balance: true },
 		});
-		if (!current || new Prisma.Decimal(current.balance).gt(0)) {
+		if (!current || new Decimal(current.balance).gt(0)) {
 			return;
 		}
 
 		await tx.installmentPlan.updateMany({
-			where: { status: "ACTIVE", transaction: { accountId: destAccountId } },
-			data: { status: "PAID_OFF" },
+			where: { status: "ACTIVE", transaction: { accountId: payment.destinationAccountId } },
+			data: { status: "PAID_OFF", paidOffByTransactionId: payment.id },
 		});
 	}
 }

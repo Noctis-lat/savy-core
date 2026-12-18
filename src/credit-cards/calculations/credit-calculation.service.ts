@@ -60,21 +60,23 @@ interface PngiInput {
 	installmentPlans: InstallmentPlanInput[];
 }
 
-interface WaterfallInput {
+/** Amounts still owed on a statement, per bucket. */
+export interface WaterfallInput {
 	paymentAmount: Decimal;
-	interestAmount: Decimal;
 	commissionTotal: Decimal;
-	ordinaryBalance: Decimal;
-	msiMensualidadTotal: Decimal;
+	/** Period interest, IVA included. */
+	interestAmount: Decimal;
+	revolvingPrincipal: Decimal;
 	msciMensualidadTotal: Decimal;
+	msiMensualidadTotal: Decimal;
 }
 
-interface WaterfallResult {
-	interestApplied: Decimal;
+export interface WaterfallResult {
 	commissionsApplied: Decimal;
-	ordinaryApplied: Decimal;
-	msiApplied: Decimal;
+	interestApplied: Decimal;
+	principalApplied: Decimal;
 	msciApplied: Decimal;
+	msiApplied: Decimal;
 	remainder: Decimal;
 }
 
@@ -212,40 +214,33 @@ export class CreditCalculationService {
 		return getNextBusinessDay(rawDueDate, holidays);
 	}
 
-	// ASSUMPTION — TODO: Verify against primary Banxico/CONDUSEF source.
-	// Order: interest → commissions → ordinary → MSI → MSCI
-	// This is an assumption based on common banking practice, not a confirmed
-	// primary-source rule. See proposal "Payment waterfall" risk and
-	// specs/statement-generation "Payment Waterfall Application" requirement.
+	/**
+	 * Splits a payment across what a statement owes, in the order agreed with the
+	 * product owner: IVA → commissions → interest → revolving principal →
+	 * mensualidades. Interest already carries its IVA (there is no separate IVA
+	 * figure), so the effective order is commissions → interest (+IVA) → revolving
+	 * principal → MSCI mensualidades → MSI mensualidades (higher rate first).
+	 */
 	applyPaymentWaterfall(input: WaterfallInput): WaterfallResult {
-		let remaining = new Decimal(input.paymentAmount);
+		let remaining = Decimal.max(input.paymentAmount, 0);
+		const take = (owed: Decimal): Decimal => {
+			const applied = Decimal.min(remaining, Decimal.max(owed, 0));
+			remaining = remaining.sub(applied);
+			return applied;
+		};
 
-		// 1. Interest
-		const interestApplied = Decimal.min(remaining, input.interestAmount);
-		remaining = remaining.sub(interestApplied);
-
-		// 2. Commissions
-		const commissionsApplied = Decimal.min(remaining, input.commissionTotal);
-		remaining = remaining.sub(commissionsApplied);
-
-		// 3. Ordinary balance
-		const ordinaryApplied = Decimal.min(remaining, input.ordinaryBalance);
-		remaining = remaining.sub(ordinaryApplied);
-
-		// 4. MSI mensualidad
-		const msiApplied = Decimal.min(remaining, input.msiMensualidadTotal);
-		remaining = remaining.sub(msiApplied);
-
-		// 5. MSCI mensualidad
-		const msciApplied = Decimal.min(remaining, input.msciMensualidadTotal);
-		remaining = remaining.sub(msciApplied);
+		const commissionsApplied = take(input.commissionTotal);
+		const interestApplied = take(input.interestAmount);
+		const principalApplied = take(input.revolvingPrincipal);
+		const msciApplied = take(input.msciMensualidadTotal);
+		const msiApplied = take(input.msiMensualidadTotal);
 
 		return {
-			interestApplied,
 			commissionsApplied,
-			ordinaryApplied,
-			msiApplied,
+			interestApplied,
+			principalApplied,
 			msciApplied,
+			msiApplied,
 			remainder: remaining,
 		};
 	}

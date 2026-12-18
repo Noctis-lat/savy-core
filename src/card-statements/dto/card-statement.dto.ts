@@ -1,15 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
-import { Type } from "class-transformer";
-import {
-	IsBoolean,
-	IsBooleanString,
-	IsDateString,
-	IsEnum,
-	IsNumber,
-	IsOptional,
-	IsString,
-	Min,
-} from "class-validator";
+import { IsBooleanString, IsDateString, IsEnum, IsOptional, IsString } from "class-validator";
 import { TransactionResponseDto } from "../../transactions/dto/transaction.dto";
 
 enum CardStatementSortBy {
@@ -23,19 +13,11 @@ enum SortOrder {
 	desc = "desc",
 }
 
-export class UpdateCardStatementDto {
-	@ApiPropertyOptional({ example: 15000, description: "Amount paid towards this statement" })
-	@IsOptional()
-	@Type(() => Number)
-	@IsNumber()
-	@Min(0)
-	paidAmount?: number;
-
-	@ApiPropertyOptional({ example: true, description: "Whether the statement is fully paid" })
-	@IsOptional()
-	@IsBoolean()
-	isPaid?: boolean;
-}
+/**
+ * paidAmount, remainingBalance and isPaid are derived from the PAYMENT
+ * transactions applied to the statement and cannot be set by the client.
+ */
+export class UpdateCardStatementDto {}
 
 export class CardStatementResponseDto {
 	@ApiProperty({ example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", description: "Statement ID" })
@@ -53,8 +35,14 @@ export class CardStatementResponseDto {
 	@ApiProperty({ example: 15000, description: "Statement balance" })
 	balance!: number;
 
-	@ApiProperty({ example: 750, description: "Minimum payment" })
+	@ApiProperty({ example: 750, description: "Minimum payment (excludes mensualidades)" })
 	minPayment!: number;
+
+	@ApiProperty({
+		example: 1250,
+		description: "Minimum payment plus the mensualidades (MSI/MSCI) billed on this statement",
+	})
+	minPaymentWithInstallments!: number;
 
 	@ApiProperty({ example: 15000, description: "No-interest payment" })
 	noInterestPayment!: number;
@@ -72,7 +60,7 @@ export class CardStatementResponseDto {
 		enum: ["pending", "overdue", "partial", "paid"],
 		example: "pending",
 		description:
-			"Computed display status: pending (due date not reached), overdue (due date passed, paid < PNGI), partial (due date passed, paid ≥ PNGI but < balance), paid (fully settled)",
+			"Computed display status: paid (paid ≥ PNGI), pending (due date not reached), partial (due date passed, minimum payment ≤ paid < PNGI), overdue (due date passed, paid < minimum payment)",
 	})
 	status!: "pending" | "overdue" | "partial" | "paid";
 
@@ -165,8 +153,8 @@ export class InstallmentPurchaseDto {
 	})
 	description!: string | null;
 
-	@ApiProperty({ example: "3000.00", description: "Full purchase amount (2 decimals)" })
-	amount!: string;
+	@ApiProperty({ example: 3000, description: "Full purchase amount" })
+	amount!: number;
 
 	@ApiProperty({ example: "2026-10-05T12:00:00.000Z", description: "Purchase date" })
 	date!: Date;
@@ -191,20 +179,20 @@ export class InstallmentDetailDto {
 	@ApiProperty({ example: 2, description: "totalInstallments − paidInstallments" })
 	remainingInstallments!: number;
 
-	@ApiProperty({ example: "1000.00", description: "Mensualidad (principal + interest)" })
-	monthlyAmount!: string;
+	@ApiProperty({ example: 1000, description: "Mensualidad (principal + interest)" })
+	monthlyAmount!: number;
 
-	@ApiProperty({ example: "1000.00", description: "Principal part of this installment" })
-	principalAmount!: string;
+	@ApiProperty({ example: 1000, description: "Principal part of this installment" })
+	principalAmount!: number;
 
-	@ApiProperty({ example: "0.00", description: "Interest part of this installment (0 for MSI)" })
-	interestAmount!: string;
+	@ApiProperty({ example: 0, description: "Interest part of this installment (0 for MSI)" })
+	interestAmount!: number;
 
 	@ApiProperty({
-		example: "2000.00",
+		example: 2000,
 		description: "Unpaid principal: purchase × remainingInstallments / total (0 if PAID_OFF)",
 	})
-	remainingAmount!: string;
+	remainingAmount!: number;
 
 	@ApiProperty({ enum: ["MSI", "MSCI"], example: "MSI", description: "Installment plan type" })
 	type!: "MSI" | "MSCI";

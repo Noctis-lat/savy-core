@@ -70,7 +70,9 @@ export class CardStatementsController {
 	}
 
 	@Patch(":id")
-	@ApiOperation({ summary: "Update a card statement (mark as paid, adjust amounts)" })
+	@ApiOperation({
+		summary: "Update a card statement (payment fields are derived from PAYMENT transactions)",
+	})
 	@ApiSuccessResponse(200, CardStatementResponseDto, "Returns the updated card statement")
 	@ApiErrorResponse(400, "Validation error or invalid request data")
 	@ApiErrorResponse(401, "Unauthorized")

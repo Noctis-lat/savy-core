@@ -66,6 +66,71 @@ describe("StatementGenerationService", () => {
 		service = module.get(StatementGenerationService);
 	});
 
+	describe("generateForAccount", () => {
+		/** Runs generation for one Oct 15 2026 cut inside a caller-provided tx. */
+		async function generateOneCut(card: object | null) {
+			const tx = createMockTx();
+			tx.creditCard = { findFirst: jest.fn().mockResolvedValue(card) };
+			tx.cardStatement = {
+				findFirst: jest.fn().mockResolvedValue(null),
+				findUnique: jest.fn().mockResolvedValue(null),
+				create: jest.fn().mockResolvedValue({ id: "stmt-1" }),
+			};
+			tx.transaction = {
+				findMany: jest.fn().mockResolvedValue([]),
+				updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+			};
+			tx.installmentPlan = { findMany: jest.fn().mockResolvedValue([]) };
+			tx.account = { findFirst: jest.fn().mockResolvedValue({ balance: new Decimal(0) }) };
+			const realDateNow = Date.now;
+			Date.now = jest.fn(() => new Date(2026, 9, 16).getTime());
+			try {
+				await service.generateForAccount(tx as unknown as Prisma.TransactionClient, "acc-1");
+			} finally {
+				Date.now = realDateNow;
+			}
+			return tx;
+		}
+
+		const card = {
+			id: "card-1",
+			accountId: "acc-1",
+			cutDay: 15,
+			interestRate: new Decimal(0.36),
+			creditLimit: new Decimal(20000),
+			paymentDueDays: 20,
+			createdAt: new Date(2026, 8, 20),
+		};
+
+		it("uses the caller's transaction and marks a statement with PNGI 0 as paid", async () => {
+			calcService.calculatePngi.mockReturnValue(new Decimal(0));
+
+			const tx = await generateOneCut(card);
+
+			expect(prisma.$transaction).not.toHaveBeenCalled();
+			expect(tx.creditCard.findFirst).toHaveBeenCalledWith({
+				where: { accountId: "acc-1", isActive: true },
+			});
+			const data = tx.cardStatement.create.mock.calls[0][0].data;
+			expect(data.isPaid).toBe(true);
+			expect(data.remainingBalance.toNumber()).toBe(0);
+		});
+
+		it("leaves a statement that owes money unpaid, with remainingBalance = PNGI", async () => {
+			const tx = await generateOneCut(card);
+
+			const data = tx.cardStatement.create.mock.calls[0][0].data;
+			expect(data.isPaid).toBe(false);
+			expect(data.remainingBalance.toNumber()).toBe(1000);
+		});
+
+		it("does nothing for an account without an active credit card", async () => {
+			const tx = await generateOneCut(null);
+
+			expect(tx.cardStatement.findFirst).not.toHaveBeenCalled();
+		});
+	});
+
 	describe("generatePending", () => {
 		it("generates a single statement when one cut date has passed with no prior statement", async () => {
 			configService.get.mockImplementation((key: string) => {

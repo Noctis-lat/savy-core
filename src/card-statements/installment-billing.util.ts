@@ -4,6 +4,10 @@ import { Prisma } from "../generated/prisma/client";
 type Decimal = Prisma.Decimal;
 const Decimal = Prisma.Decimal;
 
+function toMoney(value: Decimal): number {
+	return new Decimal(value).toDecimalPlaces(2).toNumber();
+}
+
 /** Label used for installment rows whose purchase has no description. */
 const FALLBACK_PURCHASE_DESCRIPTION = "Installment purchase";
 
@@ -69,23 +73,23 @@ export interface InstallmentDetail {
 	billedInstallments: number;
 	paidInstallments: number;
 	remainingInstallments: number;
-	monthlyAmount: string;
-	principalAmount: string;
-	interestAmount: string;
-	remainingAmount: string;
+	monthlyAmount: number;
+	principalAmount: number;
+	interestAmount: number;
+	remainingAmount: number;
 	type: InstallmentPlanType;
 	status: InstallmentPlanStatus;
 	purchase: {
 		id: string;
 		description: string | null;
-		amount: string;
+		amount: number;
 		date: Date;
 	};
 }
 
 /**
  * Describes one installment row for the statement detail. Money values are
- * strings with 2 decimals (same convention as availableCredit).
+ * numbers rounded to 2 decimals.
  *
  * paidInstallments counts installment rows whose statement is paid; a PAID_OFF
  * plan counts all of its installments as paid. remainingAmount is the unpaid
@@ -115,16 +119,16 @@ export function buildInstallmentDetail(
 		billedInstallments: plan.installments.length,
 		paidInstallments: paid,
 		remainingInstallments: remaining,
-		monthlyAmount: new Decimal(plan.monthlyAmount).toFixed(2),
-		principalAmount: principal.toFixed(2),
-		interestAmount: interest.toFixed(2),
-		remainingAmount: purchaseAmount.mul(remaining).div(total).toFixed(2),
+		monthlyAmount: toMoney(plan.monthlyAmount),
+		principalAmount: toMoney(principal),
+		interestAmount: toMoney(interest),
+		remainingAmount: toMoney(purchaseAmount.mul(remaining).div(total)),
 		type: plan.type,
 		status: plan.status,
 		purchase: {
 			id: plan.transaction.id,
 			description: plan.transaction.description,
-			amount: purchaseAmount.toFixed(2),
+			amount: toMoney(purchaseAmount),
 			date: plan.transaction.date,
 		},
 	};

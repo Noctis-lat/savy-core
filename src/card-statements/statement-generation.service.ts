@@ -72,46 +72,64 @@ export class StatementGenerationService {
 	}
 
 	/**
+	 * Generates the missing statements of the active credit card backed by
+	 * `accountId`, inside the caller's transaction. No-op for other accounts.
+	 * Callers must run it before applying their own balance effect: periods are
+	 * rebuilt by rolling back the current balance over the stored transactions.
+	 */
+	async generateForAccount(tx: Prisma.TransactionClient, accountId: string): Promise<void> {
+		const card = await tx.creditCard.findFirst({ where: { accountId, isActive: true } });
+		if (card) {
+			await this.generateCardPeriods(tx, card);
+		}
+	}
+
+	/**
 	 * Generates all missing statements for a single credit card inside one
 	 * Prisma transaction. All-or-nothing: if any period fails, none are
 	 * committed.
 	 */
 	private async generateForCard(card: CreditCardForGeneration): Promise<void> {
-		await this.prisma.$transaction(async (tx) => {
-			// Latest active statement: cancelled (isActive = false) ones are not a cursor
-			const lastStatement = await tx.cardStatement.findFirst({
-				where: { creditCardId: card.id, isActive: true },
-				orderBy: { periodEnd: "desc" },
-				take: 1,
-			});
+		await this.prisma.$transaction((tx) => this.generateCardPeriods(tx, card));
+	}
 
-			const now = new Date(Date.now());
-			const maxCatchUp = this.getMaxCatchUpPeriods();
-			const missed = this.computeMissedPeriods(
-				lastStatement?.periodEnd ?? null,
-				card.cutDay,
-				card.createdAt,
-				now,
-			);
-
-			// Keep the most recent periods. Balances roll back from the current
-			// account.balance, so skipping older periods does not break them.
-			const skipped = Math.max(missed.length - maxCatchUp, 0);
-			const periods = missed.slice(skipped);
-			if (skipped > 0) {
-				this.logger.warn(
-					`Card ${card.id}: ${missed.length} missed periods exceed max catch-up of ${maxCatchUp}. ` +
-						`Generating the most recent ${maxCatchUp}, skipped ${skipped} older.`,
-				);
-			}
-
-			// When older periods are skipped, the statement right before the first generated
-			// one does not exist, so that period is treated like a first statement.
-			let previous: PreviousStatement | null = skipped > 0 ? null : lastStatement;
-			for (const period of periods) {
-				previous = await this.generatePeriod(tx, card, period, previous);
-			}
+	private async generateCardPeriods(
+		tx: Prisma.TransactionClient,
+		card: CreditCardForGeneration,
+	): Promise<void> {
+		// Latest active statement: cancelled (isActive = false) ones are not a cursor
+		const lastStatement = await tx.cardStatement.findFirst({
+			where: { creditCardId: card.id, isActive: true },
+			orderBy: { periodEnd: "desc" },
+			take: 1,
 		});
+
+		const now = new Date(Date.now());
+		const maxCatchUp = this.getMaxCatchUpPeriods();
+		const missed = this.computeMissedPeriods(
+			lastStatement?.periodEnd ?? null,
+			card.cutDay,
+			card.createdAt,
+			now,
+		);
+
+		// Keep the most recent periods. Balances roll back from the current
+		// account.balance, so skipping older periods does not break them.
+		const skipped = Math.max(missed.length - maxCatchUp, 0);
+		const periods = missed.slice(skipped);
+		if (skipped > 0) {
+			this.logger.warn(
+				`Card ${card.id}: ${missed.length} missed periods exceed max catch-up of ${maxCatchUp}. ` +
+					`Generating the most recent ${maxCatchUp}, skipped ${skipped} older.`,
+			);
+		}
+
+		// When older periods are skipped, the statement right before the first generated
+		// one does not exist, so that period is treated like a first statement.
+		let previous: PreviousStatement | null = skipped > 0 ? null : lastStatement;
+		for (const period of periods) {
+			previous = await this.generatePeriod(tx, card, period, previous);
+		}
 	}
 
 	/**
@@ -269,6 +287,9 @@ export class StatementGenerationService {
 				noInterestPayment,
 				interestAmount: interestTotal,
 				paymentDueDate,
+				// Nothing owed (PNGI 0, e.g. saldo a favor) means the statement is settled
+				remainingBalance: noInterestPayment,
+				isPaid: noInterestPayment.lte(0),
 				isGenerated: true,
 			},
 		});

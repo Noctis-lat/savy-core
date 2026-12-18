@@ -2,6 +2,7 @@ import { BadRequestException } from "@nestjs/common";
 import { Test, type TestingModule } from "@nestjs/testing";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
+import { StatementGenerationService } from "../card-statements/statement-generation.service";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
@@ -11,6 +12,8 @@ import {
 	UpdateTransactionDto,
 } from "./dto/transaction.dto";
 import { TransactionsService } from "./transactions.service";
+
+const generation = { generateForAccount: jest.fn() };
 
 const Decimal = Prisma.Decimal;
 
@@ -35,6 +38,7 @@ describe("TransactionsService", () => {
 		const module: TestingModule = await Test.createTestingModule({
 			providers: [
 				TransactionsService,
+				{ provide: StatementGenerationService, useValue: generation },
 				{ provide: PrismaService, useValue: prisma },
 				{ provide: CreditCalculationService, useValue: {} },
 			],
@@ -166,6 +170,7 @@ describe("TransactionsService — over-limit validation (create)", () => {
 		const module: TestingModule = await Test.createTestingModule({
 			providers: [
 				TransactionsService,
+				{ provide: StatementGenerationService, useValue: generation },
 				{ provide: PrismaService, useValue: prisma },
 				{ provide: CreditCalculationService, useValue: {} },
 			],
@@ -448,6 +453,7 @@ describe("TransactionsService — installment plan creation (create)", () => {
 		const module: TestingModule = await Test.createTestingModule({
 			providers: [
 				TransactionsService,
+				{ provide: StatementGenerationService, useValue: generation },
 				{ provide: PrismaService, useValue: prisma },
 				{ provide: CreditCalculationService, useValue: calcService },
 			],
@@ -543,174 +549,337 @@ describe("TransactionsService — installment plan creation (create)", () => {
 	});
 });
 
-// ─── PAYMENT Waterfall to Statement (T-039) ─────────────────────────────
+// ─── PAYMENT application to statement ───────────────────────────────────
 //
-// Spec: statement-generation/spec.md (Payment Waterfall Application)
-// On PAYMENT to CREDIT account: find latest unpaid statement, apply waterfall,
-// update paidAmount/remainingBalance/isPaid/updatedAt.
+// A PAYMENT to a CREDIT card is applied to the latest active statement cut
+// before it: commissions → interest (+IVA) → revolving → MSCI → MSI, capped at
+// the PNGI still owed. The breakdown is stored on the payment and reversed on
+// edit/delete.
 
-describe("TransactionsService — PAYMENT waterfall to statement (create)", () => {
+describe("TransactionsService — PAYMENT application to statement", () => {
 	let service: TransactionsService;
-	let prisma: {
-		account: Record<string, jest.Mock>;
-		transaction: Record<string, jest.Mock>;
-		category: Record<string, jest.Mock>;
-		creditCard: Record<string, jest.Mock>;
-		installmentPlan: Record<string, jest.Mock>;
-		cardStatement: Record<string, jest.Mock>;
-		$transaction: jest.Mock;
+	let prisma: { transaction: { findFirst: jest.Mock }; $transaction: jest.Mock };
+	let tx: Record<string, Record<string, jest.Mock>>;
+
+	const source = { id: "acc-debit", type: "DEBIT", balance: new Decimal(10000), profileId: "p1" };
+	const card = { id: "acc-credit", type: "CREDIT", balance: new Decimal(9000), profileId: "p1" };
+	// PNGI 5000 = 100 commission + 300 interest + 4100 revolving + 300 MSCI + 200 MSI
+	const statement = {
+		id: "stmt-1",
+		creditCardId: "card-1",
+		periodEnd: new Date("2026-11-01T00:00:00.000Z"),
+		isPaid: false,
+		paidAmount: new Decimal(0),
+		interestAmount: new Decimal(300),
+		noInterestPayment: new Decimal(5000),
 	};
-	let calcService: { applyPaymentWaterfall: jest.Mock };
+	const linked = [
+		{ type: "EXPENSE", amount: new Decimal(100), commissionType: "LATE_PAYMENT", billedPlan: null },
+		{
+			type: "EXPENSE",
+			amount: new Decimal(300),
+			commissionType: "INTEREST_CHARGE",
+			billedPlan: null,
+		},
+		{ type: "EXPENSE", amount: new Decimal(2500), commissionType: null, billedPlan: null },
+		{
+			type: "INSTALLMENT",
+			amount: new Decimal(300),
+			commissionType: null,
+			billedPlan: { type: "MSCI" },
+		},
+		{
+			type: "INSTALLMENT",
+			amount: new Decimal(200),
+			commissionType: null,
+			billedPlan: { type: "MSI" },
+		},
+	];
+
+	/** cardStatement.findFirst by query shape: by id, next statement, or payment target. */
+	const statements = (byId: object, target: object | null = statement) =>
+		jest.fn().mockImplementation(({ where }) => {
+			if (where.id) return byId;
+			if (where.periodEnd?.gt) return null;
+			return target;
+		});
+
+	/** Unapplied payments returned for a statement window re-application. */
+	let unapplied: object[];
+	let cardBalance: Prisma.Decimal;
 
 	beforeEach(async () => {
-		calcService = {
-			applyPaymentWaterfall: jest.fn().mockReturnValue({
-				interestApplied: new Decimal(300),
-				commissionsApplied: new Decimal(200),
-				ordinaryApplied: new Decimal(100),
-				msiApplied: new Decimal(0),
-				msciApplied: new Decimal(0),
-				remainder: new Decimal(0),
-			}),
+		unapplied = [];
+		cardBalance = card.balance;
+		generation.generateForAccount.mockReset();
+		tx = {
+			account: {
+				findFirst: jest
+					.fn()
+					.mockImplementation(({ where }) =>
+						where.id === "acc-debit" ? source : { ...card, balance: cardBalance },
+					),
+				update: jest.fn().mockResolvedValue({}),
+			},
+			transaction: {
+				create: jest.fn().mockResolvedValue({ id: "tx-pay" }),
+				update: jest.fn().mockImplementation(({ where, data }) => ({ id: where.id, ...data })),
+				delete: jest.fn().mockResolvedValue({}),
+				findMany: jest
+					.fn()
+					.mockImplementation(({ where }) => (where.statementId ? linked : unapplied)),
+				findFirst: jest.fn().mockResolvedValue(null),
+				aggregate: jest.fn().mockResolvedValue({ _sum: {} }),
+			},
+			category: { findFirst: jest.fn() },
+			creditCard: {
+				findFirst: jest.fn().mockResolvedValue({ id: "card-1", accountId: "acc-credit" }),
+			},
+			cardStatement: {
+				findFirst: statements(statement),
+				update: jest.fn().mockResolvedValue({}),
+			},
+			installmentPlan: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
 		};
-
 		prisma = {
-			account: {},
-			transaction: {},
-			category: {},
-			creditCard: {},
-			installmentPlan: {},
-			cardStatement: {},
-			$transaction: jest.fn(),
+			transaction: { findFirst: jest.fn() },
+			$transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)),
 		};
-
 		const module: TestingModule = await Test.createTestingModule({
 			providers: [
 				TransactionsService,
+				{ provide: StatementGenerationService, useValue: generation },
+				CreditCalculationService,
 				{ provide: PrismaService, useValue: prisma },
-				{ provide: CreditCalculationService, useValue: calcService },
 			],
 		}).compile();
 		service = module.get(TransactionsService);
 	});
 
-	/**
-	 * Sets up a PAYMENT from a DEBIT source to a CREDIT destination.
-	 * The source account is returned first, the destination second.
-	 */
-	function setupPaymentMocks(opts: {
-		sourceBalance: Prisma.Decimal;
-		creditBalance: Prisma.Decimal;
-		unpaidStatement?: {
-			id: string;
-			balance: Prisma.Decimal;
-			paidAmount: Prisma.Decimal;
-			interestAmount: Prisma.Decimal;
-		} | null;
-		periodTransactions?: Array<{
-			type: string;
-			amount: Prisma.Decimal;
-			commissionType: string | null;
-		}>;
-	}) {
-		const sourceAccount = {
-			id: "acc-debit",
-			type: "DEBIT",
-			balance: opts.sourceBalance,
-			profileId: "p1",
-		};
-		const creditAccount = {
-			id: "acc-credit",
-			type: "CREDIT",
-			balance: opts.creditBalance,
-			profileId: "p1",
-		};
-		const tx: Record<string, Record<string, jest.Mock>> = {};
-		tx.account = {
-			findFirst: jest
-				.fn()
-				.mockResolvedValueOnce(sourceAccount)
-				.mockResolvedValueOnce(creditAccount),
-			update: jest.fn().mockResolvedValue(sourceAccount),
-		};
-		tx.transaction = {
-			create: jest.fn().mockResolvedValue({ id: "tx-payment", type: "PAYMENT" }),
-			findMany: jest.fn().mockResolvedValue(opts.periodTransactions ?? []),
-		};
-		tx.category = { findFirst: jest.fn().mockResolvedValue(null) };
-		tx.creditCard = { findFirst: jest.fn().mockResolvedValue(null) };
-		tx.installmentPlan = {
-			create: jest.fn().mockResolvedValue({}),
-			findMany: jest.fn().mockResolvedValue([]),
-		};
-		tx.cardStatement = {
-			findFirst: jest.fn().mockResolvedValue(opts.unpaidStatement ?? null),
-			update: jest.fn().mockResolvedValue({}),
-		};
-		prisma.$transaction.mockImplementation(async (cb: (tx: unknown) => Promise<unknown>) => {
-			return cb(tx);
-		});
-		return tx;
-	}
-
-	it("(1) PAYMENT on CREDIT with unpaid statement → cardStatement.update with paidAmount increment", async () => {
-		const tx = setupPaymentMocks({
-			sourceBalance: new Decimal(10000),
-			creditBalance: new Decimal(5000),
-			unpaidStatement: {
-				id: "stmt-unpaid",
-				balance: new Decimal(5000),
-				paidAmount: new Decimal(0),
-				interestAmount: new Decimal(300),
-			},
-			periodTransactions: [{ type: "EXPENSE", amount: new Decimal(2000), commissionType: null }],
-		});
-
-		const dto = {
+	const pay = (amount: number) =>
+		service.create("p1", {
 			accountId: "acc-debit",
 			destinationAccountId: "acc-credit",
-			categoryId: undefined,
 			type: "PAYMENT" as TxType,
-			amount: 600,
-			description: "payment",
-			note: undefined,
-			date: undefined,
-		} as unknown as CreateTransactionDto;
+			amount,
+			date: "2026-11-10T12:00:00.000Z",
+		} as unknown as CreateTransactionDto);
 
-		await service.create("p1", dto);
+	const breakdownOf = () => {
+		const data = tx.transaction.update.mock.calls[0][0].data;
+		return [
+			data.appliedCommissions,
+			data.appliedInterest,
+			data.appliedPrincipal,
+			data.appliedInstallments,
+		].map((d: Prisma.Decimal) => d.toNumber());
+	};
 
-		expect(tx.cardStatement.update).toHaveBeenCalledTimes(1);
-		const updateCall = tx.cardStatement.update.mock.calls[0][0];
-		expect(updateCall.where.id).toBe("stmt-unpaid");
-		expect(updateCall.data.paidAmount).toEqual({ increment: 600 });
-		// 600 paid < 5000 balance → not fully paid
-		expect(updateCall.data.isPaid).toBe(false);
-		expect(updateCall.data.remainingBalance).toBeDefined();
-		expect(updateCall.data.updatedAt).toBeDefined();
+	it("targets the latest active statement cut before the payment", async () => {
+		await pay(600);
+
+		expect(tx.cardStatement.findFirst).toHaveBeenCalledWith({
+			where: {
+				creditCard: { accountId: "acc-credit" },
+				isActive: true,
+				periodEnd: { lt: new Date("2026-11-10T12:00:00.000Z") },
+			},
+			orderBy: { periodEnd: "desc" },
+		});
 	});
 
-	it("(2) PAYMENT on CREDIT with no unpaid statement → no statement update (saldo a favor)", async () => {
-		const tx = setupPaymentMocks({
-			sourceBalance: new Decimal(10000),
-			creditBalance: new Decimal(0),
-			unpaidStatement: null,
+	it("counts INTEREST_CHARGE only as interest, and applies commissions first", async () => {
+		await pay(600);
+
+		expect(breakdownOf()).toEqual([100, 300, 200, 0]);
+		const update = tx.cardStatement.update.mock.calls[0][0];
+		expect(update.data.paidAmount.toNumber()).toBe(600);
+		expect(update.data.remainingBalance.toNumber()).toBe(4400);
+		expect(update.data.isPaid).toBe(false);
+	});
+
+	it("caps the application at the PNGI; the excess only lowers the card balance", async () => {
+		await pay(7000);
+
+		expect(breakdownOf()).toEqual([100, 300, 4100, 500]);
+		const update = tx.cardStatement.update.mock.calls[0][0];
+		expect(update.data.paidAmount.toNumber()).toBe(5000);
+		expect(update.data.remainingBalance.toNumber()).toBe(0);
+		expect(update.data.isPaid).toBe(true);
+		expect(tx.account.update).toHaveBeenCalledWith({
+			where: { id: "acc-credit" },
+			data: { balance: { decrement: 7000 } },
+		});
+	});
+
+	it("subtracts what earlier payments already covered", async () => {
+		tx.cardStatement.findFirst.mockResolvedValue({ ...statement, paidAmount: new Decimal(4600) });
+		tx.transaction.aggregate.mockResolvedValue({
+			_sum: {
+				appliedCommissions: new Decimal(100),
+				appliedInterest: new Decimal(300),
+				appliedPrincipal: new Decimal(4100),
+				appliedInstallments: new Decimal(100),
+			},
 		});
 
-		const dto = {
-			accountId: "acc-debit",
-			destinationAccountId: "acc-credit",
-			categoryId: undefined,
-			type: "PAYMENT" as TxType,
-			amount: 500,
-			description: "overpayment",
-			note: undefined,
-			date: undefined,
-		} as unknown as CreateTransactionDto;
+		await pay(1000);
 
-		await service.create("p1", dto);
+		// 400 left: MSCI 200 left, then MSI 200
+		expect(breakdownOf()).toEqual([0, 0, 0, 400]);
+	});
+
+	it("does not touch a statement that is already paid", async () => {
+		tx.cardStatement.findFirst.mockResolvedValue({ ...statement, isPaid: true });
+
+		await pay(500);
 
 		expect(tx.cardStatement.update).not.toHaveBeenCalled();
-		expect(tx.cardStatement.findFirst).toHaveBeenCalledTimes(1);
+		expect(tx.transaction.update).not.toHaveBeenCalled();
+	});
+
+	it("deleting an applied PAYMENT reverses its breakdown and reopens plans it paid off", async () => {
+		prisma.transaction.findFirst.mockResolvedValue({
+			id: "tx-pay",
+			type: "PAYMENT",
+			accountId: "acc-debit",
+			destinationAccountId: "acc-credit",
+			amount: new Decimal(600),
+			statementId: null,
+			appliedStatementId: "stmt-1",
+			appliedCommissions: new Decimal(100),
+			appliedInterest: new Decimal(300),
+			appliedPrincipal: new Decimal(200),
+			appliedInstallments: new Decimal(0),
+		});
+		tx.cardStatement.findFirst = statements({ ...statement, paidAmount: new Decimal(5000) });
+
+		await service.remove("tx-pay", "p1");
+
+		const update = tx.cardStatement.update.mock.calls[0][0];
+		expect(update.data.paidAmount.toNumber()).toBe(4400);
+		expect(update.data.remainingBalance.toNumber()).toBe(600);
+		expect(update.data.isPaid).toBe(false);
+		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
+			where: { paidOffByTransactionId: "tx-pay", status: "PAID_OFF" },
+			data: { status: "ACTIVE", paidOffByTransactionId: null },
+		});
+		expect(tx.transaction.delete).toHaveBeenCalledWith({ where: { id: "tx-pay" } });
+	});
+
+	it("editing an applied PAYMENT reverses it, then reapplies the new amount", async () => {
+		prisma.transaction.findFirst.mockResolvedValue({
+			id: "tx-pay",
+			type: "PAYMENT",
+			accountId: "acc-debit",
+			destinationAccountId: "acc-credit",
+			categoryId: null,
+			amount: new Decimal(600),
+			date: new Date("2026-11-10T12:00:00.000Z"),
+			statementId: null,
+			appliedStatementId: "stmt-1",
+			appliedCommissions: new Decimal(100),
+			appliedInterest: new Decimal(300),
+			appliedPrincipal: new Decimal(200),
+			appliedInstallments: new Decimal(0),
+		});
+		tx.cardStatement.findFirst = statements({ ...statement, paidAmount: new Decimal(600) });
+
+		await service.update("tx-pay", "p1", { amount: 1000, date: "2026-11-10T12:00:00.000Z" });
+
+		const [reverse, reapply] = tx.cardStatement.update.mock.calls.map((c) => c[0].data);
+		expect(reverse.paidAmount.toNumber()).toBe(0);
+		expect(reapply.paidAmount.toNumber()).toBe(1000);
+		expect(tx.transaction.update).toHaveBeenCalledWith({
+			where: { id: "tx-pay" },
+			data: expect.objectContaining({ appliedStatementId: null }),
+		});
+	});
+
+	const appliedPayment = (id: string, amount: number) => ({
+		id,
+		type: "PAYMENT",
+		accountId: "acc-debit",
+		destinationAccountId: "acc-credit",
+		amount: new Decimal(amount),
+		statementId: null,
+		appliedStatementId: "stmt-1",
+		appliedCommissions: new Decimal(100),
+		appliedInterest: new Decimal(300),
+		appliedPrincipal: new Decimal(amount - 400),
+		appliedInstallments: new Decimal(0),
+	});
+
+	it("generates pending statements before storing the payment, then applies it to the new one", async () => {
+		const stmtN = { ...statement, id: "stmt-N" };
+		tx.cardStatement.findFirst = statements(stmtN, null);
+		const order: string[] = [];
+		generation.generateForAccount.mockImplementation(async () => {
+			order.push("generate");
+			tx.cardStatement.findFirst = statements(stmtN, stmtN);
+		});
+		tx.transaction.create.mockImplementation(async () => {
+			order.push("create");
+			return { id: "tx-pay" };
+		});
+
+		await pay(600);
+
+		expect(generation.generateForAccount).toHaveBeenCalledWith(tx, "acc-credit");
+		expect(order).toEqual(["generate", "create"]);
+		expect(tx.cardStatement.update.mock.calls[0][0].where.id).toBe("stmt-N");
+	});
+
+	it("returns the payment with its applied breakdown", async () => {
+		const result = await pay(600);
+
+		expect(result).toMatchObject({ id: "tx-pay", appliedStatementId: "stmt-1" });
+	});
+
+	it("re-applies a later unapplied payment when the one that paid the statement is deleted", async () => {
+		// A paid the whole PNGI; B (recorded later) found the statement paid and was not applied
+		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 5000));
+		tx.cardStatement.findFirst = statements(
+			{ ...statement, paidAmount: new Decimal(5000) },
+			statement,
+		);
+		unapplied = [
+			{ id: "tx-B", date: new Date("2026-11-12T12:00:00.000Z"), amount: new Decimal(1000) },
+		];
+
+		await service.remove("tx-A", "p1");
+
+		expect(tx.transaction.findMany).toHaveBeenCalledWith(
+			expect.objectContaining({
+				where: expect.objectContaining({
+					id: { not: "tx-A" },
+					appliedStatementId: null,
+					date: { gt: statement.periodEnd },
+				}),
+			}),
+		);
+		expect(tx.transaction.update).toHaveBeenCalledWith({
+			where: { id: "tx-B" },
+			data: expect.objectContaining({ appliedStatementId: "stmt-1" }),
+		});
+		const lastUpdate = tx.cardStatement.update.mock.calls.at(-1)?.[0];
+		expect(lastUpdate.data.paidAmount.toNumber()).toBe(1000);
+	});
+
+	it("re-stamps PAID_OFF plans to the latest remaining credit when the card stays cleared", async () => {
+		cardBalance = new Decimal(-100);
+		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
+		tx.transaction.findFirst.mockResolvedValue({ id: "tx-older" });
+
+		await service.remove("tx-A", "p1");
+
+		expect(tx.transaction.findFirst).toHaveBeenCalledWith(
+			expect.objectContaining({ where: expect.objectContaining({ id: { not: "tx-A" } }) }),
+		);
+		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
+			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
+			data: { paidOffByTransactionId: "tx-older" },
+		});
 	});
 });
 
@@ -747,6 +916,7 @@ describe("TransactionsService — applyBalance direction by account type (sign c
 		const module: TestingModule = await Test.createTestingModule({
 			providers: [
 				TransactionsService,
+				{ provide: StatementGenerationService, useValue: generation },
 				{ provide: PrismaService, useValue: prisma },
 				{ provide: CreditCalculationService, useValue: {} },
 			],
@@ -1013,6 +1183,7 @@ describe("TransactionsService — early payoff marks installment plans PAID_OFF 
 		const module: TestingModule = await Test.createTestingModule({
 			providers: [
 				TransactionsService,
+				{ provide: StatementGenerationService, useValue: generation },
 				{ provide: PrismaService, useValue: prisma },
 				{ provide: CreditCalculationService, useValue: {} },
 			],
@@ -1062,7 +1233,7 @@ describe("TransactionsService — early payoff marks installment plans PAID_OFF 
 		});
 		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
 			where: { status: "ACTIVE", transaction: { accountId: "acc-dest" } },
-			data: { status: "PAID_OFF" },
+			data: { status: "PAID_OFF", paidOffByTransactionId: "tx-payment" },
 		});
 	});
 
@@ -1115,6 +1286,7 @@ describe("TransactionsService — INSTALLMENT rows are read-only", () => {
 		const module: TestingModule = await Test.createTestingModule({
 			providers: [
 				TransactionsService,
+				{ provide: StatementGenerationService, useValue: generation },
 				{ provide: PrismaService, useValue: prisma },
 				{ provide: CreditCalculationService, useValue: {} },
 			],

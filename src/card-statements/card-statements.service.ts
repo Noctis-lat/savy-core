@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from "@nestjs/common";
 import type { CardStatement, Transaction } from "../generated/prisma/client";
+import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { UpdateCardStatementDto } from "./dto/card-statement.dto";
 import {
@@ -12,8 +13,12 @@ import { computeStatementStatus, type StatementStatus } from "./statement-status
 /** A statement transaction; INSTALLMENT rows carry their plan summary. */
 export type StatementTransaction = Transaction & { installment: InstallmentDetail | null };
 
-/** Response shape with computed status field. */
-export type CardStatementWithComputed = CardStatement & { status: StatementStatus };
+/** Response shape with computed fields. */
+export type CardStatementWithComputed = CardStatement & {
+	status: StatementStatus;
+	/** minPayment + the mensualidades billed on this statement. */
+	minPaymentWithInstallments: number;
+};
 
 @Injectable()
 export class CardStatementsService {
@@ -40,10 +45,15 @@ export class CardStatementsService {
 			},
 			orderBy: { [sortBy]: order },
 		});
-		return statements.map((s) => this.toResponseDto(s));
+		const installments = await this.installmentTotals(statements.map((s) => s.id));
+		return statements.map((s) => this.toResponseDto(s, installments.get(s.id)));
 	}
 
 	async findOne(id: string, profileId: string): Promise<CardStatementWithComputed> {
+		return this.withInstallments(await this.findOwned(id, profileId));
+	}
+
+	private async findOwned(id: string, profileId: string): Promise<CardStatement> {
 		const statement = await this.prisma.cardStatement.findFirst({
 			where: {
 				id,
@@ -53,7 +63,7 @@ export class CardStatementsService {
 		if (!statement) {
 			throw new NotFoundException("Card statement not found");
 		}
-		return this.toResponseDto(statement);
+		return statement;
 	}
 
 	/**
@@ -67,7 +77,7 @@ export class CardStatementsService {
 	 * in a single batch query (no N+1).
 	 */
 	async findTransactions(id: string, profileId: string): Promise<StatementTransaction[]> {
-		await this.findOne(id, profileId);
+		await this.findOwned(id, profileId);
 		const rows = await this.prisma.transaction.findMany({
 			where: { statementId: id },
 			orderBy: [{ date: "asc" }, { createdAt: "asc" }],
@@ -127,37 +137,65 @@ export class CardStatementsService {
 		profileId: string,
 		dto: UpdateCardStatementDto,
 	): Promise<CardStatementWithComputed> {
-		await this.findOne(id, profileId);
+		await this.findOwned(id, profileId);
 		const statement = await this.prisma.cardStatement.update({
 			where: { id },
 			data: dto,
 		});
-		return this.toResponseDto(statement);
+		return this.withInstallments(statement);
 	}
 
 	async remove(id: string, profileId: string): Promise<void> {
-		await this.findOne(id, profileId);
+		await this.findOwned(id, profileId);
 		await this.prisma.cardStatement.update({ where: { id }, data: { isActive: false } });
 	}
 
 	async activate(id: string, profileId: string): Promise<CardStatementWithComputed> {
-		await this.findOne(id, profileId);
+		await this.findOwned(id, profileId);
 		const statement = await this.prisma.cardStatement.update({
 			where: { id },
 			data: { isActive: true },
 		});
-		return this.toResponseDto(statement);
+		return this.withInstallments(statement);
 	}
 
 	async removePermanent(id: string, profileId: string): Promise<void> {
-		await this.findOne(id, profileId);
+		await this.findOwned(id, profileId);
 		await this.prisma.cardStatement.delete({ where: { id } });
 	}
 
-	private toResponseDto(statement: CardStatement): CardStatementWithComputed {
+	/** Sum of the INSTALLMENT rows (mensualidades) billed on each statement. */
+	private async installmentTotals(statementIds: string[]): Promise<Map<string, Prisma.Decimal>> {
+		if (statementIds.length === 0) {
+			return new Map();
+		}
+		const rows = await this.prisma.transaction.groupBy({
+			by: ["statementId"],
+			where: { statementId: { in: statementIds }, type: "INSTALLMENT" },
+			_sum: { amount: true },
+		});
+		return new Map(
+			rows
+				.filter((r) => r.statementId !== null)
+				.map((r) => [r.statementId as string, new Prisma.Decimal(r._sum.amount ?? 0)]),
+		);
+	}
+
+	private async withInstallments(statement: CardStatement): Promise<CardStatementWithComputed> {
+		const installments = await this.installmentTotals([statement.id]);
+		return this.toResponseDto(statement, installments.get(statement.id));
+	}
+
+	private toResponseDto(
+		statement: CardStatement,
+		installments: Prisma.Decimal = new Prisma.Decimal(0),
+	): CardStatementWithComputed {
 		return {
 			...statement,
 			status: computeStatementStatus(statement),
+			minPaymentWithInstallments: new Prisma.Decimal(statement.minPayment)
+				.add(installments)
+				.toNumber(),
 		};
 	}
 }

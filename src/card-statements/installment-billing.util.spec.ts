@@ -99,16 +99,16 @@ describe("buildInstallmentDetail", () => {
 			billedInstallments: 2,
 			paidInstallments: 1,
 			remainingInstallments: 2,
-			monthlyAmount: "1000.00",
-			principalAmount: "1000.00",
-			interestAmount: "0.00",
-			remainingAmount: "2000.00",
+			monthlyAmount: 1000,
+			principalAmount: 1000,
+			interestAmount: 0,
+			remainingAmount: 2000,
 			type: "MSI",
 			status: "ACTIVE",
 			purchase: {
 				id: "tx-purchase",
 				description: "Laptop",
-				amount: "3000.00",
+				amount: 3000,
 				date: purchase.date,
 			},
 		});
@@ -126,11 +126,11 @@ describe("buildInstallmentDetail", () => {
 			}),
 		);
 
-		expect(detail.principalAmount).toBe("500.00");
-		expect(detail.interestAmount).toBe("60.00");
+		expect(detail.principalAmount).toBe(500);
+		expect(detail.interestAmount).toBe(60);
 		expect(detail.paidInstallments).toBe(0);
 		expect(detail.remainingInstallments).toBe(12);
-		expect(detail.remainingAmount).toBe("6000.00");
+		expect(detail.remainingAmount).toBe(6000);
 	});
 
 	it("counts every installment as paid when the plan was PAID_OFF", () => {
@@ -138,7 +138,7 @@ describe("buildInstallmentDetail", () => {
 
 		expect(detail.paidInstallments).toBe(3);
 		expect(detail.remainingInstallments).toBe(0);
-		expect(detail.remainingAmount).toBe("0.00");
+		expect(detail.remainingAmount).toBe(0);
 		expect(detail.billedInstallments).toBe(2);
 	});
 

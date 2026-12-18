@@ -380,87 +380,52 @@ describe("CreditCalculationService", () => {
 	});
 
 	describe("applyPaymentWaterfall", () => {
-		it("partial interest: 600 payment, 500 interest, 200 commissions → 500 interest, 100 commissions, remainder 0", () => {
-			const result = service.applyPaymentWaterfall({
-				paymentAmount: new Decimal(600),
-				interestAmount: new Decimal(500),
-				commissionTotal: new Decimal(200),
-				ordinaryBalance: new Decimal(2000),
-				msiMensualidadTotal: new Decimal(0),
-				msciMensualidadTotal: new Decimal(0),
+		const owed = {
+			commissionTotal: new Decimal(200),
+			interestAmount: new Decimal(500),
+			revolvingPrincipal: new Decimal(2000),
+			msciMensualidadTotal: new Decimal(300),
+			msiMensualidadTotal: new Decimal(400),
+		};
+		const applied = (paymentAmount: number) => {
+			const r = service.applyPaymentWaterfall({
+				...owed,
+				paymentAmount: new Decimal(paymentAmount),
 			});
-			expect(result.interestApplied.toFixed(2)).toBe("500.00");
-			expect(result.commissionsApplied.toFixed(2)).toBe("100.00");
-			expect(result.ordinaryApplied.toFixed(2)).toBe("0.00");
-			expect(result.msiApplied.toFixed(2)).toBe("0.00");
-			expect(result.msciApplied.toFixed(2)).toBe("0.00");
-			expect(result.remainder.toFixed(2)).toBe("0.00");
+			return [
+				r.commissionsApplied,
+				r.interestApplied,
+				r.principalApplied,
+				r.msciApplied,
+				r.msiApplied,
+				r.remainder,
+			].map((d) => d.toNumber());
+		};
+
+		it("covers commissions before interest (IVA included)", () => {
+			expect(applied(600)).toEqual([200, 400, 0, 0, 0, 0]);
 		});
 
-		it("full coverage with remainder: 2500 payment covers 300 interest + 100 commissions + 2000 ordinary → remainder 100", () => {
-			const result = service.applyPaymentWaterfall({
-				paymentAmount: new Decimal(2500),
-				interestAmount: new Decimal(300),
-				commissionTotal: new Decimal(100),
-				ordinaryBalance: new Decimal(2000),
-				msiMensualidadTotal: new Decimal(500),
-				msciMensualidadTotal: new Decimal(300),
-			});
-			expect(result.interestApplied.toFixed(2)).toBe("300.00");
-			expect(result.commissionsApplied.toFixed(2)).toBe("100.00");
-			expect(result.ordinaryApplied.toFixed(2)).toBe("2000.00");
-			expect(result.msiApplied.toFixed(2)).toBe("100.00");
-			expect(result.msciApplied.toFixed(2)).toBe("0.00");
-			expect(result.remainder.toFixed(2)).toBe("0.00");
+		it("covers interest before revolving principal", () => {
+			expect(applied(1000)).toEqual([200, 500, 300, 0, 0, 0]);
 		});
 
-		it("empty categories: 0 interest, 0 commissions → all to ordinary", () => {
-			const result = service.applyPaymentWaterfall({
-				paymentAmount: new Decimal(1000),
-				interestAmount: new Decimal(0),
-				commissionTotal: new Decimal(0),
-				ordinaryBalance: new Decimal(3000),
-				msiMensualidadTotal: new Decimal(0),
-				msciMensualidadTotal: new Decimal(0),
-			});
-			expect(result.interestApplied.toFixed(2)).toBe("0.00");
-			expect(result.commissionsApplied.toFixed(2)).toBe("0.00");
-			expect(result.ordinaryApplied.toFixed(2)).toBe("1000.00");
-			expect(result.msiApplied.toFixed(2)).toBe("0.00");
-			expect(result.msciApplied.toFixed(2)).toBe("0.00");
-			expect(result.remainder.toFixed(2)).toBe("0.00");
+		it("covers MSCI mensualidades before MSI after the revolving principal", () => {
+			expect(applied(3100)).toEqual([200, 500, 2000, 300, 100, 0]);
 		});
 
-		it("payment exceeds all categories → remainder > 0", () => {
-			const result = service.applyPaymentWaterfall({
-				paymentAmount: new Decimal(5000),
-				interestAmount: new Decimal(100),
-				commissionTotal: new Decimal(200),
-				ordinaryBalance: new Decimal(1000),
-				msiMensualidadTotal: new Decimal(300),
-				msciMensualidadTotal: new Decimal(400),
-			});
-			expect(result.interestApplied.toFixed(2)).toBe("100.00");
-			expect(result.commissionsApplied.toFixed(2)).toBe("200.00");
-			expect(result.ordinaryApplied.toFixed(2)).toBe("1000.00");
-			expect(result.msiApplied.toFixed(2)).toBe("300.00");
-			expect(result.msciApplied.toFixed(2)).toBe("400.00");
-			expect(result.remainder.toFixed(2)).toBe("3000.00");
+		it("returns what exceeds every bucket as remainder", () => {
+			expect(applied(5000)).toEqual([200, 500, 2000, 300, 400, 1600]);
 		});
 
-		it("triangulation: small payment only covers part of interest", () => {
-			const result = service.applyPaymentWaterfall({
-				paymentAmount: new Decimal(200),
-				interestAmount: new Decimal(500),
-				commissionTotal: new Decimal(200),
-				ordinaryBalance: new Decimal(2000),
-				msiMensualidadTotal: new Decimal(0),
-				msciMensualidadTotal: new Decimal(0),
+		it("treats negative owed amounts as zero", () => {
+			const r = service.applyPaymentWaterfall({
+				...owed,
+				commissionTotal: new Decimal(-50),
+				paymentAmount: new Decimal(100),
 			});
-			expect(result.interestApplied.toFixed(2)).toBe("200.00");
-			expect(result.commissionsApplied.toFixed(2)).toBe("0.00");
-			expect(result.ordinaryApplied.toFixed(2)).toBe("0.00");
-			expect(result.remainder.toFixed(2)).toBe("0.00");
+			expect(r.commissionsApplied.toNumber()).toBe(0);
+			expect(r.interestApplied.toNumber()).toBe(100);
 		});
 	});
 

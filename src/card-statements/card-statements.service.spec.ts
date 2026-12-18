@@ -33,6 +33,30 @@ describe("CardStatementsService (findAll filters)", () => {
 		expect(call.where.creditCardId).toBe("card-1");
 		expect(call.where.isPaid).toBe(false);
 	});
+
+	it("adds minPaymentWithInstallments = minPayment + billed mensualidades, as a number", async () => {
+		const statement = {
+			id: "stmt-1",
+			minPayment: new Decimal(750),
+			noInterestPayment: new Decimal(5000),
+			paidAmount: new Decimal(0),
+			paymentDueDate: null,
+		};
+		prisma.cardStatement.findMany.mockResolvedValue([statement, { ...statement, id: "stmt-2" }]);
+		const groupBy = jest
+			.fn()
+			.mockResolvedValue([{ statementId: "stmt-1", _sum: { amount: new Decimal(500.5) } }]);
+		Object.assign(prisma, { transaction: { groupBy } });
+
+		const [withPlans, withoutPlans] = await service.findAllByProfile("p1");
+
+		expect(withPlans.minPaymentWithInstallments).toBe(1250.5);
+		expect(withoutPlans.minPaymentWithInstallments).toBe(750);
+		expect(groupBy.mock.calls[0][0].where).toEqual({
+			statementId: { in: ["stmt-1", "stmt-2"] },
+			type: "INSTALLMENT",
+		});
+	});
 });
 
 describe("CardStatementsService.findTransactions", () => {
@@ -141,8 +165,8 @@ describe("CardStatementsService.findTransactions", () => {
 			billedInstallments: 2,
 			paidInstallments: 1,
 			remainingInstallments: 2,
-			remainingAmount: "2000.00",
-			purchase: { id: "tx-laptop", description: "Laptop", amount: "3000.00" },
+			remainingAmount: 2000,
+			purchase: { id: "tx-laptop", description: "Laptop", amount: 3000 },
 		});
 		expect(result[1].installment).toMatchObject({
 			number: 5,
@@ -150,8 +174,8 @@ describe("CardStatementsService.findTransactions", () => {
 			status: "PAID_OFF",
 			paidInstallments: 12,
 			remainingInstallments: 0,
-			principalAmount: "500.00",
-			interestAmount: "60.00",
+			principalAmount: 500,
+			interestAmount: 60,
 		});
 		expect(result[2].installment).toBeNull();
 		expect(result[3].installment).toBeNull();

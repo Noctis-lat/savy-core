@@ -162,6 +162,13 @@ model Transaction {
   // Recurring expense generation: the expense that generated this transaction (null for user-created)
   recurringExpenseId  String?         @map("recurring_expense_id")
 
+  // PAYMENT to a credit card: how it was applied to its statement (reversed on edit/delete)
+  appliedStatementId  String?         @map("applied_statement_id")
+  appliedCommissions  Decimal         @default(0) @map("applied_commissions") @db.Decimal(12, 2)
+  appliedInterest     Decimal         @default(0) @map("applied_interest") @db.Decimal(12, 2)
+  appliedPrincipal    Decimal         @default(0) @map("applied_principal") @db.Decimal(12, 2)
+  appliedInstallments Decimal         @default(0) @map("applied_installments") @db.Decimal(12, 2)
+
   account            Account   @relation("AccountTransactions", fields: [accountId], references: [id], onDelete: Cascade)
   destinationAccount Account?  @relation("DestinationTransactions", fields: [destinationAccountId], references: [id], onDelete: SetNull)
   category           Category? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
@@ -170,6 +177,8 @@ model Transaction {
   billedPlan         InstallmentPlan?  @relation("PlanInstallments", fields: [installmentPlanId], references: [id], onDelete: Cascade)
   incomeSource       IncomeSource? @relation(fields: [incomeSourceId], references: [id], onDelete: SetNull)
   recurringExpense   RecurringExpense? @relation(fields: [recurringExpenseId], references: [id], onDelete: SetNull)
+  appliedStatement   CardStatement?    @relation("StatementPayments", fields: [appliedStatementId], references: [id], onDelete: SetNull)
+  paidOffPlans       InstallmentPlan[] @relation("PlanPayoff")
 
   @@index([accountId, date])
   @@index([destinationAccountId])
@@ -178,6 +187,7 @@ model Transaction {
   @@index([installmentPlanId])
   @@index([incomeSourceId])
   @@index([recurringExpenseId])
+  @@index([appliedStatementId])
   @@map("transactions")
 }
 
@@ -374,6 +384,7 @@ model CardStatement {
 
   creditCard   CreditCard   @relation(fields: [creditCardId], references: [id], onDelete: Cascade)
   transactions Transaction[]
+  appliedPayments Transaction[] @relation("StatementPayments")
 
   @@unique([creditCardId, periodStart])
   @@index([creditCardId, periodEnd])
@@ -392,11 +403,14 @@ model InstallmentPlan {
   // null for MSI, non-null for MSCI (per-plan interest rate)
   interestRate  Decimal?              @map("interest_rate") @db.Decimal(5, 4)
   status        InstallmentPlanStatus @default(ACTIVE)
+  // PAYMENT that settled the plan early (PAID_OFF); reverted when that payment is undone
+  paidOffByTransactionId String?        @map("paid_off_by_transaction_id")
   createdAt     DateTime              @default(now()) @map("created_at")
   updatedAt     DateTime              @updatedAt @map("updated_at")
 
   transaction  Transaction   @relation("PlanPurchase", fields: [transactionId], references: [id], onDelete: Cascade)
   installments Transaction[] @relation("PlanInstallments")
+  paidOffBy    Transaction?  @relation("PlanPayoff", fields: [paidOffByTransactionId], references: [id], onDelete: SetNull)
 
   @@index([transactionId])
   @@map("installment_plans")
