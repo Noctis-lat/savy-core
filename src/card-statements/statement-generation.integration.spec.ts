@@ -54,6 +54,7 @@ interface FakeStatement {
 	paidAmount: Decimal;
 	isPaid: boolean;
 	isGenerated: boolean;
+	isActive?: boolean;
 }
 
 interface FakePlan {
@@ -65,6 +66,7 @@ interface FakePlan {
 	monthlyAmount: Decimal;
 	interestRate: Decimal | null;
 	status: "ACTIVE" | "COMPLETED" | "CANCELLED" | "PAID_OFF";
+	updatedAt: Date;
 }
 
 interface DateFilter {
@@ -169,7 +171,7 @@ class FakeStore {
 	}
 
 	/** Seeds an unpaid statement ending on `periodEnd` so the next period charges interest. */
-	seedUnpaidStatement(periodStart: Date, periodEnd: Date): void {
+	seedUnpaidStatement(periodStart: Date, periodEnd: Date, noInterestPayment = 1000): void {
 		this.statements.push({
 			id: this.nextId("stmt"),
 			creditCardId: CARD_ID,
@@ -177,7 +179,7 @@ class FakeStore {
 			periodEnd,
 			balance: this.accountBalance,
 			minPayment: new Decimal(0),
-			noInterestPayment: new Decimal(1000),
+			noInterestPayment: new Decimal(noInterestPayment),
 			interestAmount: new Decimal(0),
 			paymentDueDate: null,
 			paidAmount: new Decimal(0),
@@ -195,6 +197,7 @@ class FakeStore {
 			transactionId,
 			currentMonth: 0,
 			status: "ACTIVE",
+			updatedAt: new Date(0),
 			...plan,
 		};
 		this.plans.push(p);
@@ -233,8 +236,12 @@ class FakeStore {
 	buildTx() {
 		return {
 			cardStatement: {
-				findFirst: async ({ where }: { where: { creditCardId: string } }) => {
-					const own = this.statements.filter((s) => s.creditCardId === where.creditCardId);
+				findFirst: async ({ where }: { where: { creditCardId: string; isActive?: boolean } }) => {
+					const own = this.statements.filter(
+						(s) =>
+							s.creditCardId === where.creditCardId &&
+							(where.isActive === undefined || (s.isActive ?? true) === where.isActive),
+					);
 					own.sort((a, b) => b.periodEnd.getTime() - a.periodEnd.getTime());
 					return own[0] ?? null;
 				},
@@ -258,6 +265,7 @@ class FakeStore {
 						paidAmount: new Decimal(0),
 						isPaid: false,
 						isGenerated: false,
+						isActive: true,
 						paymentDueDate: null,
 						...data,
 					} as FakeStatement;
@@ -289,10 +297,17 @@ class FakeStore {
 				findMany: async ({
 					where,
 				}: {
-					where: { status: string; transaction: { accountId: string; date?: DateFilter } };
+					where: {
+						status: string | { in: string[] };
+						transaction: { accountId: string; date?: DateFilter };
+					};
 				}) =>
 					this.plans
-						.filter((p) => p.status === where.status)
+						.filter((p) =>
+							typeof where.status === "string"
+								? p.status === where.status
+								: where.status.in.includes(p.status),
+						)
 						.map((p) => ({
 							...p,
 							transaction: this.transactions.find((t) => t.id === p.transactionId),
@@ -325,7 +340,13 @@ class FakeStore {
 
 // ─── Harness ────────────────────────────────────────────────────────────
 
-async function buildHarness(store: FakeStore, cutDay = 15, rate = "0.36", creditLimit = 20000) {
+async function buildHarness(
+	store: FakeStore,
+	cutDay = 15,
+	rate = "0.36",
+	creditLimit = 20000,
+	maxCatchUp = "12",
+) {
 	const card = {
 		id: CARD_ID,
 		accountId: CARD_ACCOUNT_ID,
@@ -339,7 +360,7 @@ async function buildHarness(store: FakeStore, cutDay = 15, rate = "0.36", credit
 		$transaction: jest.fn(async (cb: (tx: unknown) => Promise<unknown>) => cb(store.buildTx())),
 	};
 	const config = {
-		get: (key: string) => (key === "CREDIT_CARD_MAX_CATCH_UP_PERIODS" ? "12" : undefined),
+		get: (key: string) => (key === "CREDIT_CARD_MAX_CATCH_UP_PERIODS" ? maxCatchUp : undefined),
 	};
 	const moduleRef = await Test.createTestingModule({
 		providers: [
@@ -566,7 +587,8 @@ describe("Statement math (integration)", () => {
 	// applies on its own day, so day 10 = Sep 25 and day 20 = Oct 5.
 	it("reference scenario: interest is part of balance, PNGI and minimum payment", async () => {
 		const store = new FakeStore(new Decimal(10000));
-		store.seedUnpaidStatement(seedStart, seedEnd);
+		// PNGI 10000: the 4000 paid before the due date does not cover it
+		store.seedUnpaidStatement(seedStart, seedEnd, 10000);
 		store.addPayment(4000, new Date(2026, 8, 25)); // day 10
 		store.addExpense(2000, new Date(2026, 9, 5)); // day 20
 		const { service } = await buildHarness(store, 15, "0.60", 30000);
@@ -831,5 +853,165 @@ describe("Installment transactions billed at each cut (integration)", () => {
 		expect(s2.interestAmount.toFixed(2)).toBe("0.00");
 		expect(store.accountBalance.toFixed(2)).toBe("5560.00");
 		expect(installmentRows(store).map((r) => r.installmentNumber)).toEqual([1, 2]);
+	});
+});
+
+// ─── Interest timing, financed principal, catch-up cap, cancelled statements ───
+
+function pushStatement(
+	store: FakeStore,
+	periodStart: Date,
+	periodEnd: Date,
+	noInterestPayment: number,
+	isActive = true,
+): void {
+	store.statements.push({
+		id: store.nextId("stmt"),
+		creditCardId: CARD_ID,
+		periodStart,
+		periodEnd,
+		balance: new Decimal(noInterestPayment),
+		minPayment: new Decimal(0),
+		noInterestPayment: new Decimal(noInterestPayment),
+		interestAmount: new Decimal(0),
+		paymentDueDate: null,
+		paidAmount: new Decimal(0),
+		isPaid: false,
+		isGenerated: true,
+		isActive,
+	});
+}
+
+describe("Interest trigger: on-time pagos y abonos (integration)", () => {
+	// Statement 1: Sep 16 – Oct 15, PNGI 3000, due Wed Nov 4
+	async function afterFirstStatement() {
+		const store = new FakeStore(new Decimal(0));
+		store.addExpense(3000, new Date(2026, 9, 5));
+		const { service } = await buildHarness(store);
+		await generateAt(service, new Date(2026, 9, 16));
+		return { store, service };
+	}
+
+	it("charges interest when the full payment lands one day after the due date", async () => {
+		const { store, service } = await afterFirstStatement();
+		store.addPayment(3000, new Date(2026, 10, 5)); // Nov 5
+		// paidAmount includes late payments and must not cancel the interest
+		store.statements[0].paidAmount = new Decimal(3000);
+
+		await generateAt(service, new Date(2026, 10, 16));
+
+		// 20 days × 3000 (Oct 16 – Nov 4) / 31 × 0.001 × 31 = 60.00 + IVA
+		expect(latest(store).interestAmount.toFixed(2)).toBe("69.60");
+	});
+
+	it("charges interest when the on-time payment is partial", async () => {
+		const { store, service } = await afterFirstStatement();
+		store.addPayment(2000, new Date(2026, 9, 25));
+
+		await generateAt(service, new Date(2026, 10, 16));
+
+		// (9 × 3000 + 22 × 1000) × 0.001 = 49.00 + IVA
+		expect(latest(store).interestAmount.toFixed(2)).toBe("56.84");
+	});
+
+	it("counts a refund on the due date toward the payment", async () => {
+		const { store, service } = await afterFirstStatement();
+		store.addPayment(2500, new Date(2026, 9, 25));
+		store.addMovement("INCOME", CARD_ACCOUNT_ID, null, 500, new Date(2026, 10, 4, 18), -500);
+
+		await generateAt(service, new Date(2026, 10, 16));
+
+		expect(latest(store).interestAmount.toFixed(2)).toBe("0.00");
+	});
+
+	it("charges no interest in a 3-period catch-up when every PNGI was paid on time", async () => {
+		const store = new FakeStore(new Decimal(0));
+		pushStatement(store, new Date(2026, 5, 16), new Date(2026, 6, 15, 23, 59, 59, 999), 0);
+		store.addExpense(1200, new Date(2026, 7, 1));
+		store.addPayment(1200, new Date(2026, 7, 20)); // p1 due Sep 4
+		store.addExpense(800, new Date(2026, 8, 1));
+		store.addPayment(800, new Date(2026, 8, 20)); // p2 due Oct 5
+		store.addExpense(500, new Date(2026, 9, 1));
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 20));
+
+		const generated = store.statements.slice(1);
+		expect(generated.map((s) => s.balance.toFixed(2))).toEqual(["1200.00", "800.00", "500.00"]);
+		expect(generated.map((s) => s.interestAmount.toFixed(2))).toEqual(["0.00", "0.00", "0.00"]);
+	});
+});
+
+describe("Average daily balance excludes financed principal (integration)", () => {
+	it("charges interest only on the revolving part when an MSI purchase is in the period", async () => {
+		const store = new FakeStore(new Decimal(1000));
+		// Previous PNGI 1000 was never paid → interest applies to Sep 16 – Oct 15
+		store.seedUnpaidStatement(new Date(2026, 7, 16), new Date(2026, 8, 15, 23, 59, 59, 999));
+		const purchase = store.addExpense(3000, new Date(2026, 8, 25));
+		store.addPlan(purchase.id, {
+			type: "MSI",
+			totalMonths: 3,
+			monthlyAmount: new Decimal(1000),
+			interestRate: null,
+		});
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		const s = latest(store);
+		// ADB = 1000 every day (the MSI principal is financed) → 30.00 + IVA
+		expect(s.interestAmount.toFixed(2)).toBe("34.80");
+		expect(s.balance.toFixed(2)).toBe("4034.80");
+		// PNGI = 4000 - 3000 financed + 1000 mensualidad + 34.80
+		expect(s.noInterestPayment.toFixed(2)).toBe("2034.80");
+	});
+});
+
+describe("Catch-up limits and cancelled statements (integration)", () => {
+	it("generates only the most recent periods when the catch-up cap is exceeded", async () => {
+		const store = new FakeStore(new Decimal(0));
+		pushStatement(store, new Date(2025, 11, 16), new Date(2026, 0, 15, 23, 59, 59, 999), 0);
+		const old = store.addExpense(1000, new Date(2026, 2, 1)); // in a skipped period
+		store.addExpense(500, new Date(2026, 8, 1));
+		const { service } = await buildHarness(store, 15, "0.36", 20000, "3");
+
+		await generateAt(service, new Date(2026, 9, 20)); // 9 periods missed
+
+		const generated = store.statements.slice(1);
+		expect(generated.map((s) => s.periodStart)).toEqual([
+			new Date(2026, 6, 16),
+			new Date(2026, 7, 16),
+			new Date(2026, 8, 16),
+		]);
+		// Rolled back from the current balance: skipped debt is carried, not lost
+		expect(generated[0].balance.toFixed(2)).toBe("1000.00");
+		// No adjacent previous statement → treated as a first statement
+		expect(generated[0].interestAmount.toFixed(2)).toBe("0.00");
+		expect(generated[1].interestAmount.gt(0)).toBe(true);
+		expect(old.statementId).toBeNull();
+	});
+
+	it("ignores cancelled statements as cursor and as previous statement", async () => {
+		const store = new FakeStore(new Decimal(0));
+		pushStatement(store, new Date(2026, 5, 16), new Date(2026, 6, 15, 23, 59, 59, 999), 0);
+		// Cancelled statement with an unpaid PNGI: must not trigger interest
+		pushStatement(
+			store,
+			new Date(2026, 7, 16),
+			new Date(2026, 8, 15, 23, 59, 59, 999),
+			5000,
+			false,
+		);
+		store.addExpense(1000, new Date(2026, 7, 1));
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 20));
+
+		const generated = store.statements.slice(2);
+		expect(generated.map((s) => s.periodStart)).toEqual([
+			new Date(2026, 6, 16),
+			new Date(2026, 8, 16),
+		]);
+		expect(generated.map((s) => s.interestAmount.toFixed(2))).toEqual(["0.00", "0.00"]);
 	});
 });

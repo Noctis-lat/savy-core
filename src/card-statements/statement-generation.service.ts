@@ -4,6 +4,7 @@ import { CreditCalculationService } from "../credit-cards/calculations/credit-ca
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { cardDebtDelta, netCardDebtDelta } from "./card-debt-delta.util";
+import { financedPrincipalForPeriod, remainingPrincipal } from "./financed-principal.util";
 import { formatInstallmentDescription, splitInstallment } from "./installment-billing.util";
 
 type Decimal = Prisma.Decimal;
@@ -31,7 +32,8 @@ interface CreditCardForGeneration {
 
 /** Minimum shape of the statement preceding a period (drives the interest trigger). */
 interface PreviousStatement {
-	paidAmount: Decimal;
+	periodEnd: Date;
+	paymentDueDate: Date | null;
 	noInterestPayment: Decimal;
 }
 
@@ -60,7 +62,7 @@ export class StatementGenerationService {
 
 	async generatePending(profileId: string): Promise<void> {
 		const cards = await this.prisma.creditCard.findMany({
-			where: { account: { profileId } },
+			where: { isActive: true, account: { profileId } },
 			include: { account: true },
 		});
 
@@ -76,31 +78,36 @@ export class StatementGenerationService {
 	 */
 	private async generateForCard(card: CreditCardForGeneration): Promise<void> {
 		await this.prisma.$transaction(async (tx) => {
-			// Find the latest existing statement for this card
+			// Latest active statement: cancelled (isActive = false) ones are not a cursor
 			const lastStatement = await tx.cardStatement.findFirst({
-				where: { creditCardId: card.id },
+				where: { creditCardId: card.id, isActive: true },
 				orderBy: { periodEnd: "desc" },
 				take: 1,
 			});
 
 			const now = new Date(Date.now());
 			const maxCatchUp = this.getMaxCatchUpPeriods();
-			const periods = this.computeMissedPeriods(
+			const missed = this.computeMissedPeriods(
 				lastStatement?.periodEnd ?? null,
 				card.cutDay,
 				card.createdAt,
 				now,
-				maxCatchUp,
 			);
 
-			if (periods.length > maxCatchUp) {
+			// Keep the most recent periods. Balances roll back from the current
+			// account.balance, so skipping older periods does not break them.
+			const skipped = Math.max(missed.length - maxCatchUp, 0);
+			const periods = missed.slice(skipped);
+			if (skipped > 0) {
 				this.logger.warn(
-					`Card ${card.id}: ${periods.length} missed periods exceed max catch-up of ${maxCatchUp}. ` +
-						`Generating only the most recent ${maxCatchUp}. Older periods skipped.`,
+					`Card ${card.id}: ${missed.length} missed periods exceed max catch-up of ${maxCatchUp}. ` +
+						`Generating the most recent ${maxCatchUp}, skipped ${skipped} older.`,
 				);
 			}
 
-			let previous: PreviousStatement | null = lastStatement;
+			// When older periods are skipped, the statement right before the first generated
+			// one does not exist, so that period is treated like a first statement.
+			let previous: PreviousStatement | null = skipped > 0 ? null : lastStatement;
 			for (const period of periods) {
 				previous = await this.generatePeriod(tx, card, period, previous);
 			}
@@ -131,12 +138,11 @@ export class StatementGenerationService {
 			},
 		});
 		if (existing) {
-			return existing;
+			// A cancelled statement blocks the period (unique key) but never drives interest
+			return existing.isActive ? existing : null;
 		}
 
-		// Transactions that move this card's debt: any movement out of the card and any
-		// payment/transfer received (see cardDebtDelta for the signs).
-		const involvesCard = [{ accountId: card.accountId }, { destinationAccountId: card.accountId }];
+		const involvesCard = this.involvesCard(card);
 
 		// Unlinked transactions inside the period
 		const periodTransactions = await tx.transaction.findMany({
@@ -167,17 +173,36 @@ export class StatementGenerationService {
 			netCardDebtDelta(periodTransactions, card.accountId),
 		);
 
-		// Calculate totals via the pure calculation engine
+		// Plans purchased on or before the cut. ACTIVE ones feed PNGI and billing; the
+		// others only matter for the financed principal of this period's ADB.
+		const plans = await tx.installmentPlan.findMany({
+			where: {
+				transaction: { accountId: card.accountId, date: { lte: period.periodEnd } },
+				status: { in: ["ACTIVE", "PAID_OFF", "CANCELLED"] },
+			},
+			include: { transaction: true },
+		});
+		const activePlans = plans.filter((p) => p.status === "ACTIVE");
+
+		// Financed installment principal does not accrue ordinary interest: remove it
+		// from the walk so the ADB only covers revolving debt.
+		const financed = financedPrincipalForPeriod(plans, period.periodStart, period.periodEnd);
 		const avgDailyBalance = this.calculationService.calculateAverageDailyBalance(
 			period.periodStart,
 			period.periodEnd,
-			periodTransactions.map((t) => ({ date: t.date, delta: cardDebtDelta(t, card.accountId) })),
-			startingBalance,
+			[
+				...periodTransactions.map((t) => ({
+					date: t.date,
+					delta: cardDebtDelta(t, card.accountId),
+				})),
+				...financed.movements,
+			],
+			startingBalance.sub(financed.opening),
 		);
 
-		// Interest accrues only when the previous period was not paid in full.
+		// Interest accrues only when the previous PNGI was not covered on time.
 		// The first statement has no previous period, so it carries no interest.
-		const interestTotal = this.shouldChargeInterest(previous)
+		const interestTotal = (await this.shouldChargeInterest(tx, card, previous))
 			? this.calculationService
 					.calculateInterest({
 						averageDailyBalance: avgDailyBalance,
@@ -187,21 +212,10 @@ export class StatementGenerationService {
 					.total.toDecimalPlaces(2)
 			: new Decimal(0);
 
-		// Active plans purchased on or before the cut feed PNGI and mensualidad totals
-		const activePlans = await tx.installmentPlan.findMany({
-			where: {
-				transaction: { accountId: card.accountId, date: { lte: period.periodEnd } },
-				status: "ACTIVE",
-			},
-			include: { transaction: true },
-		});
-
 		const planInputs = activePlans.map((p) => ({
 			type: p.type,
 			// Remaining principal; monthlyAmount would wrongly include MSCI interest
-			remainingBalance: new Decimal(p.transaction.amount)
-				.mul(p.totalMonths - p.currentMonth)
-				.div(p.totalMonths),
+			remainingBalance: remainingPrincipal(p),
 			currentMensualidad: p.monthlyAmount,
 			status: p.status,
 		}));
@@ -374,15 +388,51 @@ export class StatementGenerationService {
 		}
 	}
 
+	/** Transactions that move this card's debt (see cardDebtDelta for the signs). */
+	private involvesCard(card: CreditCardForGeneration) {
+		return [{ accountId: card.accountId }, { destinationAccountId: card.accountId }];
+	}
+
 	/**
-	 * Interest is charged only when a previous statement exists and its payment
-	 * fell short of the no-interest payment (PNGI).
+	 * Interest is charged only when a previous statement exists and the credits to
+	 * the card ("pagos y abonos": payments, transfers in, refunds) dated after its cut
+	 * and up to the end of its due date fall short of its PNGI. Late payments do not
+	 * count, so `paidAmount` (which includes them) is not used.
 	 */
-	private shouldChargeInterest(previous: PreviousStatement | null): boolean {
+	private async shouldChargeInterest(
+		tx: Prisma.TransactionClient,
+		card: CreditCardForGeneration,
+		previous: PreviousStatement | null,
+	): Promise<boolean> {
 		if (!previous) {
 			return false;
 		}
-		return new Decimal(previous.paidAmount).lt(new Decimal(previous.noInterestPayment));
+		const pngi = new Decimal(previous.noInterestPayment);
+		if (pngi.lte(0)) {
+			return false;
+		}
+
+		const dueEnd = new Date(
+			previous.paymentDueDate ??
+				this.calculationService.calculatePaymentDueDate(
+					previous.periodEnd,
+					card.paymentDueDays ?? 20,
+				),
+		);
+		dueEnd.setHours(23, 59, 59, 999);
+
+		const onTime = await tx.transaction.findMany({
+			where: {
+				OR: this.involvesCard(card),
+				type: EXCLUDE_INSTALLMENTS,
+				date: { gt: previous.periodEnd, lte: dueEnd },
+			},
+		});
+		const credits = onTime.reduce((sum, t) => {
+			const delta = cardDebtDelta(t, card.accountId);
+			return delta.lt(0) ? sum.sub(delta) : sum;
+		}, new Decimal(0));
+		return credits.lt(pngi);
 	}
 
 	// ─── Period computation helpers (extracted in T-029) ───
@@ -402,7 +452,6 @@ export class StatementGenerationService {
 		cutDay: number,
 		cardCreatedAt: Date,
 		now: Date,
-		maxCatchUp: number,
 	): Period[] {
 		const periods: Period[] = [];
 
@@ -424,8 +473,8 @@ export class StatementGenerationService {
 			cursor = this.computePreviousCutPeriodStart(cutDay, now);
 		}
 
-		// Generate periods until we reach the current date
-		while (periods.length < maxCatchUp) {
+		// Collect every passed period; the caller keeps only the most recent ones
+		while (true) {
 			const periodStart = new Date(cursor);
 			const periodEnd = this.computePeriodEnd(periodStart, cutDay);
 
@@ -547,6 +596,6 @@ export class StatementGenerationService {
 	private getMaxCatchUpPeriods(): number {
 		const raw = this.configService.get<string>("CREDIT_CARD_MAX_CATCH_UP_PERIODS");
 		const parsed = raw ? Number.parseInt(raw, 10) : NaN;
-		return Number.isNaN(parsed) ? DEFAULT_MAX_CATCH_UP_PERIODS : parsed;
+		return Number.isNaN(parsed) || parsed < 1 ? DEFAULT_MAX_CATCH_UP_PERIODS : parsed;
 	}
 }

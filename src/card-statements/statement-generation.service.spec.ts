@@ -148,11 +148,7 @@ describe("StatementGenerationService", () => {
 					noInterestPayment: new Decimal(1000),
 				}),
 				findUnique: jest.fn().mockResolvedValue(null),
-				create: jest.fn().mockResolvedValue({
-					id: "stmt-new",
-					paidAmount: new Decimal(0),
-					noInterestPayment: new Decimal(1000),
-				}),
+				create: jest.fn(async ({ data }) => ({ id: "stmt-new", isActive: true, ...data })),
 			};
 			tx.transaction = {
 				findMany: jest.fn().mockResolvedValue([]),
@@ -181,6 +177,15 @@ describe("StatementGenerationService", () => {
 			}
 
 			expect(tx.cardStatement.create).toHaveBeenCalledTimes(3);
+			// Only active cards and active statements drive generation
+			expect(prisma.creditCard.findMany.mock.calls[0][0].where).toEqual({
+				isActive: true,
+				account: { profileId: "profile-1" },
+			});
+			expect(tx.cardStatement.findFirst.mock.calls[0][0].where).toEqual({
+				creditCardId: "card-1",
+				isActive: true,
+			});
 		});
 
 		it("skips a period that already has a statement (idempotency)", async () => {
