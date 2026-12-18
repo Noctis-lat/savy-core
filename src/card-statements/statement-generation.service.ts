@@ -1,5 +1,17 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
+import type { LocalDate } from "../common/utils/timezone.util";
+import {
+	addLocalDays,
+	compareLocalDates,
+	endOfDueDay,
+	endOfLocalDay,
+	localDateInMonth,
+	periodDayCounter,
+	resolveTimeZone,
+	toLocalDate,
+	zonedInstant,
+} from "../common/utils/timezone.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import type { InstallmentPlanType } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
@@ -20,6 +32,11 @@ const Decimal = Prisma.Decimal;
  */
 const EXCLUDE_INSTALLMENTS = { not: "INSTALLMENT" as const };
 
+/** Includes the owner's timezone: every cycle boundary is a local day of the profile. */
+const ACCOUNT_WITH_TIMEZONE = {
+	account: { select: { profile: { select: { timezone: true } } } },
+} as const;
+
 /** Default catch-up limit when env var is not set. */
 const DEFAULT_MAX_CATCH_UP_PERIODS = 12;
 
@@ -31,6 +48,8 @@ export interface CreditCardForGeneration {
 	creditLimit: Decimal;
 	paymentDueDays: number | null;
 	createdAt: Date;
+	/** Resolved IANA timezone of the owner's profile: cycle days are its local days. */
+	timeZone: string;
 }
 
 /** Minimum shape of the statement preceding a period (drives the interest trigger). */
@@ -90,11 +109,14 @@ export class StatementGenerationService {
 	async generatePending(profileId: string): Promise<void> {
 		const cards = await this.prisma.creditCard.findMany({
 			where: { isActive: true, account: { profileId } },
-			include: { account: true },
+			include: ACCOUNT_WITH_TIMEZONE,
 		});
 
 		for (const card of cards) {
-			await this.generateForCard(card as unknown as CreditCardForGeneration);
+			await this.generateForCard({
+				...card,
+				timeZone: resolveTimeZone(card.account?.profile?.timezone),
+			});
 		}
 	}
 
@@ -105,9 +127,15 @@ export class StatementGenerationService {
 	 * rebuilt by rolling back the current balance over the stored transactions.
 	 */
 	async generateForAccount(tx: Prisma.TransactionClient, accountId: string): Promise<void> {
-		const card = await tx.creditCard.findFirst({ where: { accountId, isActive: true } });
+		const card = await tx.creditCard.findFirst({
+			where: { accountId, isActive: true },
+			include: ACCOUNT_WITH_TIMEZONE,
+		});
 		if (card) {
-			await this.generateCardPeriods(tx, card);
+			await this.generateCardPeriods(tx, {
+				...card,
+				timeZone: resolveTimeZone(card.account?.profile?.timezone),
+			});
 		}
 	}
 
@@ -138,6 +166,7 @@ export class StatementGenerationService {
 			card.cutDay,
 			card.createdAt,
 			now,
+			card.timeZone,
 		);
 
 		// Keep the most recent periods. Balances roll back from the current
@@ -325,6 +354,7 @@ export class StatementGenerationService {
 				...financed.movements,
 			],
 			startingBalance.sub(financed.opening),
+			card.timeZone,
 		);
 
 		// Interest accrues only when the previous PNGI was not covered on time.
@@ -334,7 +364,7 @@ export class StatementGenerationService {
 					.calculateInterest({
 						averageDailyBalance: avgDailyBalance,
 						annualRate: card.interestRate,
-						periodDays: this.daysInPeriod(period.periodStart, period.periodEnd),
+						periodDays: periodDayCounter(period.periodStart, period.periodEnd, card.timeZone).count,
 					})
 					.total.toDecimalPlaces(2)
 			: new Decimal(0);
@@ -383,6 +413,7 @@ export class StatementGenerationService {
 		const paymentDueDate = this.calculationService.calculatePaymentDueDate(
 			period.periodEnd,
 			card.paymentDueDays ?? 20,
+			card.timeZone,
 		);
 
 		return {
@@ -494,8 +525,8 @@ export class StatementGenerationService {
 	/**
 	 * Interest is charged only when a previous statement exists and the credits to
 	 * the card ("pagos y abonos": payments, transfers in, refunds) dated after its cut
-	 * and up to the end of its due date fall short of its PNGI. Late payments do not
-	 * count, so `paidAmount` (which includes them) is not used.
+	 * and up to the end of its local due day in `timeZone` fall short of its PNGI. Late
+	 * payments do not count, so `paidAmount` (which includes them) is not used.
 	 */
 	private async shouldChargeInterest(
 		tx: Prisma.TransactionClient,
@@ -510,14 +541,17 @@ export class StatementGenerationService {
 			return false;
 		}
 
-		const dueEnd = new Date(
+		// Stored due dates are the start of the due day (local midnight; legacy rows hold
+		// UTC midnight), so one wall-clock day later is the end of that same day.
+		const dueEnd = endOfDueDay(
 			previous.paymentDueDate ??
 				this.calculationService.calculatePaymentDueDate(
 					previous.periodEnd,
 					card.paymentDueDays ?? 20,
+					card.timeZone,
 				),
+			card.timeZone,
 		);
-		dueEnd.setHours(23, 59, 59, 999);
 
 		const onTime = await tx.transaction.findMany({
 			where: {
@@ -533,16 +567,20 @@ export class StatementGenerationService {
 		return credits.lt(pngi);
 	}
 
-	// ─── Period computation helpers (extracted in T-029) ───
+	// ─── Period computation helpers ───
+	// Every boundary is a local day of the profile's `timeZone`: a period ends at the
+	// cut day's 23:59:59.999 local time and the next one starts 1 ms later.
 
 	/**
 	 * Computes the list of missing statement periods between the last
 	 * generated statement and the current date. Each period is one month
-	 * ending on the card's cut day.
+	 * ending on the card's cut day. Periods are ordered oldest-first.
 	 *
-	 * Periods are ordered oldest-first so they are generated sequentially.
+	 * The cursor continues 1 ms after the stored periodEnd, so a legacy statement
+	 * with UTC boundaries is followed by a period that starts right after it and
+	 * ends at the next local cut: no gap, no overlap, no duplicate periodStart.
 	 *
-	 * Periods that ended before the card's createdAt are skipped — a card
+	 * Periods whose cut is before the card's local creation day are skipped — a card
 	 * cannot have statements for months it didn't exist.
 	 */
 	private computeMissedPeriods(
@@ -550,145 +588,64 @@ export class StatementGenerationService {
 		cutDay: number,
 		cardCreatedAt: Date,
 		now: Date,
+		timeZone: string,
 	): Period[] {
 		const periods: Period[] = [];
+		const today = toLocalDate(now, timeZone);
+		const createdDay = toLocalDate(cardCreatedAt, timeZone);
 
-		// Normalize `now` to date-only (midnight local) for consistent comparison
-		const nowMidnight = new Date(now);
-		nowMidnight.setHours(0, 0, 0, 0);
-
-		const createdAtMidnight = new Date(cardCreatedAt);
-		createdAtMidnight.setHours(0, 0, 0, 0);
-
-		// Start from the day after the last statement's periodEnd (or from one month before now if none)
-		let cursor: Date;
-		if (lastPeriodEnd) {
-			cursor = new Date(lastPeriodEnd);
-			cursor.setHours(0, 0, 0, 0);
-			cursor.setDate(cursor.getDate() + 1);
-		} else {
-			// No prior statement — start from the period ending in the previous cut month
-			cursor = this.computePreviousCutPeriodStart(cutDay, now);
-		}
+		let periodStart = lastPeriodEnd
+			? new Date(lastPeriodEnd.getTime() + 1)
+			: this.computePreviousCutPeriodStart(cutDay, today, timeZone);
 
 		// Collect every passed period; the caller keeps only the most recent ones
 		while (true) {
-			const periodStart = new Date(cursor);
-			const periodEnd = this.computePeriodEnd(periodStart, cutDay);
+			const cut = this.computeCutAfter(periodStart, cutDay, timeZone);
 
-			// Only generate if the cut date has passed (periodEnd is before today)
-			if (periodEnd >= nowMidnight) {
+			// Only generate once the local cut day is over
+			if (compareLocalDates(cut, today) >= 0) {
 				break;
 			}
 
-			// Skip periods that ended before the card existed
-			if (periodEnd < createdAtMidnight) {
-				const nextStart = new Date(periodEnd);
-				nextStart.setHours(0, 0, 0, 0);
-				nextStart.setDate(nextStart.getDate() + 1);
-				cursor = nextStart;
-				continue;
+			const periodEnd = endOfLocalDay(cut, timeZone);
+			if (compareLocalDates(cut, createdDay) >= 0) {
+				periods.push({ periodStart, periodEnd });
 			}
-
-			periods.push({ periodStart, periodEnd });
-
-			// Advance cursor to the next period start (day after periodEnd, at midnight)
-			const nextStart = new Date(periodEnd);
-			nextStart.setHours(0, 0, 0, 0);
-			nextStart.setDate(nextStart.getDate() + 1);
-			cursor = nextStart;
+			periodStart = new Date(periodEnd.getTime() + 1);
 		}
 
 		return periods;
 	}
 
 	/**
-	 * Computes the period end date for a given period start and cut day.
-	 * The period end is the next cut day AFTER the period start.
-	 * Handles short months: cut day 31 in February → Feb 28.
+	 * Local cut day that closes the period starting at `periodStart`: the first cut
+	 * after the local day of the instant right before the start (the previous cut).
+	 * Using that day keeps a legacy UTC start (18:00 of the cut day in Mexico City)
+	 * from producing a few-hours period. Cut day 31 in February → Feb 28/29.
 	 */
-	private computePeriodEnd(periodStart: Date, cutDay: number): Date {
-		const startMonth = periodStart.getMonth();
-		const startYear = periodStart.getFullYear();
-
-		// Check if the cut day in the same month as periodStart is AFTER periodStart
-		const effectiveCutDaySameMonth = this.getEffectiveCutDay(cutDay, startYear, startMonth);
-		const sameMonthCut = new Date(startYear, startMonth, effectiveCutDaySameMonth);
-		sameMonthCut.setHours(23, 59, 59, 999);
-
-		if (sameMonthCut > periodStart) {
-			// The cut in the same month is after periodStart → period ends there
-			return sameMonthCut;
-		}
-
-		// Otherwise, the cut is in the next month
-		const nextMonth = startMonth + 1 > 11 ? 0 : startMonth + 1;
-		const nextYear = startMonth + 1 > 11 ? startYear + 1 : startYear;
-		const effectiveCutDayNext = this.getEffectiveCutDay(cutDay, nextYear, nextMonth);
-		const periodEnd = new Date(nextYear, nextMonth, effectiveCutDayNext);
-		periodEnd.setHours(23, 59, 59, 999);
-		return periodEnd;
+	private computeCutAfter(periodStart: Date, cutDay: number, timeZone: string): LocalDate {
+		const previousDay = toLocalDate(new Date(periodStart.getTime() - 1), timeZone);
+		const sameMonth = localDateInMonth(previousDay.year, previousDay.month, cutDay);
+		return compareLocalDates(sameMonth, previousDay) > 0
+			? sameMonth
+			: localDateInMonth(previousDay.year, previousDay.month + 1, cutDay);
 	}
 
 	/**
-	 * Returns the effective cut day for a given year/month, clamping to the
-	 * last day of the month when the cut day exceeds the month's length.
-	 */
-	private getEffectiveCutDay(cutDay: number, year: number, month: number): number {
-		const lastDayOfMonth = new Date(year, month + 1, 0).getDate();
-		return Math.min(cutDay, lastDayOfMonth);
-	}
-
-	/**
-	 * Computes the period start for the first statement when no prior
-	 * statement exists. This is the day after the cut day of the month
-	 * BEFORE the most recent passed cut date.
+	 * Period start of the first statement when no prior statement exists: local
+	 * midnight of the day after the cut of the month BEFORE the most recent passed cut.
 	 *
-	 * Example: cutDay 15, now Oct 16 → most recent passed cut = Oct 15 →
+	 * Example: cutDay 15, today Oct 16 → most recent passed cut = Oct 15 →
 	 * period start = Sep 16 (day after Sep 15 cut).
 	 */
-	private computePreviousCutPeriodStart(cutDay: number, now: Date): Date {
-		const currentMonth = now.getMonth();
-		const currentYear = now.getFullYear();
-
-		// Find the most recent cut date that has passed
-		const effectiveCutDayThisMonth = this.getEffectiveCutDay(cutDay, currentYear, currentMonth);
-		const thisMonthCut = new Date(currentYear, currentMonth, effectiveCutDayThisMonth);
-		thisMonthCut.setHours(23, 59, 59, 999);
-
-		let mostRecentCut: Date;
-		if (thisMonthCut < now) {
-			// Cut this month has passed
-			mostRecentCut = thisMonthCut;
-		} else {
-			// Cut this month hasn't passed yet — use previous month's cut
-			const prevMonth = currentMonth - 1 < 0 ? 11 : currentMonth - 1;
-			const prevYear = currentMonth - 1 < 0 ? currentYear - 1 : currentYear;
-			const effectiveCutDayPrev = this.getEffectiveCutDay(cutDay, prevYear, prevMonth);
-			mostRecentCut = new Date(prevYear, prevMonth, effectiveCutDayPrev);
-			mostRecentCut.setHours(23, 59, 59, 999);
-		}
-
-		// Period start is the day after the cut of the month BEFORE mostRecentCut
-		const startMonth = mostRecentCut.getMonth() - 1 < 0 ? 11 : mostRecentCut.getMonth() - 1;
-		const startYear =
-			mostRecentCut.getMonth() - 1 < 0
-				? mostRecentCut.getFullYear() - 1
-				: mostRecentCut.getFullYear();
-		const effectiveCutDayStart = this.getEffectiveCutDay(cutDay, startYear, startMonth);
-		const start = new Date(startYear, startMonth, effectiveCutDayStart);
-		start.setDate(start.getDate() + 1);
-		start.setHours(0, 0, 0, 0);
-		return start;
-	}
-
-	private daysInPeriod(periodStart: Date, periodEnd: Date): number {
-		const msPerDay = 1000 * 60 * 60 * 24;
-		const start = new Date(periodStart);
-		start.setHours(0, 0, 0, 0);
-		const end = new Date(periodEnd);
-		end.setHours(0, 0, 0, 0);
-		return Math.round((end.getTime() - start.getTime()) / msPerDay) + 1;
+	private computePreviousCutPeriodStart(cutDay: number, today: LocalDate, timeZone: string): Date {
+		const thisMonthCut = localDateInMonth(today.year, today.month, cutDay);
+		const mostRecentCut =
+			compareLocalDates(thisMonthCut, today) < 0
+				? thisMonthCut
+				: localDateInMonth(today.year, today.month - 1, cutDay);
+		const startCut = localDateInMonth(mostRecentCut.year, mostRecentCut.month - 1, cutDay);
+		return zonedInstant(addLocalDays(startCut, 1), timeZone);
 	}
 
 	private getMaxCatchUpPeriods(): number {

@@ -34,12 +34,16 @@ export class CardStatementsController {
 	async findAll(@CurrentUser() profile: Profile, @Query() query: QueryCardStatementsDto) {
 		// Lazy statement generation: generate any pending statements before reading
 		await this.statementGenerationService.generatePending(profile.id);
-		return this.cardStatementsService.findAllByProfile(profile.id, {
-			creditCardId: query.creditCardId,
-			isPaid: query.isPaid === undefined ? undefined : query.isPaid === "true",
-			sortBy: query.sortBy,
-			order: query.order,
-		});
+		return this.cardStatementsService.findAllByProfile(
+			profile.id,
+			{
+				creditCardId: query.creditCardId,
+				isPaid: query.isPaid === undefined ? undefined : query.isPaid === "true",
+				sortBy: query.sortBy,
+				order: query.order,
+			},
+			profile.timezone,
+		);
 	}
 
 	@Get(":id")
@@ -49,7 +53,7 @@ export class CardStatementsController {
 	@ApiErrorResponse(404, "Card statement not found")
 	@ApiErrorResponse(500, "Internal server error")
 	async findOne(@Param("id") id: string, @CurrentUser() profile: Profile) {
-		return this.cardStatementsService.findOne(id, profile.id);
+		return this.cardStatementsService.findOne(id, profile.id, profile.timezone);
 	}
 
 	@Get(":id/transactions")
@@ -83,7 +87,7 @@ export class CardStatementsController {
 		@CurrentUser() profile: Profile,
 		@Body() dto: UpdateCardStatementDto,
 	) {
-		return this.cardStatementsService.update(id, profile.id, dto);
+		return this.cardStatementsService.update(id, profile.id, dto, profile.timezone);
 	}
 
 	@Delete(":id")
@@ -104,7 +108,7 @@ export class CardStatementsController {
 	@ApiErrorResponse(404, "Card statement not found")
 	@ApiErrorResponse(500, "Internal server error")
 	async activate(@Param("id") id: string, @CurrentUser() profile: Profile) {
-		return this.cardStatementsService.activate(id, profile.id);
+		return this.cardStatementsService.activate(id, profile.id, profile.timezone);
 	}
 
 	@Delete(":id/permanent")

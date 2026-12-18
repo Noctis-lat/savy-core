@@ -13,6 +13,9 @@ import {
 
 const Decimal = Prisma.Decimal;
 
+/** Fixtures are process-local dates, so the profile timezone is the process one. */
+const PROCESS_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 function makeCard(over: Record<string, unknown> = {}) {
 	return {
 		id: "card-1",
@@ -200,7 +203,13 @@ describe("CreditCardsService — availableCredit computed field", () => {
 		// but this block uses real timers — so we mock the time
 		jest.useFakeTimers().setSystemTime(new Date(2026, 0, 1, 12));
 		prisma.creditCard.findMany.mockResolvedValue([
-			makeCard({ account: { id: "acct-1", balance: new Decimal(3000) } }),
+			makeCard({
+				account: {
+					id: "acct-1",
+					balance: new Decimal(3000),
+					profile: { timezone: PROCESS_TZ },
+				},
+			}),
 		]);
 		const result = await service.findAllByProfile("p1");
 		// cutDay 15, from Jan 1 → Jan 15
@@ -208,6 +217,17 @@ describe("CreditCardsService — availableCredit computed field", () => {
 		// Jan 15 + 20 days = Feb 4 (no weekend/holiday adjustment needed)
 		expect(result.data[0].currentCyclePaymentDueDate).toEqual(new Date(2026, 1, 4));
 		jest.useRealTimers();
+	});
+
+	it("keeps the joined profile out of the response account", async () => {
+		prisma.creditCard.findMany.mockResolvedValue([
+			makeCard({
+				account: { id: "acct-1", balance: new Decimal(3000), profile: { timezone: PROCESS_TZ } },
+			}),
+		]);
+		const result = await service.findAllByProfile("p1");
+		expect(result.data[0].account).toEqual({ id: "acct-1", balance: new Decimal(3000) });
+		expect(result.data[0].account).not.toHaveProperty("profile");
 	});
 
 	it("does not include paymentDay in the response (legacy field stripped)", async () => {

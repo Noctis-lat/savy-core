@@ -43,7 +43,22 @@ describe("computeStatementStatus", () => {
 		expect(status(749.99, pastDue)).toBe("overdue");
 	});
 
-	it("treats a due date exactly at 'now' as passed", () => {
-		expect(status(0, now)).toBe("overdue");
+	it("keeps the whole local due day pending and passes it at the next local midnight", () => {
+		// Stored due date = local midnight of Nov 2 in Mexico City (06:00Z)
+		const dueDay = new Date("2026-11-02T06:00:00.000Z");
+		expect(status(0, dueDay)).toBe("pending");
+		const at = (iso: string) =>
+			computeStatementStatus(
+				{
+					paymentDueDate: dueDay,
+					paidAmount: new Decimal(0),
+					noInterestPayment: new Decimal(5000),
+					minPayment: new Decimal(750),
+				},
+				new Date(iso),
+				"America/Mexico_City",
+			);
+		expect(at("2026-11-03T05:59:59.999Z")).toBe("pending"); // Nov 2, 23:59:59.999 local
+		expect(at("2026-11-03T06:00:00.000Z")).toBe("overdue"); // Nov 3, 00:00 local
 	});
 });

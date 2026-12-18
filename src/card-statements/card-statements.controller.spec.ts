@@ -29,7 +29,7 @@ describe("CardStatementsController", () => {
 
 	describe("findAll", () => {
 		it("calls statementGenerationService.generatePending before delegating to findAllByProfile", async () => {
-			const profile = { id: "profile-1" } as Profile;
+			const profile = { id: "profile-1", timezone: "America/New_York" } as Profile;
 
 			await controller.findAll(profile, {});
 
@@ -37,6 +37,7 @@ describe("CardStatementsController", () => {
 			expect(cardStatementsService.findAllByProfile).toHaveBeenCalledWith(
 				"profile-1",
 				expect.anything(),
+				"America/New_York",
 			);
 		});
 

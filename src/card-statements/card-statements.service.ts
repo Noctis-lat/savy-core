@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from "@nestjs/common";
+import { resolveTimeZone } from "../common/utils/timezone.util";
 import type { CardStatement, Transaction } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
@@ -32,6 +33,7 @@ export class CardStatementsService {
 			sortBy?: "periodEnd" | "balance" | "createdAt";
 			order?: "asc" | "desc";
 		},
+		timeZone?: string,
 	): Promise<CardStatementWithComputed[]> {
 		const sortBy = filters?.sortBy ?? "createdAt";
 		const order = filters?.order ?? "desc";
@@ -46,11 +48,15 @@ export class CardStatementsService {
 			orderBy: { [sortBy]: order },
 		});
 		const installments = await this.installmentTotals(statements.map((s) => s.id));
-		return statements.map((s) => this.toResponseDto(s, installments.get(s.id)));
+		return statements.map((s) => this.toResponseDto(s, installments.get(s.id), timeZone));
 	}
 
-	async findOne(id: string, profileId: string): Promise<CardStatementWithComputed> {
-		return this.withInstallments(await this.findOwned(id, profileId));
+	async findOne(
+		id: string,
+		profileId: string,
+		timeZone?: string,
+	): Promise<CardStatementWithComputed> {
+		return this.withInstallments(await this.findOwned(id, profileId), timeZone);
 	}
 
 	private async findOwned(id: string, profileId: string): Promise<CardStatement> {
@@ -136,13 +142,14 @@ export class CardStatementsService {
 		id: string,
 		profileId: string,
 		dto: UpdateCardStatementDto,
+		timeZone?: string,
 	): Promise<CardStatementWithComputed> {
 		await this.findOwned(id, profileId);
 		const statement = await this.prisma.cardStatement.update({
 			where: { id },
 			data: dto,
 		});
-		return this.withInstallments(statement);
+		return this.withInstallments(statement, timeZone);
 	}
 
 	async remove(id: string, profileId: string): Promise<void> {
@@ -150,13 +157,17 @@ export class CardStatementsService {
 		await this.prisma.cardStatement.update({ where: { id }, data: { isActive: false } });
 	}
 
-	async activate(id: string, profileId: string): Promise<CardStatementWithComputed> {
+	async activate(
+		id: string,
+		profileId: string,
+		timeZone?: string,
+	): Promise<CardStatementWithComputed> {
 		await this.findOwned(id, profileId);
 		const statement = await this.prisma.cardStatement.update({
 			where: { id },
 			data: { isActive: true },
 		});
-		return this.withInstallments(statement);
+		return this.withInstallments(statement, timeZone);
 	}
 
 	async removePermanent(id: string, profileId: string): Promise<void> {
@@ -181,18 +192,23 @@ export class CardStatementsService {
 		);
 	}
 
-	private async withInstallments(statement: CardStatement): Promise<CardStatementWithComputed> {
+	private async withInstallments(
+		statement: CardStatement,
+		timeZone?: string,
+	): Promise<CardStatementWithComputed> {
 		const installments = await this.installmentTotals([statement.id]);
-		return this.toResponseDto(statement, installments.get(statement.id));
+		return this.toResponseDto(statement, installments.get(statement.id), timeZone);
 	}
 
 	private toResponseDto(
 		statement: CardStatement,
 		installments: Prisma.Decimal = new Prisma.Decimal(0),
+		timeZone?: string,
 	): CardStatementWithComputed {
 		return {
 			...statement,
-			status: computeStatementStatus(statement),
+			// The due day ends at local midnight of the owner's profile timezone
+			status: computeStatementStatus(statement, new Date(), resolveTimeZone(timeZone)),
 			minPaymentWithInstallments: new Prisma.Decimal(statement.minPayment)
 				.add(installments)
 				.toNumber(),

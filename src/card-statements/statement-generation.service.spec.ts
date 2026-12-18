@@ -7,6 +7,9 @@ import { StatementGenerationService } from "./statement-generation.service";
 
 const Decimal = Prisma.Decimal;
 
+/** Fixtures are process-local dates, so the profile timezone is the process one. */
+const PROCESS_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 /**
  * Builds a mock tx object with chainable Prisma delegates.
  * Each delegate records calls and returns configurable resolved values.
@@ -100,6 +103,7 @@ describe("StatementGenerationService", () => {
 			creditLimit: new Decimal(20000),
 			paymentDueDays: 20,
 			createdAt: new Date(2026, 8, 20),
+			account: { profile: { timezone: PROCESS_TZ } },
 		};
 
 		it("uses the caller's transaction and marks a statement with PNGI 0 as paid", async () => {
@@ -110,6 +114,7 @@ describe("StatementGenerationService", () => {
 			expect(prisma.$transaction).not.toHaveBeenCalled();
 			expect(tx.creditCard.findFirst).toHaveBeenCalledWith({
 				where: { accountId: "acc-1", isActive: true },
+				include: { account: { select: { profile: { select: { timezone: true } } } } },
 			});
 			const data = tx.cardStatement.create.mock.calls[0][0].data;
 			expect(data.isPaid).toBe(true);
@@ -146,6 +151,7 @@ describe("StatementGenerationService", () => {
 				creditLimit: new Decimal(20000),
 				paymentDueDays: 20,
 				createdAt: new Date(2026, 0, 1), // card created Jan 1 2026
+				account: { profile: { timezone: PROCESS_TZ } },
 			};
 			prisma.creditCard.findMany.mockResolvedValue([card]);
 
@@ -201,6 +207,7 @@ describe("StatementGenerationService", () => {
 				creditLimit: new Decimal(20000),
 				paymentDueDays: 20,
 				createdAt: new Date(2026, 0, 1),
+				account: { profile: { timezone: PROCESS_TZ } },
 			};
 			prisma.creditCard.findMany.mockResolvedValue([card]);
 
@@ -267,6 +274,7 @@ describe("StatementGenerationService", () => {
 				creditLimit: new Decimal(20000),
 				paymentDueDays: 20,
 				createdAt: new Date(2026, 0, 1),
+				account: { profile: { timezone: PROCESS_TZ } },
 			};
 			prisma.creditCard.findMany.mockResolvedValue([card]);
 
@@ -320,6 +328,7 @@ describe("StatementGenerationService", () => {
 				creditLimit: new Decimal(20000),
 				paymentDueDays: 20,
 				createdAt: new Date(2026, 0, 1),
+				account: { profile: { timezone: PROCESS_TZ } },
 			};
 			prisma.creditCard.findMany.mockResolvedValue([card]);
 
@@ -376,6 +385,7 @@ describe("StatementGenerationService", () => {
 				creditLimit: new Decimal(20000),
 				paymentDueDays: 20,
 				createdAt: new Date(2026, 0, 1),
+				account: { profile: { timezone: PROCESS_TZ } },
 			};
 			prisma.creditCard.findMany.mockResolvedValue([card]);
 
@@ -435,6 +445,7 @@ describe("StatementGenerationService", () => {
 				creditLimit: new Decimal(1000000),
 				paymentDueDays: 21,
 				createdAt: new Date(2026, 10, 2), // Nov 2 2026
+				account: { profile: { timezone: PROCESS_TZ } },
 			};
 			prisma.creditCard.findMany.mockResolvedValue([card]);
 
@@ -483,6 +494,7 @@ describe("StatementGenerationService", () => {
 			creditLimit: new Decimal(20000),
 			paymentDueDays: 20,
 			createdAt: new Date(2026, 0, 1),
+			account: { profile: { timezone: PROCESS_TZ } },
 		};
 
 		function planFixture(overrides: Record<string, unknown>) {

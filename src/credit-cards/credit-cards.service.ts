@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { resolveTimeZone } from "../common/utils/timezone.util";
 import type { Account, CreditCard } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
@@ -8,8 +9,13 @@ import { CreateCreditCardDto, UpdateCreditCardDto } from "./dto/credit-card.dto"
 
 const Decimal = Prisma.Decimal;
 
+/** Card account plus its profile timezone: cycle dates are local dates of the profile. */
+const ACCOUNT_WITH_TIMEZONE = { include: { profile: { select: { timezone: true } } } } as const;
+type AccountWithTimezone = Account & { profile?: { timezone: string } | null };
+
 /** Response shape with computed fields (availableCredit, currentBalance, cycle dates). */
 export interface CreditCardWithComputed extends Omit<CreditCard, "paymentDay"> {
+	account?: Account;
 	paymentAccount?: Account | null;
 	availableCredit: number;
 	currentBalance: number;
@@ -79,7 +85,7 @@ export class CreditCardsService {
 
 		const cards = await this.prisma.creditCard.findMany({
 			where,
-			include: { account: true, paymentAccount: true },
+			include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 			orderBy: { [sortBy]: order },
 		});
 
@@ -124,7 +130,7 @@ export class CreditCardsService {
 		}
 
 		const cardsWithAccount = cards as unknown as Array<
-			CreditCard & { account: Account; paymentAccount: Account | null }
+			CreditCard & { account: AccountWithTimezone; paymentAccount: Account | null }
 		>;
 
 		// Compute info from ALL cards
@@ -171,7 +177,7 @@ export class CreditCardsService {
 	async findOne(id: string, profileId: string): Promise<CreditCardWithComputed> {
 		const card = await this.prisma.creditCard.findFirst({
 			where: { id, account: { profileId } },
-			include: { account: true, paymentAccount: true },
+			include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 		});
 		if (!card) {
 			throw new NotFoundException("Credit card not found");
@@ -193,7 +199,7 @@ export class CreditCardsService {
 	async findByAccount(accountId: string, profileId: string): Promise<CreditCardWithComputed> {
 		const card = await this.prisma.creditCard.findUnique({
 			where: { accountId },
-			include: { account: true, paymentAccount: true },
+			include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 		});
 		if (!card || card.account.profileId !== profileId) {
 			throw new NotFoundException("Credit card not found for this account");
@@ -237,11 +243,15 @@ export class CreditCardsService {
 				icon: account.icon,
 				creditLimit: dto.creditLimit,
 				cutDay: dto.cutDay,
-				paymentDueDays: calculatePaymentDueDays(dto.cutDay, dto.paymentDay),
+				paymentDueDays: calculatePaymentDueDays(
+					dto.cutDay,
+					dto.paymentDay,
+					resolveTimeZone(account.profile?.timezone),
+				),
 				interestRate: dto.interestRate,
 				...(dto.paymentAccountId ? { paymentAccountId: dto.paymentAccountId } : {}),
 			},
-			include: { account: true, paymentAccount: true },
+			include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 		});
 
 		return this.toResponseDto(card, card.account, null);
@@ -258,7 +268,15 @@ export class CreditCardsService {
 		const data: Prisma.CreditCardUpdateInput = { ...rest };
 		// paymentDay recomputes the offset; a cut-day-only change keeps the offset as-is.
 		if (paymentDay !== undefined) {
-			data.paymentDueDays = calculatePaymentDueDays(dto.cutDay ?? existing.cutDay, paymentDay);
+			const owner = await this.prisma.account.findFirst({
+				where: { id: existing.accountId },
+				select: { profile: { select: { timezone: true } } },
+			});
+			data.paymentDueDays = calculatePaymentDueDays(
+				dto.cutDay ?? existing.cutDay,
+				paymentDay,
+				resolveTimeZone(owner?.profile?.timezone),
+			);
 		}
 		// paymentAccountId: null clears it, a string sets it (with ownership validation)
 		if (paymentAccountId !== undefined) {
@@ -276,12 +294,12 @@ export class CreditCardsService {
 			...(icon !== undefined ? { icon } : {}),
 		};
 
-		let updated: CreditCard & { account: Account; paymentAccount: Account | null };
+		let updated: CreditCard & { account: AccountWithTimezone; paymentAccount: Account | null };
 		if (Object.keys(identity).length === 0) {
 			updated = await this.prisma.creditCard.update({
 				where: { id },
 				data,
-				include: { account: true, paymentAccount: true },
+				include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 			});
 		} else {
 			// Entity-superior: identity changes sync one-way card -> account, atomically.
@@ -289,7 +307,7 @@ export class CreditCardsService {
 				const card = await tx.creditCard.update({
 					where: { id },
 					data: { ...data, ...identity },
-					include: { account: true, paymentAccount: true },
+					include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 				});
 				await tx.account.update({ where: { id: existing.accountId }, data: identity });
 				return card;
@@ -358,7 +376,7 @@ export class CreditCardsService {
 	 */
 	private toResponseDto(
 		card: CreditCard & { paymentAccount?: Account | null },
-		account: Account,
+		account: AccountWithTimezone,
 		latestUnpaid: {
 			paymentDueDate: Date | null;
 			noInterestPayment: Prisma.Decimal;
@@ -369,17 +387,22 @@ export class CreditCardsService {
 		const balance = new Decimal(account.balance.toString());
 		const availableCredit = creditLimit.sub(balance).toDecimalPlaces(2);
 
-		const cutDate = nextCutDate(card.cutDay);
+		const timeZone = resolveTimeZone(account.profile?.timezone);
+		const cutDate = nextCutDate(card.cutDay, timeZone);
 		const paymentDueDate = this.calculationService.calculatePaymentDueDate(
 			cutDate,
 			card.paymentDueDays ?? 20,
+			timeZone,
 		);
 
 		// paymentDay is a legacy column — strip it from the response
 		const { paymentDay: _paymentDay, ...cardWithoutLegacy } = card;
+		// The profile is joined only for its timezone: keep it out of the JSON contract
+		const { profile: _profile, ...accountWithoutProfile } = account;
 
 		return {
 			...cardWithoutLegacy,
+			account: accountWithoutProfile,
 			availableCredit: availableCredit.toNumber(),
 			currentBalance: balance.toDecimalPlaces(2).toNumber(),
 			nextPaymentDueDate: latestUnpaid?.paymentDueDate ?? null,
@@ -391,10 +414,19 @@ export class CreditCardsService {
 	private async validateAccount(
 		accountId: string,
 		profileId: string,
-	): Promise<Pick<Account, "id" | "type" | "name" | "color" | "icon">> {
+	): Promise<
+		Pick<Account, "id" | "type" | "name" | "color" | "icon"> & { profile?: { timezone: string } }
+	> {
 		const account = await this.prisma.account.findFirst({
 			where: { id: accountId, profileId },
-			select: { id: true, type: true, name: true, color: true, icon: true },
+			select: {
+				id: true,
+				type: true,
+				name: true,
+				color: true,
+				icon: true,
+				profile: { select: { timezone: true } },
+			},
 		});
 		if (!account) {
 			throw new NotFoundException("Account not found");

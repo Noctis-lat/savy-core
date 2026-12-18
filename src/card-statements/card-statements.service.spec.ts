@@ -34,6 +34,27 @@ describe("CardStatementsService (findAll filters)", () => {
 		expect(call.where.isPaid).toBe(false);
 	});
 
+	it("computes the status with the profile timezone passed by the caller", async () => {
+		// Due Sun Nov 1, 2026 in New York (DST ends: a 25h day), stored as local midnight
+		const statement = {
+			id: "stmt-1",
+			minPayment: new Decimal(750),
+			noInterestPayment: new Decimal(5000),
+			paidAmount: new Decimal(0),
+			paymentDueDate: new Date("2026-11-01T04:00:00.000Z"),
+		};
+		prisma.cardStatement.findMany.mockResolvedValue([statement]);
+		Object.assign(prisma, { transaction: { groupBy: jest.fn().mockResolvedValue([]) } });
+		jest.useFakeTimers().setSystemTime(new Date("2026-11-02T04:30:00.000Z")); // Nov 1 23:30 EST
+
+		const [inNewYork] = await service.findAllByProfile("p1", {}, "America/New_York");
+		const [inDefault] = await service.findAllByProfile("p1", {});
+		jest.useRealTimers();
+
+		expect(inNewYork.status).toBe("pending");
+		expect(inDefault.status).toBe("overdue");
+	});
+
 	it("adds minPaymentWithInstallments = minPayment + billed mensualidades, as a number", async () => {
 		const statement = {
 			id: "stmt-1",

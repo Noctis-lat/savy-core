@@ -1,11 +1,15 @@
 import { ConfigService } from "@nestjs/config";
 import { Test } from "@nestjs/testing";
+import { periodDayCounter } from "../common/utils/timezone.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { StatementGenerationService } from "./statement-generation.service";
 
 const Decimal = Prisma.Decimal;
+
+/** Fixtures are process-local dates, so the profile timezone is the process one. */
+const PROCESS_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 type Decimal = Prisma.Decimal;
 
 /**
@@ -346,6 +350,7 @@ async function buildHarness(
 	rate = "0.36",
 	creditLimit = 20000,
 	maxCatchUp = "12",
+	timeZone = PROCESS_TZ,
 ) {
 	const card = {
 		id: CARD_ID,
@@ -354,6 +359,8 @@ async function buildHarness(
 		interestRate: new Decimal(rate),
 		creditLimit: new Decimal(creditLimit),
 		paymentDueDays: 20,
+		createdAt: new Date(2000, 0, 1),
+		account: { profile: { timezone: timeZone } },
 	};
 	const prisma = {
 		creditCard: { findMany: jest.fn().mockResolvedValue([card]) },
@@ -1013,5 +1020,147 @@ describe("Catch-up limits and cancelled statements (integration)", () => {
 			new Date(2026, 8, 16),
 		]);
 		expect(generated.map((s) => s.interestAmount.toFixed(2))).toEqual(["0.00", "0.00"]);
+	});
+});
+
+// ─── Profile timezone: boundaries are local days, whatever the process TZ ───
+
+describe("Profile timezone America/Mexico_City (integration)", () => {
+	const MX = "America/Mexico_City"; // UTC-6, no DST
+	const mxHarness = (store: FakeStore, cutDay = 15) =>
+		buildHarness(store, cutDay, "0.36", 20000, "12", MX);
+
+	it("puts a purchase at 20:00 local on the cut day into the period that closes that day", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(1000, new Date("2026-10-16T02:00:00.000Z")); // Oct 15 20:00
+		const { service } = await mxHarness(store);
+
+		await generateAt(service, new Date("2026-10-16T18:00:00.000Z")); // Oct 16 12:00
+
+		const s = latest(store);
+		expect(s.periodStart).toEqual(new Date("2026-09-16T06:00:00.000Z")); // Sep 16 00:00
+		expect(s.periodEnd).toEqual(new Date("2026-10-16T05:59:59.999Z")); // Oct 15 23:59:59.999
+		expect(s.balance.toFixed(2)).toBe("1000.00");
+		expect(purchase.statementId).toBe(s.id);
+		// Oct 15 + 20 = Wed Nov 4, stored as local midnight
+		expect(s.paymentDueDate).toEqual(new Date("2026-11-04T06:00:00.000Z"));
+	});
+
+	it("counts a payment at 20:00 local on the due date as on time, not one after midnight", async () => {
+		const run = async (paidAt: string) => {
+			const store = new FakeStore(new Decimal(0));
+			store.addExpense(3000, new Date("2026-10-05T18:00:00.000Z"));
+			const { service } = await mxHarness(store);
+			await generateAt(service, new Date("2026-10-16T18:00:00.000Z"));
+			store.addPayment(3000, new Date(paidAt));
+			await generateAt(service, new Date("2026-11-16T18:00:00.000Z"));
+			return latest(store).interestAmount.toFixed(2);
+		};
+
+		expect(await run("2026-11-05T02:00:00.000Z")).toBe("0.00"); // Nov 4 20:00 local
+		expect(await run("2026-11-05T06:30:00.000Z")).not.toBe("0.00"); // Nov 5 00:30 local
+	});
+
+	it("clamps cut day 31 to the last local day of February", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const { service } = await mxHarness(store, 31);
+
+		await generateAt(service, new Date("2027-03-01T18:00:00.000Z")); // Mar 1 12:00
+		await generateAt(service, new Date("2027-04-01T18:00:00.000Z")); // Apr 1 12:00
+
+		const [feb, mar] = store.statements;
+		expect(feb.periodStart).toEqual(new Date("2027-02-01T06:00:00.000Z"));
+		expect(feb.periodEnd).toEqual(new Date("2027-03-01T05:59:59.999Z")); // Feb 28 end
+		expect(mar.periodStart).toEqual(new Date("2027-03-01T06:00:00.000Z"));
+		expect(mar.periodEnd).toEqual(new Date("2027-04-01T05:59:59.999Z")); // Mar 31 end
+	});
+
+	it("continues a legacy UTC-boundary statement without gap, overlap or duplicate", async () => {
+		const store = new FakeStore(new Decimal(0));
+		store.statements.push({
+			id: "stmt-legacy",
+			creditCardId: CARD_ID,
+			periodStart: new Date("2026-09-16T00:00:00.000Z"),
+			periodEnd: new Date("2026-10-15T23:59:59.999Z"),
+			balance: new Decimal(0),
+			minPayment: new Decimal(0),
+			noInterestPayment: new Decimal(0),
+			interestAmount: new Decimal(0),
+			paymentDueDate: new Date("2026-11-04T00:00:00.000Z"),
+			paidAmount: new Decimal(0),
+			isPaid: true,
+			isGenerated: true,
+		});
+		const purchase = store.addExpense(500, new Date("2026-10-16T02:00:00.000Z")); // Oct 15 20:00
+		const { service } = await mxHarness(store);
+
+		await generateAt(service, new Date("2026-11-16T18:00:00.000Z"));
+		await generateAt(service, new Date("2026-11-16T18:00:00.000Z"));
+		await generateAt(service, new Date("2026-12-16T18:00:00.000Z"));
+
+		const [, transition, next] = store.statements;
+		expect(store.statements).toHaveLength(3);
+		// Starts 1 ms after the stored UTC end and closes at the local Nov 15 cut (~6h longer)
+		expect(transition.periodStart).toEqual(new Date("2026-10-16T00:00:00.000Z"));
+		expect(transition.periodEnd).toEqual(new Date("2026-11-16T05:59:59.999Z"));
+		expect(purchase.statementId).toBe(transition.id);
+		expect(next.periodStart).toEqual(new Date("2026-11-16T06:00:00.000Z"));
+		expect(next.periodEnd).toEqual(new Date("2026-12-16T05:59:59.999Z"));
+	});
+});
+
+describe("First period after a legacy UTC statement (Mexico City)", () => {
+	it("counts 30 interest days from the old Nov 15 23:59:59.999Z cut to the local Dec 15 cut", async () => {
+		const start = new Date("2026-11-16T00:00:00.000Z"); // Nov 15 18:00 local
+		const end = new Date("2026-12-16T05:59:59.999Z"); // Dec 15 23:59:59.999 local
+		expect(periodDayCounter(start, end, "America/Mexico_City").count).toBe(30);
+
+		const store = new FakeStore(new Decimal(3000));
+		store.statements.push({
+			id: "stmt-legacy",
+			creditCardId: CARD_ID,
+			periodStart: new Date("2026-10-16T00:00:00.000Z"),
+			periodEnd: new Date("2026-11-15T23:59:59.999Z"),
+			balance: new Decimal(3000),
+			minPayment: new Decimal(0),
+			noInterestPayment: new Decimal(3000),
+			interestAmount: new Decimal(0),
+			paymentDueDate: new Date("2026-12-07T00:00:00.000Z"),
+			paidAmount: new Decimal(0),
+			isPaid: false,
+			isGenerated: true,
+		});
+		const { service } = await buildHarness(store, 15, "0.36", 20000, "12", "America/Mexico_City");
+
+		await generateAt(service, new Date("2026-12-16T18:00:00.000Z"));
+
+		const s = latest(store);
+		expect(s.periodStart).toEqual(start);
+		expect(s.periodEnd).toEqual(end);
+		// Unpaid PNGI: 3000 × 0.36 / 360 × 30 days = 90.00 + IVA (31 days would be 107.88)
+		expect(s.interestAmount.toFixed(2)).toBe("104.40");
+	});
+});
+
+describe("calculatePaymentDueDate with a profile timezone", () => {
+	const calc = new CreditCalculationService();
+	const MX = "America/Mexico_City";
+
+	it("moves a local weekend due day to Monday from the local cut date", () => {
+		// Local cut Sat Oct 17 (UTC date Oct 18) + 20 = Fri Nov 6 local: a business day
+		expect(calc.calculatePaymentDueDate(new Date("2026-10-18T05:59:59.999Z"), 20, MX)).toEqual(
+			new Date("2026-11-06T06:00:00.000Z"),
+		);
+		// Local cut Sun Oct 18 + 20 = Sat Nov 7 → Mon Nov 9
+		expect(calc.calculatePaymentDueDate(new Date("2026-10-19T05:59:59.999Z"), 20, MX)).toEqual(
+			new Date("2026-11-09T06:00:00.000Z"),
+		);
+	});
+
+	it("skips a Mexican holiday on the local due day", () => {
+		// Local cut Tue Oct 27 + 20 = Mon Nov 16 (Revolución) → Tue Nov 17
+		expect(calc.calculatePaymentDueDate(new Date("2026-10-28T05:59:59.999Z"), 20, MX)).toEqual(
+			new Date("2026-11-17T06:00:00.000Z"),
+		);
 	});
 });

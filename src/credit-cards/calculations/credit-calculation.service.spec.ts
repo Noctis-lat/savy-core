@@ -4,6 +4,9 @@ import { CreditCalculationService } from "./credit-calculation.service";
 type Decimal = Prisma.Decimal;
 const Decimal = Prisma.Decimal;
 
+/** Fixtures are process-local dates, so the profile timezone is the process one. */
+const PROCESS_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 describe("CreditCalculationService", () => {
 	let service: CreditCalculationService;
 
@@ -22,6 +25,7 @@ describe("CreditCalculationService", () => {
 				periodEnd,
 				transactions,
 				startingBalance,
+				PROCESS_TZ,
 			);
 			// Days 1-14: 0 (14 days), days 15-30: 3000 (16 days) = 48000/30 = 1600.00
 			expect(result.toFixed(2)).toBe("1600.00");
@@ -40,6 +44,7 @@ describe("CreditCalculationService", () => {
 				periodEnd,
 				transactions,
 				startingBalance,
+				PROCESS_TZ,
 			);
 			expect(result.toFixed(2)).toBe("1600.00");
 		});
@@ -54,6 +59,7 @@ describe("CreditCalculationService", () => {
 				periodEnd,
 				transactions,
 				startingBalance,
+				PROCESS_TZ,
 			);
 			expect(result.toFixed(2)).toBe("3600.00");
 		});
@@ -68,6 +74,7 @@ describe("CreditCalculationService", () => {
 				periodEnd,
 				transactions,
 				startingBalance,
+				PROCESS_TZ,
 			);
 			// Days 1-14: -1000 clamped to 0 (14 days), days 15-30: 1000 (16 days)
 			expect(result.toFixed(2)).toBe("533.33");
@@ -83,6 +90,7 @@ describe("CreditCalculationService", () => {
 				periodEnd,
 				transactions,
 				startingBalance,
+				PROCESS_TZ,
 			);
 			expect(result.toFixed(2)).toBe("0.00");
 		});
@@ -292,6 +300,7 @@ describe("CreditCalculationService", () => {
 					{ date: new Date(2026, 0, 20), delta: new Decimal(2000) }, // purchase, day 20
 				],
 				new Decimal(10000),
+				PROCESS_TZ,
 			);
 			// (9 × 10000 + 10 × 6000 + 11 × 8000) / 30 = 238000 / 30
 			expect(adb.toFixed(2)).toBe("7933.33");
@@ -338,43 +347,43 @@ describe("CreditCalculationService", () => {
 
 	describe("calculatePaymentDueDate", () => {
 		it("standard 20-day offset: Oct 15 + 20 = Nov 4", () => {
-			const result = service.calculatePaymentDueDate(new Date(2026, 9, 15), 20);
+			const result = service.calculatePaymentDueDate(new Date(2026, 9, 15), 20, PROCESS_TZ);
 			expect(result.toDateString()).toBe(new Date(2026, 10, 4).toDateString());
 		});
 
 		it("custom 15-day offset: Nov 1 + 15 = Nov 16 (Revolución holiday) → Nov 17", () => {
-			const result = service.calculatePaymentDueDate(new Date(2026, 10, 1), 15);
+			const result = service.calculatePaymentDueDate(new Date(2026, 10, 1), 15, PROCESS_TZ);
 			// Nov 16 2026 is third Monday of November = Revolución holiday → Nov 17
 			expect(result.toDateString()).toBe(new Date(2026, 10, 17).toDateString());
 		});
 
 		it("Saturday Nov 7 2026 → Monday Nov 9 2026", () => {
 			// Cut date Oct 18 + 20 = Nov 7 (Saturday) → Nov 9 (Monday)
-			const result = service.calculatePaymentDueDate(new Date(2026, 9, 18), 20);
+			const result = service.calculatePaymentDueDate(new Date(2026, 9, 18), 20, PROCESS_TZ);
 			expect(result.toDateString()).toBe(new Date(2026, 10, 9).toDateString());
 		});
 
 		it("Sunday Nov 8 2026 → Monday Nov 9 2026", () => {
 			// Cut date Oct 19 + 20 = Nov 8 (Sunday) → Nov 9 (Monday)
-			const result = service.calculatePaymentDueDate(new Date(2026, 9, 19), 20);
+			const result = service.calculatePaymentDueDate(new Date(2026, 9, 19), 20, PROCESS_TZ);
 			expect(result.toDateString()).toBe(new Date(2026, 10, 9).toDateString());
 		});
 
 		it("holiday: Sep 21 2026 (Independencia observed, Monday) → Sep 22 2026", () => {
 			// Cut date Sep 1 + 20 = Sep 21 (holiday, Monday) → Sep 22
-			const result = service.calculatePaymentDueDate(new Date(2026, 8, 1), 20);
+			const result = service.calculatePaymentDueDate(new Date(2026, 8, 1), 20, PROCESS_TZ);
 			expect(result.toDateString()).toBe(new Date(2026, 8, 22).toDateString());
 		});
 
 		it("already business day → no change", () => {
 			// Nov 4 2026 is a Wednesday (business day)
-			const result = service.calculatePaymentDueDate(new Date(2026, 9, 15), 20);
+			const result = service.calculatePaymentDueDate(new Date(2026, 9, 15), 20, PROCESS_TZ);
 			expect(result.toDateString()).toBe(new Date(2026, 10, 4).toDateString());
 		});
 
 		it("triangulation: Jan 1 2027 (holiday) + 0 offset → Jan 4 2027 (Monday)", () => {
 			// Jan 1 2027 is a holiday (Friday) → skip to Jan 4 (Monday)
-			const result = service.calculatePaymentDueDate(new Date(2027, 0, 1), 0);
+			const result = service.calculatePaymentDueDate(new Date(2027, 0, 1), 0, PROCESS_TZ);
 			expect(result.toDateString()).toBe(new Date(2027, 0, 4).toDateString());
 		});
 	});

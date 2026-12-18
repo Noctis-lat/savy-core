@@ -1,0 +1,166 @@
+/**
+ * Pure helpers for calendar math in a profile's IANA timezone. Nothing here reads
+ * the process timezone: every result depends only on the arguments.
+ */
+
+/** Matches the `Profile.timezone` default in prisma/schema.prisma. */
+export const DEFAULT_TIMEZONE = "America/Mexico_City";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** A calendar date with a 1-based month, independent of any timezone. */
+export interface LocalDate {
+	year: number;
+	month: number;
+	day: number;
+}
+
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+function formatterFor(timeZone: string): Intl.DateTimeFormat {
+	let formatter = formatters.get(timeZone);
+	if (!formatter) {
+		formatter = new Intl.DateTimeFormat("en-US", {
+			timeZone,
+			hourCycle: "h23",
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit",
+			hour: "2-digit",
+			minute: "2-digit",
+			second: "2-digit",
+		});
+		formatters.set(timeZone, formatter);
+	}
+	return formatter;
+}
+
+/** Returns `timeZone` when it is a valid IANA zone, otherwise DEFAULT_TIMEZONE. */
+export function resolveTimeZone(timeZone: string | null | undefined): string {
+	if (!timeZone) return DEFAULT_TIMEZONE;
+	try {
+		formatterFor(timeZone);
+		return timeZone;
+	} catch {
+		return DEFAULT_TIMEZONE;
+	}
+}
+
+/** Local wall-clock time of `instant` in `timeZone`, as milliseconds of a UTC-based clock. */
+export function wallClockMs(instant: Date, timeZone: string): number {
+	const values: Record<string, number> = {};
+	for (const part of formatterFor(timeZone).formatToParts(instant)) {
+		if (part.type !== "literal") values[part.type] = Number(part.value);
+	}
+	return Date.UTC(
+		values.year,
+		values.month - 1,
+		values.day,
+		values.hour % 24,
+		values.minute,
+		values.second,
+		instant.getUTCMilliseconds(),
+	);
+}
+
+/** Local calendar date of `instant` in `timeZone`. */
+export function toLocalDate(instant: Date, timeZone: string): LocalDate {
+	const wall = new Date(wallClockMs(instant, timeZone));
+	return { year: wall.getUTCFullYear(), month: wall.getUTCMonth() + 1, day: wall.getUTCDate() };
+}
+
+/** UTC instant of the local wall-clock time `date` hh:mm:ss.ms in `timeZone`. */
+export function zonedInstant(
+	date: LocalDate,
+	timeZone: string,
+	hours = 0,
+	minutes = 0,
+	seconds = 0,
+	ms = 0,
+): Date {
+	const wall = Date.UTC(date.year, date.month - 1, date.day, hours, minutes, seconds, ms);
+	const offset = (instant: number) => wallClockMs(new Date(instant), timeZone) - instant;
+	// Second pass corrects for an offset change (DST) between the guess and the result.
+	const guess = wall - offset(wall);
+	return new Date(wall - offset(guess));
+}
+
+/** End of the local day `date` (23:59:59.999) in `timeZone`. */
+export function endOfLocalDay(date: LocalDate, timeZone: string): Date {
+	return zonedInstant(date, timeZone, 23, 59, 59, 999);
+}
+
+/** Calendar date `days` after `date` (negative moves back). */
+export function addLocalDays(date: LocalDate, days: number): LocalDate {
+	const d = new Date(Date.UTC(date.year, date.month - 1, date.day) + days * DAY_MS);
+	return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+}
+
+/** `day` of the given month clamped to the month length. `month` may overflow (13 = next January). */
+export function localDateInMonth(year: number, month: number, day: number): LocalDate {
+	const first = new Date(Date.UTC(year, month - 1, 1));
+	const lastDay = new Date(
+		Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0),
+	).getUTCDate();
+	return {
+		year: first.getUTCFullYear(),
+		month: first.getUTCMonth() + 1,
+		day: Math.min(day, lastDay),
+	};
+}
+
+/** Negative when a < b, 0 when equal, positive when a > b. */
+export function compareLocalDates(a: LocalDate, b: LocalDate): number {
+	return Date.UTC(a.year, a.month - 1, a.day) - Date.UTC(b.year, b.month - 1, b.day);
+}
+
+/** Day count of a statement period and the 0-based day each instant falls on. */
+export interface PeriodDayCounter {
+	count: number;
+	dayOf(instant: Date): number;
+}
+
+/**
+ * Days of a statement period, used for the average daily balance and the interest days.
+ *
+ * - Period ending at 23:59:59.999 local (every tz-based period, including the first one
+ *   after a legacy UTC statement): local days. Day 0 is the local date whose midnight is
+ *   nearest to `start`, i.e. the calendar day a legacy 00:00Z start named (Mexico City
+ *   Nov 15 18:00 → Nov 16). Hours before it fold into day 0, so the last day of the
+ *   previous statement is never charged twice.
+ * - Any other end (legacy rows stored at 23:59:59.999Z): elapsed 24h days from `start`,
+ *   which reproduces the original UTC day count and buckets, DST included.
+ *
+ * Never counts more days than the elapsed time rounded up.
+ */
+export function periodDayCounter(start: Date, end: Date, timeZone: string): PeriodDayCounter {
+	const elapsedDays = Math.ceil((end.getTime() - start.getTime() + 1) / DAY_MS);
+	if (wallClockMs(end, timeZone) % DAY_MS !== DAY_MS - 1) {
+		return {
+			count: elapsedDays,
+			dayOf: (instant) => Math.floor((instant.getTime() - start.getTime()) / DAY_MS),
+		};
+	}
+	const first = toLocalDate(new Date(start.getTime() + DAY_MS / 2), timeZone);
+	const dayOf = (instant: Date) =>
+		Math.round(compareLocalDates(toLocalDate(instant, timeZone), first) / DAY_MS);
+	return { count: Math.min(dayOf(end) + 1, elapsedDays), dayOf };
+}
+
+/**
+ * Last instant of the due day for a `paymentDueDate` stored as the start of that day:
+ * one wall-clock day after the stored instant, minus 1 ms. Due dates stored before
+ * the profile-timezone change hold 00:00Z, so their due day ends at 23:59:59.999Z.
+ */
+export function endOfDueDay(paymentDueDate: Date, timeZone: string): Date {
+	const wall = wallClockMs(paymentDueDate, timeZone) + DAY_MS - 1;
+	const w = new Date(wall);
+	return zonedInstant(
+		{ year: w.getUTCFullYear(), month: w.getUTCMonth() + 1, day: w.getUTCDate() },
+		timeZone,
+		w.getUTCHours(),
+		w.getUTCMinutes(),
+		w.getUTCSeconds(),
+		w.getUTCMilliseconds(),
+	);
+}

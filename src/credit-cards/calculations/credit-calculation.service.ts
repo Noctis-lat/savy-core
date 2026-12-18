@@ -1,4 +1,10 @@
 import { Injectable } from "@nestjs/common";
+import {
+	addLocalDays,
+	periodDayCounter,
+	toLocalDate,
+	zonedInstant,
+} from "../../common/utils/timezone.util";
 import type { InstallmentPlanStatus } from "../../generated/prisma/client";
 import { Prisma } from "../../generated/prisma/client";
 import { getNextBusinessDay } from "./business-days.util";
@@ -85,10 +91,10 @@ export class CreditCalculationService {
 	/**
 	 * Calculates the average daily balance over a statement period.
 	 *
-	 * For each day in the period, the running balance is tracked by applying each
-	 * movement's signed debt delta (positive = more debt) on its own day, before
-	 * that day's balance is counted. Negative balances (saldo a favor) are clamped
-	 * to 0 for interest calculation purposes.
+	 * Days follow periodDayCounter: local days in `timeZone` for tz-based periods,
+	 * elapsed 24h days for legacy UTC-boundary ones. Each movement's signed debt delta (positive = more debt) is applied on
+	 * its own day, before that day's balance is counted. Negative balances (saldo a
+	 * favor) are clamped to 0 for interest calculation purposes.
 	 *
 	 * @returns The average daily balance as a Decimal.
 	 */
@@ -97,37 +103,26 @@ export class CreditCalculationService {
 		periodEnd: Date,
 		movements: Array<{ date: Date; delta: Decimal }>,
 		startingBalance: Decimal,
+		timeZone: string,
 	): Decimal {
-		const start = stripTime(periodStart);
-		const end = stripTime(periodEnd);
-		const periodDays = daysBetween(start, end) + 1; // inclusive
+		const days = periodDayCounter(periodStart, periodEnd, timeZone);
+		const periodDays = days.count;
 
-		// Sort transactions by date
-		const sorted = [...movements].sort(
-			(a, b) => stripTime(a.date).getTime() - stripTime(b.date).getTime(),
-		);
+		// Bucket deltas by local day; anything before the start opens the period
+		const dailyDeltas: Decimal[] = Array.from({ length: periodDays }, () => new Decimal(0));
+		for (const movement of movements) {
+			const day = Math.max(days.dayOf(movement.date), 0);
+			if (day < periodDays) {
+				dailyDeltas[day] = dailyDeltas[day].add(movement.delta);
+			}
+		}
 
 		let runningBalance = new Decimal(startingBalance);
 		let dailyBalanceSum = new Decimal(0);
-		let txIndex = 0;
-
-		// Walk day-by-day
-		const currentDay = new Date(start);
-		for (let dayOffset = 0; dayOffset < periodDays; dayOffset++) {
-			// Apply all transactions on this day
-			while (
-				txIndex < sorted.length &&
-				stripTime(sorted[txIndex].date).getTime() === currentDay.getTime()
-			) {
-				runningBalance = runningBalance.add(sorted[txIndex].delta);
-				txIndex++;
-			}
-
+		for (const delta of dailyDeltas) {
+			runningBalance = runningBalance.add(delta);
 			// Clamp negative balance to 0 for interest calculation
-			const effectiveBalance = runningBalance.lt(0) ? new Decimal(0) : runningBalance;
-			dailyBalanceSum = dailyBalanceSum.add(effectiveBalance);
-
-			currentDay.setDate(currentDay.getDate() + 1);
+			dailyBalanceSum = dailyBalanceSum.add(Decimal.max(runningBalance, 0));
 		}
 
 		return dailyBalanceSum.div(periodDays);
@@ -200,18 +195,23 @@ export class CreditCalculationService {
 		return capped.toDecimalPlaces(MONEY_DECIMAL_PLACES);
 	}
 
-	calculatePaymentDueDate(cutDate: Date, paymentDueDays: number): Date {
-		// Add paymentDueDays to cutDate
-		const rawDueDate = new Date(cutDate);
-		rawDueDate.setDate(rawDueDate.getDate() + paymentDueDays);
-		rawDueDate.setHours(0, 0, 0, 0);
+	/**
+	 * Due date = local cut date in `timeZone` + paymentDueDays, moved forward to the
+	 * next business day (weekends, Mexican holidays). Stored convention: local midnight
+	 * (start) of the due day in `timeZone`; endOfDueDay gives its last instant.
+	 */
+	calculatePaymentDueDate(cutDate: Date, paymentDueDays: number, timeZone: string): Date {
+		const raw = addLocalDays(toLocalDate(cutDate, timeZone), paymentDueDays);
 
-		// Build holiday list for the due date's year (and previous year for year-boundary cases)
-		const year = rawDueDate.getFullYear();
-		const holidays = [...getMexicanHolidays(year - 1), ...getMexicanHolidays(year)];
+		// The business-day helpers do calendar math on process-local dates; only the
+		// calendar date goes in and out, so the process timezone does not matter.
+		const holidays = [...getMexicanHolidays(raw.year - 1), ...getMexicanHolidays(raw.year)];
+		const due = getNextBusinessDay(new Date(raw.year, raw.month - 1, raw.day), holidays);
 
-		// Adjust to next business day (skips weekends + holidays, forward only)
-		return getNextBusinessDay(rawDueDate, holidays);
+		return zonedInstant(
+			{ year: due.getFullYear(), month: due.getMonth() + 1, day: due.getDate() },
+			timeZone,
+		);
 	}
 
 	/**
@@ -253,17 +253,4 @@ export class CreditCalculationService {
 		const monthlyInterest = principal.mul(rate).div(totalMonths);
 		return monthlyPrincipal.add(monthlyInterest);
 	}
-}
-
-/** Returns a new Date with time components zeroed (midnight local). */
-function stripTime(date: Date): Date {
-	const d = new Date(date);
-	d.setHours(0, 0, 0, 0);
-	return d;
-}
-
-/** Returns the number of whole days between two dates (end - start). */
-function daysBetween(start: Date, end: Date): number {
-	const msPerDay = 1000 * 60 * 60 * 24;
-	return Math.round((end.getTime() - start.getTime()) / msPerDay);
 }

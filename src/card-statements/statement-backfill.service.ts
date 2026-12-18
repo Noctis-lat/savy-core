@@ -1,4 +1,5 @@
 import { Injectable, Logger } from "@nestjs/common";
+import { resolveTimeZone } from "../common/utils/timezone.util";
 import type { CardStatement } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
@@ -107,6 +108,7 @@ export class StatementBackfillService {
 				...(options.profileId ? { account: { profileId: options.profileId } } : {}),
 			},
 			orderBy: { createdAt: "asc" },
+			include: { account: { select: { profile: { select: { timezone: true } } } } },
 		});
 
 		const summary: BackfillSummary = {
@@ -118,7 +120,10 @@ export class StatementBackfillService {
 		};
 		for (const card of cards) {
 			try {
-				const result = await this.backfillCard(card, options.apply);
+				const result = await this.backfillCard(
+					{ ...card, timeZone: resolveTimeZone(card.account?.profile?.timezone) },
+					options.apply,
+				);
 				summary.cards.push(result);
 				summary.statementsChanged += result.changed.length;
 				summary.interestDelta = summary.interestDelta.add(result.interestDelta);
@@ -275,6 +280,9 @@ export class StatementBackfillService {
 			select: { balance: true },
 		});
 
+		// Stored boundaries (periodStart/periodEnd) are reused, never re-derived: the day
+		// walk counts days from the stored start, so legacy UTC-boundary periods keep
+		// their day count and buckets.
 		const figures = await this.generation.computePeriodFigures(tx, card, statement, previous, {
 			currentBalance: new Decimal(account?.balance ?? 0).sub(msciInterestFromCut),
 			periodTransactions,
@@ -315,6 +323,9 @@ export class StatementBackfillService {
 			}
 		}
 
+		// The due date is frozen like the boundaries: a stored one is kept (legacy rows hold
+		// UTC midnight), so the recompute never shifts it to the local-midnight convention.
+		const paymentDueDate = statement.paymentDueDate ?? figures.paymentDueDate;
 		const pngi = figures.noInterestPayment;
 		await tx.cardStatement.update({
 			where: { id: statement.id },
@@ -323,13 +334,13 @@ export class StatementBackfillService {
 				minPayment: figures.minPayment,
 				noInterestPayment: pngi,
 				interestAmount: newInterest,
-				paymentDueDate: figures.paymentDueDate,
+				paymentDueDate,
 				paidAmount: 0,
 				remainingBalance: pngi,
 				isPaid: pngi.lte(0),
 			},
 		});
-		return { delta, noInterestPayment: pngi, paymentDueDate: figures.paymentDueDate };
+		return { delta, noInterestPayment: pngi, paymentDueDate };
 	}
 
 	/**

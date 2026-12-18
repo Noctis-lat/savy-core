@@ -8,6 +8,9 @@ import { StatementBackfillService } from "./statement-backfill.service";
 import { StatementGenerationService } from "./statement-generation.service";
 
 const Decimal = Prisma.Decimal;
+
+/** Fixtures are process-local dates, so the profile timezone is the process one. */
+const PROCESS_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 type Decimal = Prisma.Decimal;
 
 /**
@@ -238,6 +241,7 @@ function seedCard(db: FakeDb, id: string): { id: string; accountId: string } {
 	db.tables.account.push({
 		id: accountId,
 		profileId: "profile-1",
+		profile: { timezone: PROCESS_TZ },
 		type: "CREDIT",
 		balance: new Decimal(0),
 	});
@@ -366,6 +370,56 @@ describe("StatementBackfillService (integration)", () => {
 		corruptPayment(s1, payment, 1500);
 		return { expected, s2 };
 	}
+
+	it("reports no diff for legacy UTC-boundary statements once the profile is in Mexico City", async () => {
+		// Generate as the old code did in production (process TZ = UTC)
+		const account = db.tables.account.find((a) => a.id === card.accountId) as Row;
+		account.profile = { timezone: "UTC" };
+		db.expense(card.accountId, 3000, new Date("2026-10-01T12:00:00.000Z"));
+		// 03:00Z = previous local day in Mexico City: day buckets must not move
+		db.expense(card.accountId, 400, new Date("2026-10-20T03:00:00.000Z"));
+		await generateAt(db, h, card.accountId, new Date("2026-10-16T12:00:00.000Z"));
+		const payment = db.payment(card.accountId, 1000, new Date("2026-10-25T12:00:00.000Z"));
+		await inTx(db, (tx) =>
+			h.transactions.applyPaymentToStatement(tx, {
+				id: payment.id,
+				date: payment.date as Date,
+				amount: 1000,
+				destinationAccountId: card.accountId,
+			}),
+		);
+		await generateAt(db, h, card.accountId, new Date("2026-11-16T12:00:00.000Z"));
+		const [s1, s2] = db.tables.cardStatement;
+		expect(s1.periodEnd).toEqual(new Date("2026-10-15T23:59:59.999Z"));
+		expect(new Decimal(s2.interestAmount as Decimal).gt(0)).toBe(true);
+
+		account.profile = { timezone: "America/Mexico_City" };
+		const summary = await h.backfill.run({ apply: false });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.statementsChanged).toBe(0);
+	});
+
+	it("reproduces the UTC day count of a legacy period across New York spring-forward", async () => {
+		// Generate as the old code did in production (process TZ = UTC)
+		const account = db.tables.account.find((a) => a.id === card.accountId) as Row;
+		account.profile = { timezone: "UTC" };
+		db.expense(card.accountId, 3000, new Date("2027-02-01T12:00:00.000Z"));
+		// 03:00Z = previous local day in New York: buckets must not move
+		db.expense(card.accountId, 400, new Date("2027-03-10T03:00:00.000Z"));
+		await generateAt(db, h, card.accountId, new Date("2027-02-16T12:00:00.000Z"));
+		await generateAt(db, h, card.accountId, new Date("2027-03-16T12:00:00.000Z"));
+		const [, s2] = db.tables.cardStatement;
+		// Feb 16 – Mar 15 (28 UTC days) crosses Mar 14, 2027 (DST starts in New York)
+		expect(s2.periodStart).toEqual(new Date("2027-02-16T00:00:00.000Z"));
+		expect(new Decimal(s2.interestAmount as Decimal).gt(0)).toBe(true);
+
+		account.profile = { timezone: "America/New_York" };
+		const summary = await h.backfill.run({ apply: false });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.statementsChanged).toBe(0);
+	});
 
 	it("corrects an old-style statement and moves account.balance by the interest delta", async () => {
 		const { expected } = await oldStyleInterest();
