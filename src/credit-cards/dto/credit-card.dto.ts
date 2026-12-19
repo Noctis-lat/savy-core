@@ -205,6 +205,19 @@ export class CreateCreditCardDto {
 	interestRate!: number;
 
 	@ApiPropertyOptional({
+		example: 0.065,
+		default: 0,
+		description:
+			"Cash advance commission rate before IVA, as decimal (0.065 = 6.5%). Charged once per cash advance (TRANSFER or PAYMENT out of the card) plus 16% IVA",
+	})
+	@IsOptional()
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 4 })
+	@Min(0)
+	@Max(0.2)
+	cashAdvanceFeeRate?: number;
+
+	@ApiPropertyOptional({
 		example: "account-uuid",
 		description: "Default payment account ID (DEBIT/CASH account to pay this card)",
 	})
@@ -262,6 +275,19 @@ export class UpdateCreditCardDto {
 	@IsNumber()
 	@Min(0)
 	interestRate?: number;
+
+	@ApiPropertyOptional({
+		example: 0.065,
+		default: 0,
+		description:
+			"Cash advance commission rate before IVA, as decimal (0.065 = 6.5%). Charged once per cash advance (TRANSFER or PAYMENT out of the card) plus 16% IVA",
+	})
+	@IsOptional()
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 4 })
+	@Min(0)
+	@Max(0.2)
+	cashAdvanceFeeRate?: number;
 
 	@ApiPropertyOptional({
 		example: "Visa Oro",
@@ -338,6 +364,12 @@ export class CreditCardResponseDto {
 
 	@ApiProperty({ example: 0.36, description: "Annual interest rate as decimal" })
 	interestRate!: number;
+
+	@ApiProperty({
+		example: 0.065,
+		description: "Cash advance commission rate before IVA, as decimal (0.065 = 6.5%)",
+	})
+	cashAdvanceFeeRate!: number;
 
 	@ApiProperty({
 		example: 7000.0,

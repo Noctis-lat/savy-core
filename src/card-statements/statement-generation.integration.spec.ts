@@ -641,6 +641,59 @@ describe("Statement math (integration)", () => {
 		// Cash advance, in-period refund and the INTEREST_CHARGE are linked; the later refund is not
 		expect(store.transactions.filter((t) => t.statementId === s.id)).toHaveLength(3);
 	});
+
+	// Cash advance of 2000 on day 4 (Sep 20): 26 days to the Oct 15 cut, both inclusive
+	const cashAdvance = (store: FakeStore) =>
+		store.addMovement(
+			"TRANSFER",
+			CARD_ACCOUNT_ID,
+			DEBIT_ACCOUNT_ID,
+			2000,
+			new Date(2026, 8, 20, 12),
+			2000,
+		);
+
+	it("charges cash advance interest without grace when the previous PNGI was paid on time", async () => {
+		const store = new FakeStore(new Decimal(1000));
+		store.seedUnpaidStatement(seedStart, seedEnd, 1000);
+		store.addPayment(1000, new Date(2026, 8, 18, 12)); // covers the PNGI before the due date
+		cashAdvance(store);
+		// Its fee (2000 × 6.5% + IVA), a commission linked to the statement for the payment waterfall
+		const fee = store.addExpense(150.8, new Date(2026, 8, 20, 12), "CASH_ADVANCE");
+		const { service } = await buildHarness(store, 15, "0.60", 30000);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		const s = latest(store);
+		// 2000 × 0.60 / 360 × 26 = 86.6667 × 1.16 = 100.5333, only the total is rounded
+		expect(s.interestAmount.toFixed(2)).toBe("100.53");
+		expect(s.balance.toFixed(2)).toBe("2251.33");
+		expect(fee.statementId).toBe(s.id);
+	});
+
+	it("charges cash advance interest only on the part beyond a saldo a favor", async () => {
+		const store = new FakeStore(new Decimal(-1000));
+		store.seedUnpaidStatement(seedStart, seedEnd, 0); // nothing owed → no ADB interest
+		cashAdvance(store);
+		const { service } = await buildHarness(store, 15, "0.60", 30000);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		// 1000 drawn from the line × 0.60 / 360 × 26 × 1.16 = 50.2667
+		expect(latest(store).interestAmount.toFixed(2)).toBe("50.27");
+	});
+
+	it("does not add cash advance interest on top of the ADB interest when the PNGI was unpaid", async () => {
+		const store = new FakeStore(new Decimal(1000));
+		store.seedUnpaidStatement(seedStart, seedEnd, 1000);
+		cashAdvance(store);
+		const { service } = await buildHarness(store, 15, "0.60", 30000);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		// ADB = (4 × 1000 + 26 × 3000) / 30 = 2733.33 → 136.67 + IVA = 158.53
+		expect(latest(store).interestAmount.toFixed(2)).toBe("158.53");
+	});
 });
 
 // ─── T-059 / T-060: installment plan lifecycle ──────────────────────────

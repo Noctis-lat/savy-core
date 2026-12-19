@@ -1,7 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { isOpeningBalanceRow } from "../accounts/opening-balance.util";
-import type { LocalDate } from "../common/utils/timezone.util";
+import type { LocalDate, PeriodDayCounter } from "../common/utils/timezone.util";
 import {
 	addLocalDays,
 	compareLocalDates,
@@ -18,7 +18,12 @@ import type { InstallmentPlanType } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import type { CardMovement } from "./card-debt-delta.util";
-import { cardDebtDelta, netCardDebtDelta } from "./card-debt-delta.util";
+import {
+	cardDebtDelta,
+	drawnFromCreditLine,
+	isCashAdvance,
+	netCardDebtDelta,
+} from "./card-debt-delta.util";
 import type { FinancedPlan } from "./financed-principal.util";
 import { financedPrincipalForPeriod, remainingPrincipal } from "./financed-principal.util";
 import { formatInstallmentDescription, splitInstallment } from "./installment-billing.util";
@@ -362,17 +367,19 @@ export class StatementGenerationService {
 			card.timeZone,
 		);
 
-		// Interest accrues only when the previous PNGI was not covered on time.
-		// The first statement has no previous period, so it carries no interest.
+		// ADB interest accrues only when the previous PNGI was not covered on time (the
+		// first statement has no previous period). The ADB already includes the period's
+		// cash advances; otherwise they still accrue interest on their own (no grace).
+		const days = periodDayCounter(period.periodStart, period.periodEnd, card.timeZone);
 		const interestTotal = (await this.shouldChargeInterest(tx, card, previous))
 			? this.calculationService
 					.calculateInterest({
 						averageDailyBalance: avgDailyBalance,
 						annualRate: card.interestRate,
-						periodDays: periodDayCounter(period.periodStart, period.periodEnd, card.timeZone).count,
+						periodDays: days.count,
 					})
 					.total.toDecimalPlaces(2)
-			: new Decimal(0);
+			: this.cashAdvanceInterest(card, periodTransactions, days, startingBalance);
 
 		const planInputs = activePlans.map((p) => ({
 			type: p.type,
@@ -428,6 +435,37 @@ export class StatementGenerationService {
 			interestAmount: interestTotal,
 			paymentDueDate,
 		};
+	}
+
+	/**
+	 * Interest of the cash advances dated in a period whose previous PNGI was covered:
+	 * each accrues from its local day to the cut, both inclusive (the day buckets of
+	 * the ADB walk). Advances of earlier periods were settled by that on-time payment.
+	 * Only the part drawn from the credit line accrues: a saldo a favor in the walk
+	 * right before the advance (movements at an earlier instant) is withdrawn first.
+	 * Simplification: repayments inside the same period are not deducted from them.
+	 */
+	private cashAdvanceInterest(
+		card: CreditCardForGeneration,
+		periodTransactions: PeriodInputs["periodTransactions"],
+		days: PeriodDayCounter,
+		startingBalance: Decimal,
+	): Decimal {
+		const balanceBefore = (date: Date) =>
+			periodTransactions
+				.filter((t) => t.date.getTime() < date.getTime())
+				.reduce((sum, t) => sum.add(cardDebtDelta(t, card.accountId)), startingBalance);
+		const advances = periodTransactions
+			.filter((t) => isCashAdvance(t, card.accountId))
+			.map((t) => ({
+				amount: drawnFromCreditLine(t.amount, balanceBefore(t.date)),
+				days: days.count - Math.max(days.dayOf(t.date), 0),
+			}))
+			.filter((a) => a.days > 0);
+		if (advances.length === 0) {
+			return new Decimal(0);
+		}
+		return this.calculationService.calculateCashAdvanceInterest(advances, card.interestRate).total;
 	}
 
 	/**

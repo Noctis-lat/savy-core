@@ -321,7 +321,7 @@ describe("TransactionsService — over-limit validation (create)", () => {
 		expect(tx.creditCard.findFirst).not.toHaveBeenCalled();
 	});
 
-	it("(8) TRANSFER from CREDIT bypasses over-limit validation", async () => {
+	it("(8) TRANSFER from CREDIT (cash advance) over the limit is rejected", async () => {
 		const tx = setupCreateMocks({
 			account: {
 				id: "acc-credit",
@@ -355,10 +355,9 @@ describe("TransactionsService — over-limit validation (create)", () => {
 			amount: 2000,
 		} as unknown as CreateTransactionDto;
 
-		await service.create("p1", dto);
-
-		expect(tx.transaction.create).toHaveBeenCalledTimes(1);
-		expect(tx.creditCard.findFirst).not.toHaveBeenCalled();
+		// 9000 + 2000 = 11000 > 10000
+		await expect(service.create("p1", dto)).rejects.toThrow(BadRequestException);
+		expect(tx.transaction.create).not.toHaveBeenCalled();
 	});
 
 	it("(9) saldo a favor spending within limit is accepted", async () => {
@@ -1375,5 +1374,272 @@ describe("Create/UpdateTransactionDto — INSTALLMENT is not user-creatable", ()
 	it("QueryTransactionsDto allows filtering by INSTALLMENT", async () => {
 		const dto = plainToInstance(QueryTransactionsDto, { type: "INSTALLMENT" });
 		expect(await validate(dto)).toHaveLength(0);
+	});
+});
+
+// ─── Cash advances (disposición de efectivo) ────────────────────────────
+
+describe("TransactionsService — cash advance fee and over-limit", () => {
+	interface Row {
+		id: string;
+		accountId: string;
+		destinationAccountId: string | null;
+		type: string;
+		amount: Prisma.Decimal;
+		date: Date;
+		statementId: string | null;
+		commissionType: string | null;
+		parentTransactionId: string | null;
+		description?: string | null;
+	}
+
+	let service: TransactionsService;
+	let rows: Row[];
+	let balances: Record<string, Prisma.Decimal>;
+	let card: {
+		creditLimit: Prisma.Decimal;
+		overLimitTolerance: Prisma.Decimal;
+		cashAdvanceFeeRate: Prisma.Decimal;
+	};
+	const types: Record<string, string> = {
+		"acc-credit": "CREDIT",
+		"acc-debit": "DEBIT",
+		"acc-loan": "LOAN",
+	};
+
+	beforeEach(async () => {
+		rows = [];
+		balances = {
+			"acc-credit": new Decimal(0),
+			"acc-debit": new Decimal(0),
+			"acc-loan": new Decimal(5000),
+		};
+		card = {
+			creditLimit: new Decimal(10000),
+			overLimitTolerance: new Decimal(0),
+			cashAdvanceFeeRate: new Decimal("0.065"),
+		};
+		let seq = 0;
+		const byId = (id: string) => rows.find((r) => r.id === id) ?? null;
+		const tx = {
+			account: {
+				findFirst: jest.fn(async ({ where }: { where: { id: string } }) => ({
+					id: where.id,
+					type: types[where.id],
+					balance: balances[where.id],
+					profileId: "p1",
+				})),
+				update: jest.fn(
+					async ({
+						where,
+						data,
+					}: {
+						where: { id: string };
+						data: { balance: { increment?: number; decrement?: number } };
+					}) => {
+						const { increment = 0, decrement = 0 } = data.balance;
+						balances[where.id] = balances[where.id].add(increment).sub(decrement);
+						return {};
+					},
+				),
+			},
+			creditCard: {
+				findFirst: jest.fn(async ({ where }: { where: { accountId: string } }) =>
+					where.accountId === "acc-credit" ? card : null,
+				),
+			},
+			category: { findFirst: jest.fn().mockResolvedValue(null) },
+			transaction: {
+				create: jest.fn(async ({ data }: { data: Partial<Row> }) => {
+					seq += 1;
+					const row = {
+						id: `tx-${seq}`,
+						destinationAccountId: null,
+						statementId: null,
+						commissionType: null,
+						parentTransactionId: null,
+						...data,
+						amount: new Decimal(data.amount ?? 0),
+					} as Row;
+					rows.push(row);
+					return row;
+				}),
+				update: jest.fn(async ({ where, data }: { where: { id: string }; data: Partial<Row> }) => {
+					const row = byId(where.id) as Row;
+					Object.assign(row, data, { amount: new Decimal(data.amount ?? row.amount) });
+					return row;
+				}),
+				findMany: jest.fn(async ({ where }: { where: { parentTransactionId: string } }) =>
+					rows.filter((r) => r.parentTransactionId === where.parentTransactionId),
+				),
+				deleteMany: jest.fn(async ({ where }: { where: { parentTransactionId: string } }) => {
+					rows = rows.filter((r) => r.parentTransactionId !== where.parentTransactionId);
+					return {};
+				}),
+				delete: jest.fn(async ({ where }: { where: { id: string } }) => {
+					rows = rows.filter((r) => r.id !== where.id);
+					return {};
+				}),
+			},
+		};
+		const prisma = {
+			transaction: {
+				findFirst: jest.fn(async ({ where }: { where: { id: string } }) => byId(where.id)),
+			},
+			$transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)),
+		};
+		const module: TestingModule = await Test.createTestingModule({
+			providers: [
+				TransactionsService,
+				CreditCalculationService,
+				{ provide: StatementGenerationService, useValue: generation },
+				{ provide: PrismaService, useValue: prisma },
+			],
+		}).compile();
+		service = module.get(TransactionsService);
+	});
+
+	function advance(amount: number, type: TxType = "TRANSFER", destination = "acc-debit") {
+		return service.create("p1", {
+			accountId: "acc-credit",
+			destinationAccountId: destination,
+			type,
+			amount,
+			date: "2026-10-05T12:00:00.000Z",
+		} as unknown as CreateTransactionDto);
+	}
+
+	const fees = () => rows.filter((r) => r.parentTransactionId !== null);
+
+	it("posts a CASH_ADVANCE fee of amount × rate + IVA linked to the advance", async () => {
+		const created = await advance(1000);
+
+		expect(fees()).toHaveLength(1);
+		const [fee] = fees();
+		expect(fee).toMatchObject({
+			accountId: "acc-credit",
+			type: "EXPENSE",
+			commissionType: "CASH_ADVANCE",
+			parentTransactionId: created.id,
+			date: created.date,
+			description: "Cash advance fee (6.5% + IVA)",
+		});
+		expect(fee.amount.toFixed(2)).toBe("75.40");
+		expect(balances["acc-credit"].toFixed(2)).toBe("1075.40");
+		expect(balances["acc-debit"].toFixed(2)).toBe("1000.00");
+	});
+
+	it("posts no fee when the card's fee rate is 0", async () => {
+		card.cashAdvanceFeeRate = new Decimal(0);
+
+		await advance(1000);
+
+		expect(fees()).toHaveLength(0);
+		expect(balances["acc-credit"].toFixed(2)).toBe("1000.00");
+	});
+
+	it("recalculates the fee when the advance amount changes", async () => {
+		const created = await advance(1000);
+
+		await service.update(created.id, "p1", { amount: 2000 });
+
+		expect(fees()).toHaveLength(1);
+		expect(fees()[0].amount.toFixed(2)).toBe("150.80");
+		expect(balances["acc-credit"].toFixed(2)).toBe("2150.80");
+		expect(balances["acc-debit"].toFixed(2)).toBe("2000.00");
+	});
+
+	it("removes the fee and restores both balances when the advance is deleted", async () => {
+		const created = await advance(1000);
+
+		await service.remove(created.id, "p1");
+
+		expect(rows).toHaveLength(0);
+		expect(balances["acc-credit"].toFixed(2)).toBe("0.00");
+		expect(balances["acc-debit"].toFixed(2)).toBe("0.00");
+	});
+
+	it("keeps fee rows read-only", async () => {
+		await advance(1000);
+		const [fee] = fees();
+
+		await expect(service.update(fee.id, "p1", { amount: 1 })).rejects.toThrow(BadRequestException);
+		await expect(service.remove(fee.id, "p1")).rejects.toThrow(BadRequestException);
+		expect(fees()).toHaveLength(1);
+	});
+
+	it("rejects a TRANSFER or a PAYMENT out of the card over the limit on create", async () => {
+		balances["acc-credit"] = new Decimal(9500);
+
+		await expect(advance(600)).rejects.toThrow(BadRequestException);
+		await expect(advance(600, "PAYMENT", "acc-loan")).rejects.toThrow(BadRequestException);
+		expect(rows).toHaveLength(0);
+	});
+
+	it("charges the fee on a PAYMENT drawn from the card", async () => {
+		await advance(1000, "PAYMENT", "acc-loan");
+
+		expect(fees()[0].amount.toFixed(2)).toBe("75.40");
+		expect(balances["acc-loan"].toFixed(2)).toBe("4000.00");
+	});
+
+	it("does not over-limit check the fee itself", async () => {
+		// 10000 reaches the limit exactly; the 754 fee goes over it
+		await advance(10000);
+
+		expect(balances["acc-credit"].toFixed(2)).toBe("10754.00");
+	});
+
+	it("charges the fee only on the part beyond a saldo a favor", async () => {
+		balances["acc-credit"] = new Decimal(-400);
+
+		await advance(1000);
+
+		// 600 × 6.5% × 1.16
+		expect(fees()[0].amount.toFixed(2)).toBe("45.24");
+		expect(balances["acc-credit"].toFixed(2)).toBe("645.24");
+	});
+
+	it("lets a card over its limit edit the description of a purchase and an advance", async () => {
+		const created = await advance(1000);
+		const purchase = await service.create("p1", {
+			accountId: "acc-credit",
+			type: "EXPENSE",
+			amount: 500,
+		} as unknown as CreateTransactionDto);
+		card.creditLimit = new Decimal(100);
+
+		await service.update(created.id, "p1", { description: "ATM" });
+		await service.update(purchase.id, "p1", { description: "Groceries" });
+
+		expect(balances["acc-credit"].toFixed(2)).toBe("1575.40");
+		await expect(service.update(purchase.id, "p1", { amount: 501 })).rejects.toThrow(
+			BadRequestException,
+		);
+	});
+
+	it("keeps the existing fee row when only non-monetary fields change", async () => {
+		const created = await advance(1000);
+		const [fee] = fees();
+		card.cashAdvanceFeeRate = new Decimal(0);
+
+		await service.update(created.id, "p1", { note: "rate changed later" });
+
+		expect(fees()).toEqual([fee]);
+		expect(fee.amount.toFixed(2)).toBe("75.40");
+		expect(balances["acc-credit"].toFixed(2)).toBe("1075.40");
+	});
+
+	it("checks the limit on update against the balance with the old effect reversed", async () => {
+		card.cashAdvanceFeeRate = new Decimal(0);
+		const created = await advance(9000);
+
+		// 9000 reversed: 0 + 10000 fits; without the reversal it would be 19000
+		await service.update(created.id, "p1", { amount: 10000 });
+		expect(balances["acc-credit"].toFixed(2)).toBe("10000.00");
+
+		await expect(service.update(created.id, "p1", { amount: 10001 })).rejects.toThrow(
+			BadRequestException,
+		);
 	});
 });

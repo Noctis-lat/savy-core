@@ -139,6 +139,34 @@ export class CreditCalculationService {
 	}
 
 	/**
+	 * Cash advance commission, charged once at the moment of the advance:
+	 * amount × feeRate + 16% IVA, rounded to cents.
+	 */
+	calculateCashAdvanceFee(amount: Decimal | number, feeRate: Decimal | number): Decimal {
+		return new Decimal(amount)
+			.mul(feeRate)
+			.mul(IVA_RATE.add(1))
+			.toDecimalPlaces(MONEY_DECIMAL_PLACES);
+	}
+
+	/**
+	 * Ordinary interest on cash advances, which have no grace period: each advance
+	 * accrues amount × annualRate / 360 for each of its `days`. Like calculateInterest,
+	 * only the IVA-inclusive total is rounded to cents.
+	 */
+	calculateCashAdvanceInterest(
+		advances: Array<{ amount: Decimal; days: number }>,
+		annualRate: Decimal,
+	): InterestResult {
+		const preIva = advances
+			.reduce((sum, a) => sum.add(new Decimal(a.amount).mul(a.days)), new Decimal(0))
+			.mul(annualRate)
+			.div(DAYS_PER_YEAR);
+		const iva = preIva.mul(IVA_RATE);
+		return { preIva, iva, total: preIva.add(iva).toDecimalPlaces(MONEY_DECIMAL_PLACES) };
+	}
+
+	/**
 	 * Revolving principal = principal at the cut minus the remaining principal of
 	 * ACTIVE installment plans (which is financed, not revolving). May be negative
 	 * (saldo a favor).

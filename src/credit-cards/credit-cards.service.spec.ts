@@ -558,6 +558,30 @@ describe("CreditCardsService — create and update", () => {
 		);
 	});
 
+	it("stores cashAdvanceFeeRate and validates it between 0 and 0.2 with 4 decimals", async () => {
+		await service.create("p1", {
+			accountId: "acct-1",
+			creditLimit: 50000,
+			cutDay: 5,
+			paymentDay: 25,
+			interestRate: 0.36,
+			cashAdvanceFeeRate: 0.065,
+		});
+		expect(prisma.creditCard.create.mock.calls[0][0].data.cashAdvanceFeeRate).toBe(0.065);
+
+		for (const [value, valid] of [
+			[0.065, true],
+			[0.25, false],
+			[-0.01, false],
+			[0.06505, false],
+		] as const) {
+			const errors = await validate(
+				plainToInstance(UpdateCreditCardDto, { cashAdvanceFeeRate: value }),
+			);
+			expect(errors.length === 0).toBe(valid);
+		}
+	});
+
 	it("update DTO rejects removed fields", async () => {
 		const dto = plainToInstance(UpdateCreditCardDto, {
 			paymentDueDays: 20,

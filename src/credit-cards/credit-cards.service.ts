@@ -270,6 +270,9 @@ export class CreditCardsService {
 				cutDay: dto.cutDay,
 				paymentDueDays: calculatePaymentDueDays(dto.cutDay, dto.paymentDay, timeZone),
 				interestRate: dto.interestRate,
+				...(dto.cashAdvanceFeeRate !== undefined
+					? { cashAdvanceFeeRate: dto.cashAdvanceFeeRate }
+					: {}),
 				...(dto.paymentAccountId ? { paymentAccountId: dto.paymentAccountId } : {}),
 			},
 			include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
