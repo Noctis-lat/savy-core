@@ -131,7 +131,15 @@ export class CardStatementsService {
 		const plans = await this.prisma.installmentPlan.findMany({
 			where: { id: { in: planIds } },
 			include: {
-				transaction: { select: { id: true, description: true, amount: true, date: true } },
+				transaction: {
+					select: {
+						id: true,
+						description: true,
+						amount: true,
+						date: true,
+						statement: { select: { isPaid: true } },
+					},
+				},
 				installments: { select: { statement: { select: { isPaid: true } } } },
 			},
 		});

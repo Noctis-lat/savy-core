@@ -351,7 +351,8 @@ export class StatementBackfillService {
 
 	/**
 	 * Plans as generation saw them at this cut. currentMonth is the number of
-	 * installments billed before the cut (billing is the only thing that advances it).
+	 * installments billed before the cut: importedMonths plus the INSTALLMENT rows
+	 * dated before it (billing is the only thing that advances it).
 	 * - Billed here: ACTIVE at the cut.
 	 * - Created after this statement: generation never saw it, excluded.
 	 * - Currently PAID_OFF/CANCELLED: kept with that status and updatedAt.
@@ -384,7 +385,9 @@ export class StatementBackfillService {
 			include: { transaction: true },
 		});
 		return plans.flatMap((plan): PeriodPlan[] => {
-			const asOfCut = { ...plan, currentMonth: billedBefore.get(plan.id) ?? 0 };
+			// Imported plans start with the installments the bank billed before registration
+			const billed = plan.importedMonths + (billedBefore.get(plan.id) ?? 0);
+			const asOfCut = { ...plan, currentMonth: billed };
 			if (billedHere.has(plan.id)) return [{ ...asOfCut, status: "ACTIVE" }];
 			if (plan.createdAt > statement.createdAt) return [];
 			if (plan.status === "PAID_OFF" || plan.status === "CANCELLED") return [asOfCut];

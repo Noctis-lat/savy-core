@@ -151,4 +151,23 @@ describe("buildInstallmentDetail", () => {
 		expect(detail.billedInstallments).toBe(2);
 		expect(detail.paidInstallments).toBe(1);
 	});
+
+	it.each([
+		[true, 4],
+		[false, 3],
+	])("counts imported installments (imported statement paid: %s)", (isPaid, paid) => {
+		const detail = buildInstallmentDetail(
+			5,
+			plan({
+				totalMonths: 12,
+				importedMonths: 4,
+				transaction: { ...purchase, amount: new Decimal(12000), statement: { isPaid } },
+				installments: [{ statement: { isPaid: false } }],
+			}),
+		);
+
+		expect(detail.billedInstallments).toBe(5);
+		expect(detail.paidInstallments).toBe(paid);
+		expect(detail.remainingAmount).toBe(((12 - paid) * 12000) / 12);
+	});
 });

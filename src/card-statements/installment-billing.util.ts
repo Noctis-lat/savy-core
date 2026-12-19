@@ -57,11 +57,15 @@ export interface InstallmentPlanForDetail {
 	status: InstallmentPlanStatus;
 	totalMonths: number;
 	monthlyAmount: Decimal;
+	/** Installments billed by the bank before the card was imported (no INSTALLMENT rows). */
+	importedMonths?: number;
 	transaction: {
 		id: string;
 		description: string | null;
 		amount: Decimal;
 		date: Date;
+		/** Imported plans: the imported statement, which billed the last imported installment. */
+		statement?: { isPaid: boolean } | null;
 	};
 	/** Every installment row generated so far, with the paid flag of its statement. */
 	installments: Array<{ statement: { isPaid: boolean } | null }>;
@@ -91,7 +95,8 @@ export interface InstallmentDetail {
  * Describes one installment row for the statement detail. Money values are
  * numbers rounded to 2 decimals.
  *
- * paidInstallments counts installment rows whose statement is paid; a PAID_OFF
+ * paidInstallments counts installment rows whose statement is paid (plus imported
+ * installments, see importedMonths); a PAID_OFF
  * plan counts all of its installments as paid. remainingAmount is the unpaid
  * principal: purchase × remainingInstallments / totalInstallments.
  */
@@ -101,10 +106,14 @@ export function buildInstallmentDetail(
 ): InstallmentDetail {
 	const total = plan.totalMonths;
 	const purchaseAmount = new Decimal(plan.transaction.amount);
+	const imported = plan.importedMonths ?? 0;
+	// Imported installments count as paid, except the one on an unpaid imported statement
+	const importedPaid =
+		imported > 0 && plan.transaction.statement?.isPaid === false ? imported - 1 : imported;
 	const paid =
 		plan.status === "PAID_OFF"
 			? total
-			: plan.installments.filter((i) => i.statement?.isPaid === true).length;
+			: importedPaid + plan.installments.filter((i) => i.statement?.isPaid === true).length;
 	const remaining = Math.max(total - paid, 0);
 	const { principal, interest } = splitInstallment({
 		type: plan.type,
@@ -116,7 +125,7 @@ export function buildInstallmentDetail(
 	return {
 		number: installmentNumber,
 		totalInstallments: total,
-		billedInstallments: plan.installments.length,
+		billedInstallments: imported + plan.installments.length,
 		paidInstallments: paid,
 		remainingInstallments: remaining,
 		monthlyAmount: toMoney(plan.monthlyAmount),

@@ -2,6 +2,7 @@ import { ConfigService } from "@nestjs/config";
 import { Test } from "@nestjs/testing";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import type {
+	OpeningInstallmentPlanInput,
 	OpeningStatementContext,
 	OpeningStatementInput,
 } from "../credit-cards/opening-statement";
@@ -136,7 +137,9 @@ class FakeDb {
 					}
 				: model === "cardStatement"
 					? { paidAmount: 0, isPaid: false, isActive: true, remainingBalance: null }
-					: {};
+					: model === "installmentPlan"
+						? { importedMonths: 0 }
+						: {};
 		const row: Row = {
 			id: `${model}-${this.seq}`,
 			createdAt: new Date(this.seq),
@@ -640,6 +643,19 @@ describe("Opening statement import (integration)", () => {
 		minPayment: 600,
 	};
 
+	/** MSI 12,000 in 12, 3 billed: 9,000 pending, 3,000 billed principal. */
+	const laptop = (
+		overrides: Partial<OpeningInstallmentPlanInput> = {},
+	): OpeningInstallmentPlanInput => ({
+		description: "Laptop",
+		type: "MSI",
+		originalAmount: 12000,
+		totalMonths: 12,
+		billedMonths: 3,
+		purchaseDate: "2026-09-01",
+		...overrides,
+	});
+
 	function importStatement(input: Partial<OpeningStatementInput>): Promise<Row> {
 		const ctx = {
 			card: db.tables.creditCard[0],
@@ -713,6 +729,10 @@ describe("Opening statement import (integration)", () => {
 		[{ minPayment: 12000 }, "minPayment cannot exceed"],
 		[{ statementBalance: 0, noInterestPayment: 0, minPayment: 10 }, "minPayment must be 0"],
 		[{ paymentDueDate: "2027-01-05" }, "before the next cut"],
+		[{ installmentPlans: [laptop({ originalAmount: 20000 })] }, "pending principal"],
+		[{ installmentPlans: [laptop({ billedMonths: 12 })] }, "lower than totalMonths"],
+		[{ installmentPlans: [laptop({ type: "MSCI" })] }, "required for MSCI"],
+		[{ installmentPlans: [laptop({ purchaseDate: "2026-12-06" })] }, "on or before the cut"],
 	])("rejects %j", async (input, message) => {
 		await expect(importStatement(input)).rejects.toThrow(message);
 		expect(db.tables.cardStatement).toHaveLength(0);
@@ -783,6 +803,91 @@ describe("Opening statement import (integration)", () => {
 			}),
 		);
 		expect(Number(db.tables.cardStatement[0].paidAmount)).toBe(6000);
+		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
+		const expected = view(db);
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(expected);
+	});
+
+	// ─── Running MSI/MSCI plans at the imported cut ───
+
+	const linkedNet = (statementId: string) =>
+		netCardDebtDelta(
+			cardRows().filter((t) => (t as unknown as Row).statementId === statementId),
+			card.accountId,
+		).toFixed(2);
+
+	it("imports running plans: linked rows net to statementBalance, balance unchanged", async () => {
+		const msci = laptop({ description: "Phone", type: "MSCI", originalAmount: 6000 });
+		Object.assign(msci, { totalMonths: 6, billedMonths: 2, interestRate: 0.12 });
+		const imported = await importStatement({
+			statementBalance: 16000,
+			installmentPlans: [laptop(), msci],
+		});
+
+		expect(db.balance(card.accountId)).toBe("15000.00");
+		expect(netCardDebtDelta(cardRows(), card.accountId).toFixed(2)).toBe("15000.00");
+		expect(linkedNet(imported.id)).toBe("16000.00");
+		const linked = db.tables.transaction.filter((t) => t.statementId === imported.id);
+		expect(linked.map((t) => [t.type, Number(t.amount), t.description])).toEqual([
+			["EXPENSE", 3000, "Balance at last cut"], // 16,000 − 9,000 − 4,000 pending
+			["EXPENSE", 12000, "Laptop"],
+			["EXPENSE", 6000, "Phone"],
+			["INCOME", 5000, "Installments billed before card import"], // 3,000 + 2,000
+		]);
+		expect(
+			db.tables.installmentPlan.map((p) => [
+				p.currentMonth,
+				p.importedMonths,
+				Number(p.monthlyAmount),
+				p.interestRate === null ? null : Number(p.interestRate),
+			]),
+		).toEqual([
+			[3, 3, 1000, null],
+			[2, 2, 1120, 0.12], // same MSCI formula as purchases: 1,000 + 6,000 × 12% / 6
+		]);
+	});
+
+	it("unpaid imported PNGI: interest only on revolving debt, next installment is 4/12", async () => {
+		await importStatement({
+			statementBalance: 12000,
+			noInterestPayment: 3000,
+			minPayment: 300,
+			installmentPlans: [laptop()],
+		});
+		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
+
+		const next = db.tables.cardStatement[1];
+		// Without the 9,000 financed: Dec 6-9 × 3,000 + Dec 10 - Jan 5 (27 days) × 6,000
+		// = 174,000 × 0.36 / 360 = 174.00 pre-IVA; × 1.16 = 201.84
+		expect(new Decimal(next.interestAmount as Decimal).toFixed(2)).toBe("201.84");
+		// PNGI = 6,000 revolving + 201.84 interest + 1,000 mensualidad
+		expect(new Decimal(next.noInterestPayment as Decimal).toFixed(2)).toBe("7201.84");
+		const installment = db.tables.transaction.find((t) => t.type === "INSTALLMENT") as Row;
+		expect(installment).toMatchObject({ installmentNumber: 4, description: "Laptop (4/12)" });
+		expect(installment.statementId).toBe(next.id);
+		expect(db.tables.installmentPlan[0]).toMatchObject({ currentMonth: 4, status: "ACTIVE" });
+	});
+
+	it("a plan with one installment left bills it at the next cut and completes", async () => {
+		await importStatement({ installmentPlans: [laptop({ billedMonths: 11 })] });
+		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
+
+		const installment = db.tables.transaction.find((t) => t.type === "INSTALLMENT") as Row;
+		expect(installment.installmentNumber).toBe(12);
+		expect(db.tables.installmentPlan[0]).toMatchObject({ currentMonth: 12, status: "COMPLETED" });
+	});
+
+	it("backfill shows no diffs after an import with plans and one generated statement", async () => {
+		await importStatement({
+			statementBalance: 12000,
+			noInterestPayment: 3000,
+			minPayment: 300,
+			installmentPlans: [laptop()],
+		});
 		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
 		const expected = view(db);
 

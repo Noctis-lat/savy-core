@@ -1,8 +1,11 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
 import {
+	ArrayMaxSize,
+	IsArray,
 	IsBooleanString,
 	IsEnum,
+	IsIn,
 	IsInt,
 	IsNotEmpty,
 	IsNumber,
@@ -11,6 +14,7 @@ import {
 	Matches,
 	Max,
 	Min,
+	ValidateIf,
 	ValidateNested,
 } from "class-validator";
 
@@ -26,13 +30,82 @@ enum SortOrder {
 
 const LOCAL_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
+/** An MSI/MSCI plan already running on the card when it is registered. */
+export class ImportedInstallmentPlanDto {
+	@ApiProperty({ example: "Laptop", description: "Purchase description, as on the statement" })
+	@IsString()
+	@IsNotEmpty()
+	description!: string;
+
+	@ApiProperty({ enum: ["MSI", "MSCI"], example: "MSI", description: "MSI or MSCI" })
+	@IsIn(["MSI", "MSCI"])
+	type!: "MSI" | "MSCI";
+
+	@ApiProperty({ example: 12000, description: "Original purchase amount" })
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0.01)
+	originalAmount!: number;
+
+	@ApiProperty({ example: 12, description: "Total number of installments (1-48)" })
+	@Type(() => Number)
+	@IsInt()
+	@Min(1)
+	@Max(48)
+	totalMonths!: number;
+
+	@ApiProperty({
+		example: 3,
+		description:
+			"Installments already billed by the bank up to and including the imported cut: the X in 'pago X de N' on your last statement (0 to totalMonths - 1)",
+	})
+	@Type(() => Number)
+	@IsInt()
+	@Min(0)
+	billedMonths!: number;
+
+	@ApiPropertyOptional({
+		example: 1000,
+		description:
+			"Monthly installment. Defaults to originalAmount / totalMonths (MSI) or the same MSCI formula used for purchases",
+	})
+	@IsOptional()
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0.01)
+	monthlyAmount?: number;
+
+	@ApiPropertyOptional({
+		example: 0.12,
+		description: "MSCI only, required for MSCI: promotional interest rate (0.12 = 12%)",
+	})
+	@ValidateIf((o: ImportedInstallmentPlanDto) => o.type === "MSCI" || o.interestRate !== undefined)
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 4 })
+	@Min(0)
+	@Max(9.9999)
+	interestRate?: number;
+
+	@ApiPropertyOptional({
+		example: "2026-09-20",
+		description: "Purchase date (YYYY-MM-DD, on or before the cut). Defaults to the cut date",
+	})
+	@IsOptional()
+	@Matches(LOCAL_DATE, { message: "purchaseDate must be YYYY-MM-DD" })
+	purchaseDate?: string;
+}
+
 /** Latest bank statement of a card that already carries debt (imported on create). */
 export class OpeningStatementDto {
 	@ApiProperty({ example: "2026-12-05", description: "Last cut date (YYYY-MM-DD, already over)" })
 	@Matches(LOCAL_DATE, { message: "cutDate must be YYYY-MM-DD" })
 	cutDate!: string;
 
-	@ApiProperty({ example: 12000, description: "Statement balance at the cut (saldo al corte)" })
+	@ApiProperty({
+		example: 12000,
+		description:
+			"Total debt at the cut (saldo deudor total): revolving debt plus the principal of installment plans not billed yet",
+	})
 	@Type(() => Number)
 	@IsNumber({ maxDecimalPlaces: 2 })
 	@Min(0)
@@ -78,6 +151,18 @@ export class OpeningStatementDto {
 	@IsOptional()
 	@Matches(LOCAL_DATE, { message: "paymentDate must be YYYY-MM-DD" })
 	paymentDate?: string;
+
+	@ApiPropertyOptional({
+		type: () => [ImportedInstallmentPlanDto],
+		description:
+			"MSI/MSCI plans still running at the cut (max 30). Their pending principal is part of statementBalance and must not exceed it",
+	})
+	@IsOptional()
+	@IsArray()
+	@ArrayMaxSize(30)
+	@ValidateNested({ each: true })
+	@Type(() => ImportedInstallmentPlanDto)
+	installmentPlans?: ImportedInstallmentPlanDto[];
 }
 
 export class CreateCreditCardDto {

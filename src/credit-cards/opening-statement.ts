@@ -1,6 +1,7 @@
 import { BadRequestException } from "@nestjs/common";
 import { isOpeningBalanceRow } from "../accounts/opening-balance.util";
 import { netCardDebtDelta } from "../card-statements/card-debt-delta.util";
+import { remainingPrincipal } from "../card-statements/financed-principal.util";
 import type { LocalDate } from "../common/utils/timezone.util";
 import {
 	addLocalDays,
@@ -26,6 +27,20 @@ export interface OpeningStatementInput {
 	paymentDueDate?: string;
 	paidAmount?: number;
 	paymentDate?: string;
+	installmentPlans?: OpeningInstallmentPlanInput[];
+}
+
+/** An MSI/MSCI plan already running at the imported cut. */
+export interface OpeningInstallmentPlanInput {
+	description: string;
+	type: "MSI" | "MSCI";
+	originalAmount: number;
+	totalMonths: number;
+	/** Installments billed by the bank up to and including the imported cut. */
+	billedMonths: number;
+	monthlyAmount?: number;
+	interestRate?: number;
+	purchaseDate?: string;
 }
 
 export interface OpeningStatementContext {
@@ -43,6 +58,7 @@ export interface OpeningStatementContext {
 export const IMPORTED_BALANCE_DESCRIPTION = "Balance at last cut";
 export const IMPORTED_PAYMENT_DESCRIPTION = "Payment registered at card import";
 export const IMPORTED_PURCHASES_DESCRIPTION = "Purchases since last cut (imported)";
+export const IMPORTED_BILLED_INSTALLMENTS_DESCRIPTION = "Installments billed before card import";
 
 function parseLocalDate(value: string, field: string): LocalDate {
 	const [year, month, day] = value.split("-").map(Number);
@@ -57,7 +73,10 @@ function parseLocalDate(value: string, field: string): LocalDate {
 /**
  * Registers the card's latest bank statement as an imported CardStatement and turns
  * the account's opening balance into rows the statement walk can roll back over:
- * - the statement balance, dated on the cut and linked to the imported statement;
+ * - the statement balance, dated on the cut and linked to the imported statement. With
+ *   installmentPlans it is split: the debt outside the plans, one purchase per plan
+ *   (with its InstallmentPlan, currentMonth = importedMonths = billedMonths) and a
+ *   credit for the principal billed before the cut, still netting to statementBalance;
  * - the payment already made, as an unlinked INCOME (a credit, so it counts as
  *   "pagos y abonos" for the interest trigger). A current debt below
  *   statementBalance − paidAmount means more was credited: that difference is added;
@@ -69,7 +88,10 @@ export async function importOpeningStatement(
 	tx: Prisma.TransactionClient,
 	input: OpeningStatementInput,
 	ctx: OpeningStatementContext,
-	calculation: Pick<CreditCalculationService, "calculatePaymentDueDate">,
+	calculation: Pick<
+		CreditCalculationService,
+		"calculatePaymentDueDate" | "calculateMsciMonthlyAmount"
+	>,
 ): Promise<CardStatement> {
 	const { card, account, timeZone } = ctx;
 	const registeredAt = card.createdAt;
@@ -116,6 +138,15 @@ export async function importOpeningStatement(
 	if (paid.gt(balance)) {
 		throw new BadRequestException(
 			"lastStatement.paidAmount cannot exceed lastStatement.statementBalance",
+		);
+	}
+
+	const plans = preparePlans(input.installmentPlans ?? [], cut, timeZone, calculation);
+	// Pending principal (not billed yet) is part of the bank's saldo deudor total
+	const financed = plans.reduce((sum, p) => sum.add(p.remaining), new Decimal(0));
+	if (financed.gt(balance)) {
+		throw new BadRequestException(
+			"The pending principal of lastStatement.installmentPlans cannot exceed lastStatement.statementBalance",
 		);
 	}
 
@@ -202,18 +233,41 @@ export async function importOpeningStatement(
 		date: Date,
 	) => tx.transaction.create({ data: { accountId: account.id, type, amount, description, date } });
 
-	if (balance.gt(0)) {
+	// Linked rows net to statementBalance: the debt outside the plans, each plan's full
+	// purchase, and a credit for the principal billed (and settled) before the cut
+	const carried = balance.sub(financed).toDecimalPlaces(2);
+	const linked = (
+		type: "EXPENSE" | "INCOME",
+		amount: Prisma.Decimal,
+		description: string,
+		date: Date,
+	) =>
+		tx.transaction.create({
+			data: { accountId: account.id, type, amount, description, date, statementId: statement.id },
+		});
+	if (carried.gt(0)) {
 		// Dated on the cut and linked: never rolled into a later period
-		await tx.transaction.create({
+		await linked("EXPENSE", carried, IMPORTED_BALANCE_DESCRIPTION, periodEnd);
+	}
+	for (const plan of plans) {
+		const purchase = await linked("EXPENSE", plan.amount, plan.description, plan.date);
+		await tx.installmentPlan.create({
 			data: {
-				accountId: account.id,
-				type: "EXPENSE",
-				amount: balance,
-				description: IMPORTED_BALANCE_DESCRIPTION,
-				date: periodEnd,
-				statementId: statement.id,
+				transactionId: purchase.id,
+				type: plan.type,
+				totalMonths: plan.totalMonths,
+				currentMonth: plan.billedMonths,
+				importedMonths: plan.billedMonths,
+				monthlyAmount: plan.monthlyAmount,
+				interestRate: plan.interestRate,
+				status: "ACTIVE",
 			},
 		});
+	}
+	const purchases = plans.reduce((sum, p) => sum.add(p.amount), new Decimal(0));
+	const billedPrincipal = carried.add(purchases).sub(balance);
+	if (billedPrincipal.gt(0)) {
+		await linked("INCOME", billedPrincipal, IMPORTED_BILLED_INSTALLMENTS_DESCRIPTION, periodEnd);
 	}
 	// The full credit stays on the row so account.balance is unchanged
 	if (credited.gt(0)) {
@@ -223,4 +277,71 @@ export async function importOpeningStatement(
 		await post("EXPENSE", sinceCut, IMPORTED_PURCHASES_DESCRIPTION, registeredAt);
 	}
 	return statement;
+}
+
+interface PreparedPlan {
+	description: string;
+	type: "MSI" | "MSCI";
+	amount: Prisma.Decimal;
+	totalMonths: number;
+	billedMonths: number;
+	monthlyAmount: Prisma.Decimal;
+	interestRate: Prisma.Decimal | null;
+	date: Date;
+	remaining: Prisma.Decimal;
+}
+
+/** Validates the imported plans and resolves their defaults (same math as purchases). */
+function preparePlans(
+	plans: OpeningInstallmentPlanInput[],
+	cut: LocalDate,
+	timeZone: string,
+	calculation: Pick<CreditCalculationService, "calculateMsciMonthlyAmount">,
+): PreparedPlan[] {
+	return plans.map((plan, i) => {
+		const field = `installmentPlans[${i}]`;
+		if (plan.billedMonths > plan.totalMonths - 1) {
+			throw new BadRequestException(
+				`lastStatement.${field}.billedMonths must be lower than totalMonths`,
+			);
+		}
+		if (plan.type === "MSCI" && plan.interestRate === undefined) {
+			throw new BadRequestException(`lastStatement.${field}.interestRate is required for MSCI`);
+		}
+		if (plan.type === "MSI" && plan.interestRate !== undefined) {
+			throw new BadRequestException(`lastStatement.${field}.interestRate is only for MSCI`);
+		}
+		const day = plan.purchaseDate
+			? parseLocalDate(plan.purchaseDate, `${field}.purchaseDate`)
+			: cut;
+		if (compareLocalDates(day, cut) > 0) {
+			throw new BadRequestException(
+				`lastStatement.${field}.purchaseDate must be on or before the cut`,
+			);
+		}
+		const amount = new Decimal(plan.originalAmount);
+		const date = zonedInstant(day, timeZone, 12);
+		const rate = plan.type === "MSCI" ? new Decimal(plan.interestRate ?? 0) : null;
+		const monthly =
+			plan.monthlyAmount !== undefined
+				? new Decimal(plan.monthlyAmount)
+				: rate
+					? calculation.calculateMsciMonthlyAmount(amount, rate, plan.totalMonths)
+					: amount.div(plan.totalMonths);
+		return {
+			description: plan.description,
+			type: plan.type,
+			amount,
+			totalMonths: plan.totalMonths,
+			billedMonths: plan.billedMonths,
+			monthlyAmount: monthly.toDecimalPlaces(2),
+			interestRate: rate?.toDecimalPlaces(4) ?? null,
+			date,
+			remaining: remainingPrincipal({
+				totalMonths: plan.totalMonths,
+				currentMonth: plan.billedMonths,
+				transaction: { amount, date },
+			}),
+		};
+	});
 }

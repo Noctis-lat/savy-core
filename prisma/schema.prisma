@@ -404,6 +404,8 @@ model InstallmentPlan {
   type          InstallmentPlanType
   totalMonths   Int                   @map("total_months")
   currentMonth  Int                   @default(0) @map("current_month")
+  // Installments the bank billed before the card was registered (imported plans, no INSTALLMENT rows)
+  importedMonths Int                  @default(0) @map("imported_months")
   monthlyAmount Decimal               @map("monthly_amount") @db.Decimal(12, 2)
   // null for MSI, non-null for MSCI (per-plan interest rate)
   interestRate  Decimal?              @map("interest_rate") @db.Decimal(5, 4)
