@@ -143,7 +143,10 @@ export async function importOpeningStatement(
 
 	const plans = preparePlans(input.installmentPlans ?? [], cut, timeZone, calculation);
 	// Pending principal (not billed yet) is part of the bank's saldo deudor total
-	const financed = plans.reduce((sum, p) => sum.add(p.remaining), new Decimal(0));
+	// Rounded to cents like the bank's figures, so uneven splits (1000 / 3) are not rejected
+	const financed = plans
+		.reduce((sum, p) => sum.add(p.remaining), new Decimal(0))
+		.toDecimalPlaces(2);
 	if (financed.gt(balance)) {
 		throw new BadRequestException(
 			"The pending principal of lastStatement.installmentPlans cannot exceed lastStatement.statementBalance",
