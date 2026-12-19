@@ -233,6 +233,7 @@ export class CreditCardsService {
 		if (dto.paymentAccountId) {
 			await this.validatePaymentAccount(dto.paymentAccountId, profileId, dto.accountId);
 		}
+		this.validateAnnualFee(dto.annualFee ?? 0, dto.annualFeeMonth ?? null);
 
 		// Entity-superior: the card takes its identity from the account once, then owns it.
 		// paymentDay is converted to the paymentDueDays offset and not persisted.
@@ -273,6 +274,9 @@ export class CreditCardsService {
 				...(dto.cashAdvanceFeeRate !== undefined
 					? { cashAdvanceFeeRate: dto.cashAdvanceFeeRate }
 					: {}),
+				...(dto.annualFee !== undefined ? { annualFee: dto.annualFee } : {}),
+				...(dto.annualFeeMonth !== undefined ? { annualFeeMonth: dto.annualFeeMonth } : {}),
+				...(dto.lateFee !== undefined ? { lateFee: dto.lateFee } : {}),
 				...(dto.paymentAccountId ? { paymentAccountId: dto.paymentAccountId } : {}),
 			},
 			include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
@@ -286,6 +290,10 @@ export class CreditCardsService {
 	): Promise<CreditCardWithComputed> {
 		const existing = await this.findOne(id, profileId);
 		const { paymentDay, name, color, icon, paymentAccountId, ...rest } = dto;
+		this.validateAnnualFee(
+			dto.annualFee !== undefined ? dto.annualFee : existing.annualFee,
+			dto.annualFeeMonth !== undefined ? dto.annualFeeMonth : existing.annualFeeMonth,
+		);
 
 		const data: Prisma.CreditCardUpdateInput = { ...rest };
 		// paymentDay recomputes the offset; a cut-day-only change keeps the offset as-is.
@@ -431,6 +439,13 @@ export class CreditCardsService {
 			currentCycleCutDate: cutDate,
 			currentCyclePaymentDueDate: paymentDueDate,
 		};
+	}
+
+	/** A card with an annual fee must say in which month's cut it is charged. */
+	private validateAnnualFee(annualFee: Prisma.Decimal | number, month: number | null): void {
+		if (new Decimal(annualFee).gt(0) && month === null) {
+			throw new BadRequestException("annualFeeMonth is required when annualFee is greater than 0");
+		}
 	}
 
 	private async validateAccount(

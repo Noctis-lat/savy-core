@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { resolveTimeZone } from "../common/utils/timezone.util";
 import type { CardStatement, Transaction } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
@@ -178,8 +178,24 @@ export class CardStatementsService {
 		return this.withInstallments(statement, timeZone);
 	}
 
+	/**
+	 * Only for manual statements without system rows. Deleting a generated or imported
+	 * statement would unlink its interest, fees and installments (onDelete: SetNull),
+	 * and the next generation would count and post them again.
+	 */
 	async removePermanent(id: string, profileId: string): Promise<void> {
-		await this.findOwned(id, profileId);
+		const statement = await this.findOwned(id, profileId);
+		const systemRows = await this.prisma.transaction.count({
+			where: {
+				statementId: id,
+				OR: [{ commissionType: { not: null } }, { type: "INSTALLMENT" }],
+			},
+		});
+		if (statement.isGenerated || statement.isImported || systemRows > 0) {
+			throw new BadRequestException(
+				"Generated or imported statements cannot be permanently deleted; deactivate it instead",
+			);
+		}
 		await this.prisma.cardStatement.delete({ where: { id } });
 	}
 

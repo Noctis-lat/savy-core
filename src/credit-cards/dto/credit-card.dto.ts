@@ -18,6 +18,13 @@ import {
 	ValidateNested,
 } from "class-validator";
 
+const ANNUAL_FEE_DESCRIPTION =
+	"Annual fee (anualidad) before IVA. Charged once a year plus 16% IVA at the cut that falls in annualFeeMonth. Requires annualFeeMonth when greater than 0";
+const ANNUAL_FEE_MONTH_DESCRIPTION =
+	"Month (1-12) whose cut charges the annual fee, as set in the card agreement";
+const LATE_FEE_DESCRIPTION =
+	"Late payment fee before IVA, charged at most once per period when the minimum payment is not covered by the due date. By law (Banxico C-22/2010) it is capped at the unpaid portion of the minimum payment, plus 16% IVA";
+
 enum CreditCardSortBy {
 	createdAt = "createdAt",
 	creditLimit = "creditLimit",
@@ -217,6 +224,30 @@ export class CreateCreditCardDto {
 	@Max(0.2)
 	cashAdvanceFeeRate?: number;
 
+	@ApiPropertyOptional({ example: 650, default: 0, description: ANNUAL_FEE_DESCRIPTION })
+	// null is rejected: the column is NOT NULL (send 0 to clear the fee)
+	@ValidateIf((_, value) => value !== undefined)
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0)
+	annualFee?: number;
+
+	@ApiPropertyOptional({ example: 3, description: ANNUAL_FEE_MONTH_DESCRIPTION })
+	@IsOptional()
+	@Type(() => Number)
+	@IsInt()
+	@Min(1)
+	@Max(12)
+	annualFeeMonth?: number;
+
+	@ApiPropertyOptional({ example: 400, default: 0, description: LATE_FEE_DESCRIPTION })
+	// null is rejected: the column is NOT NULL (send 0 to clear the fee)
+	@ValidateIf((_, value) => value !== undefined)
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0)
+	lateFee?: number;
+
 	@ApiPropertyOptional({
 		example: "account-uuid",
 		description: "Default payment account ID (DEBIT/CASH account to pay this card)",
@@ -288,6 +319,34 @@ export class UpdateCreditCardDto {
 	@Min(0)
 	@Max(0.2)
 	cashAdvanceFeeRate?: number;
+
+	@ApiPropertyOptional({ example: 650, default: 0, description: ANNUAL_FEE_DESCRIPTION })
+	// null is rejected: the column is NOT NULL (send 0 to clear the fee)
+	@ValidateIf((_, value) => value !== undefined)
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0)
+	annualFee?: number;
+
+	@ApiPropertyOptional({
+		example: 3,
+		nullable: true,
+		description: `${ANNUAL_FEE_MONTH_DESCRIPTION}. null clears it (only when the annual fee is 0)`,
+	})
+	@IsOptional()
+	@Type(() => Number)
+	@IsInt()
+	@Min(1)
+	@Max(12)
+	annualFeeMonth?: number | null;
+
+	@ApiPropertyOptional({ example: 400, default: 0, description: LATE_FEE_DESCRIPTION })
+	// null is rejected: the column is NOT NULL (send 0 to clear the fee)
+	@ValidateIf((_, value) => value !== undefined)
+	@Type(() => Number)
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0)
+	lateFee?: number;
 
 	@ApiPropertyOptional({
 		example: "Visa Oro",
@@ -370,6 +429,15 @@ export class CreditCardResponseDto {
 		description: "Cash advance commission rate before IVA, as decimal (0.065 = 6.5%)",
 	})
 	cashAdvanceFeeRate!: number;
+
+	@ApiProperty({ example: 650, description: ANNUAL_FEE_DESCRIPTION })
+	annualFee!: number;
+
+	@ApiPropertyOptional({ example: 3, nullable: true, description: ANNUAL_FEE_MONTH_DESCRIPTION })
+	annualFeeMonth!: number | null;
+
+	@ApiProperty({ example: 400, description: LATE_FEE_DESCRIPTION })
+	lateFee!: number;
 
 	@ApiProperty({
 		example: 7000.0,

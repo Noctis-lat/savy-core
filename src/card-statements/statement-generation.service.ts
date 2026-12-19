@@ -56,6 +56,11 @@ export interface CreditCardForGeneration {
 	createdAt: Date;
 	/** Resolved IANA timezone of the owner's profile: cycle days are its local days. */
 	timeZone: string;
+	/** Annual fee before IVA, charged at the cut of annualFeeMonth. Absent = none. */
+	annualFee?: Decimal | number;
+	annualFeeMonth?: number | null;
+	/** Late payment fee before IVA. Absent = none. */
+	lateFee?: Decimal | number;
 }
 
 /** Minimum shape of the statement preceding a period (drives the interest trigger). */
@@ -63,6 +68,8 @@ export interface PreviousStatement {
 	periodEnd: Date;
 	paymentDueDate: Date | null;
 	noInterestPayment: Decimal;
+	/** Drives the late payment fee of the next period. Absent = no fee. */
+	minPayment?: Decimal;
 	/** Imported from the user's bank statement at card registration. */
 	isImported?: boolean;
 }
@@ -223,6 +230,11 @@ export class StatementGenerationService {
 			// A cancelled statement blocks the period (unique key) but never drives interest
 			return existing.isActive ? existing : null;
 		}
+
+		// Cut-time commissions are posted first, unlinked and dated inside the period, so
+		// the queries below count them like any other card movement (balance, PNGI, ADB)
+		// and link them to the statement (read-only, commissions bucket of payments).
+		await this.postPeriodFees(tx, card, period, previous);
 
 		const involvesCard = this.involvesCard(card);
 
@@ -499,6 +511,121 @@ export class StatementGenerationService {
 	}
 
 	/**
+	 * Commissions charged at this cut (generation only, never by the backfill):
+	 * - Late payment fee (Banxico C-22/2010): at most once per source statement, when the
+	 *   on-time credits of a statement whose due day ended in this period fall short of
+	 *   its minimum payment. Capped at
+	 *   the lesser of the registered fee and the unpaid part of the minimum, plus IVA.
+	 *   Dated at the end of that due day. By law it cannot coexist with
+	 *   moratorium interest in a period; moratorium interest is not modeled.
+	 * - Annual fee: when the local month of this cut is annualFeeMonth, plus IVA, dated
+	 *   on the cut.
+	 * Like interest, both rows bypass the over-limit check.
+	 */
+	private async postPeriodFees(
+		tx: Prisma.TransactionClient,
+		card: CreditCardForGeneration,
+		period: Period,
+		previous: PreviousStatement | null,
+	): Promise<void> {
+		// Unpaid commissions are revolving debt, so they accrue interest like any purchase.
+		const lateFee = new Decimal(card.lateFee ?? 0);
+		if (previous && lateFee.gt(0)) {
+			// Each statement's due day ends inside exactly one later period. Normally it is
+			// the previous one's; with a short period and a long offset (cut 31 in February)
+			// the due day of the statement before it also lands here.
+			const beforePrevious = await tx.cardStatement.findFirst({
+				where: { creditCardId: card.id, isActive: true, periodEnd: { lt: previous.periodEnd } },
+				orderBy: { periodEnd: "desc" },
+			});
+			for (const source of beforePrevious ? [beforePrevious, previous] : [previous]) {
+				await this.postLateFee(tx, card, period, source, lateFee);
+			}
+		}
+
+		const annualFee = new Decimal(card.annualFee ?? 0);
+		const cut = toLocalDate(period.periodEnd, card.timeZone);
+		if (annualFee.gt(0) && cut.month === card.annualFeeMonth) {
+			// A cut-day change can put two cuts in one month: at most one fee in 11 months
+			const since = zonedInstant(
+				localDateInMonth(cut.year, cut.month - 11, cut.day),
+				card.timeZone,
+			);
+			const charged = await tx.transaction.findFirst({
+				where: {
+					accountId: card.accountId,
+					commissionType: "ANNUAL_FEE",
+					date: { gte: since, lte: period.periodEnd },
+				},
+			});
+			if (!charged) {
+				const amount = this.calculationService.calculateCommissionWithIva(annualFee);
+				await this.postFee(tx, card.accountId, "ANNUAL_FEE", amount, period.periodEnd);
+			}
+		}
+	}
+
+	/**
+	 * Late payment fee of `source` when its due day ended inside this period and its
+	 * on-time credits fell short of its minimum. At most once per source statement.
+	 */
+	private async postLateFee(
+		tx: Prisma.TransactionClient,
+		card: CreditCardForGeneration,
+		period: Period,
+		source: PreviousStatement,
+		lateFee: Decimal,
+	): Promise<void> {
+		const minPayment = new Decimal(source.minPayment ?? 0);
+		const dueEnd = this.dueDayEnd(card, source);
+		if (
+			minPayment.lte(0) ||
+			dueEnd.getTime() <= period.periodStart.getTime() ||
+			dueEnd.getTime() > period.periodEnd.getTime()
+		) {
+			return;
+		}
+		const charged = await tx.transaction.findFirst({
+			where: {
+				accountId: card.accountId,
+				commissionType: "LATE_PAYMENT",
+				date: { gte: dueEnd, lte: dueEnd },
+			},
+		});
+		const unpaid = minPayment.sub(await this.onTimeCredits(tx, card, source));
+		if (!charged && unpaid.gt(0)) {
+			const amount = this.calculationService.calculateCommissionWithIva(
+				Decimal.min(lateFee, unpaid),
+			);
+			await this.postFee(tx, card.accountId, "LATE_PAYMENT", amount, dueEnd);
+		}
+	}
+
+	/** Unlinked commission EXPENSE on the card; the debt (account.balance) grows with it. */
+	private async postFee(
+		tx: Prisma.TransactionClient,
+		accountId: string,
+		commissionType: "LATE_PAYMENT" | "ANNUAL_FEE",
+		amount: Decimal,
+		date: Date,
+	): Promise<void> {
+		await tx.transaction.create({
+			data: {
+				accountId,
+				type: "EXPENSE",
+				amount,
+				description: commissionType === "LATE_PAYMENT" ? "Late payment fee" : "Annual fee",
+				date,
+				commissionType,
+			},
+		});
+		await tx.account.update({
+			where: { id: accountId },
+			data: { balance: { increment: amount.toNumber() } },
+		});
+	}
+
+	/**
 	 * Creates the INSTALLMENT row for the plan's current installment, dated on the
 	 * cut and linked to the statement, so the statement detail lists every
 	 * parcialidad. The first installment (1/N) lands in the statement whose period
@@ -611,10 +738,39 @@ export class StatementGenerationService {
 		if (pngi.lte(0)) {
 			return false;
 		}
+		return (await this.onTimeCredits(tx, card, previous)).lt(pngi);
+	}
 
-		// Stored due dates are the start of the due day (local midnight; legacy rows hold
-		// UTC midnight), so one wall-clock day later is the end of that same day.
-		const dueEnd = endOfDueDay(
+	/**
+	 * Credits to the card ("pagos y abonos": payments, transfers in, refunds) dated
+	 * after the previous cut and up to the end of its due day. Drives both the interest
+	 * trigger (vs PNGI) and the late payment fee (vs minimum payment).
+	 */
+	private async onTimeCredits(
+		tx: Prisma.TransactionClient,
+		card: CreditCardForGeneration,
+		previous: PreviousStatement,
+	): Promise<Decimal> {
+		const onTime = await tx.transaction.findMany({
+			where: {
+				OR: this.involvesCard(card),
+				type: EXCLUDE_INSTALLMENTS,
+				date: { gt: previous.periodEnd, lte: this.dueDayEnd(card, previous) },
+			},
+		});
+		return onTime.reduce((sum, t) => {
+			const delta = cardDebtDelta(t, card.accountId);
+			return delta.lt(0) ? sum.sub(delta) : sum;
+		}, new Decimal(0));
+	}
+
+	/**
+	 * End of the previous statement's local due day. Stored due dates are the start of
+	 * the due day (local midnight; legacy rows hold UTC midnight), so one wall-clock day
+	 * later is the end of that same day.
+	 */
+	private dueDayEnd(card: CreditCardForGeneration, previous: PreviousStatement): Date {
+		return endOfDueDay(
 			previous.paymentDueDate ??
 				this.calculationService.calculatePaymentDueDate(
 					previous.periodEnd,
@@ -623,19 +779,6 @@ export class StatementGenerationService {
 				),
 			card.timeZone,
 		);
-
-		const onTime = await tx.transaction.findMany({
-			where: {
-				OR: this.involvesCard(card),
-				type: EXCLUDE_INSTALLMENTS,
-				date: { gt: previous.periodEnd, lte: dueEnd },
-			},
-		});
-		const credits = onTime.reduce((sum, t) => {
-			const delta = cardDebtDelta(t, card.accountId);
-			return delta.lt(0) ? sum.sub(delta) : sum;
-		}, new Decimal(0));
-		return credits.lt(pngi);
 	}
 
 	// ─── Period computation helpers ───

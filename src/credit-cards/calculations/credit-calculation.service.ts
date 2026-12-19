@@ -149,6 +149,11 @@ export class CreditCalculationService {
 			.toDecimalPlaces(MONEY_DECIMAL_PLACES);
 	}
 
+	/** Fixed commission (annual fee, late payment fee) plus 16% IVA; only the total is rounded. */
+	calculateCommissionWithIva(amount: Decimal | number): Decimal {
+		return new Decimal(amount).mul(IVA_RATE.add(1)).toDecimalPlaces(MONEY_DECIMAL_PLACES);
+	}
+
 	/**
 	 * Ordinary interest on cash advances, which have no grace period: each advance
 	 * accrues amount × annualRate / 360 for each of its `days`. Like calculateInterest,

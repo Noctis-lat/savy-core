@@ -512,6 +512,42 @@ describe("StatementBackfillService (integration)", () => {
 		expect(view(db)).toEqual(once);
 	});
 
+	it("posts no fees and reports no diff over statements with late and annual fees", async () => {
+		const row = db.tables.creditCard.find((c) => c.id === card.id) as Row;
+		Object.assign(row, {
+			lateFee: new Decimal(400),
+			annualFee: new Decimal(500),
+			annualFeeMonth: 11,
+		});
+		// Oct 25 payment of 100 leaves the Oct 15 minimum unpaid → late fee in the Nov 15 cut
+		const { s2 } = await scenario(db, h, card.accountId, 100);
+		const fees = db.tables.transaction.filter(
+			(t) => t.commissionType === "LATE_PAYMENT" || t.commissionType === "ANNUAL_FEE",
+		);
+		expect(fees.map((t) => t.commissionType).sort()).toEqual(["ANNUAL_FEE", "LATE_PAYMENT"]);
+		expect(fees.every((t) => t.statementId === s2.id)).toBe(true);
+		const feeTotal = fees.reduce((sum, t) => sum.add(t.amount as Decimal), new Decimal(0));
+
+		// A payment on the Nov 15 statement settles its commissions first
+		const payment = db.payment(card.accountId, 2000, new Date(2026, 10, 20));
+		await inTx(db, (tx) =>
+			h.transactions.applyPaymentToStatement(tx, {
+				id: payment.id,
+				date: payment.date as Date,
+				amount: 2000,
+				destinationAccountId: card.accountId,
+			}),
+		);
+		expect(new Decimal(payment.appliedCommissions as Decimal).toFixed(2)).toBe(feeTotal.toFixed(2));
+		const expected = view(db);
+
+		const result = await h.backfill.run({ apply: true });
+
+		expect(result.statementsChanged).toBe(0);
+		expect(result.interestDelta.toFixed(2)).toBe("0.00");
+		expect(view(db)).toEqual(expected);
+	});
+
 	it("leaves correctly generated statements with an MSCI plan untouched", async () => {
 		// MSCI interest billed at each cut is in account.balance but not in the rollback
 		// rows, and the plan advanced since: both must be rebuilt as of each cut.

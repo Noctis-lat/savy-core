@@ -114,6 +114,7 @@ export class CardStatementsController {
 	@Delete(":id/permanent")
 	@ApiOperation({ summary: "Permanently delete a card statement (hard delete)" })
 	@ApiMessageResponse(200, "Card statement permanently deleted")
+	@ApiErrorResponse(400, "Generated or imported statement: deactivate it instead")
 	@ApiErrorResponse(401, "Unauthorized")
 	@ApiErrorResponse(404, "Card statement not found")
 	@ApiErrorResponse(500, "Internal server error")

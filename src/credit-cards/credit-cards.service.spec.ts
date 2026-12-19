@@ -1,3 +1,4 @@
+import { BadRequestException } from "@nestjs/common";
 import { Test, type TestingModule } from "@nestjs/testing";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
@@ -28,6 +29,9 @@ function makeCard(over: Record<string, unknown> = {}) {
 		icon: null,
 		paymentDueDays: 20,
 		overLimitTolerance: new Decimal(0),
+		annualFee: new Decimal(0),
+		annualFeeMonth: null,
+		lateFee: new Decimal(0),
 		paymentDay: null,
 		createdAt: new Date("2026-01-01T00:00:00.000Z"),
 		updatedAt: new Date("2026-01-01T00:00:00.000Z"),
@@ -578,6 +582,55 @@ describe("CreditCardsService — create and update", () => {
 			const errors = await validate(
 				plainToInstance(UpdateCreditCardDto, { cashAdvanceFeeRate: value }),
 			);
+			expect(errors.length === 0).toBe(valid);
+		}
+	});
+
+	it("stores annual and late fees and requires annualFeeMonth when annualFee > 0", async () => {
+		const base = { accountId: "acct-1", creditLimit: 50000, cutDay: 5, paymentDay: 25 };
+		await service.create("p1", {
+			...base,
+			interestRate: 0.36,
+			annualFee: 650,
+			annualFeeMonth: 3,
+			lateFee: 400,
+		});
+		expect(prisma.creditCard.create.mock.calls[0][0].data).toEqual(
+			expect.objectContaining({ annualFee: 650, annualFeeMonth: 3, lateFee: 400 }),
+		);
+
+		await expect(
+			service.create("p1", { ...base, interestRate: 0.36, annualFee: 650 }),
+		).rejects.toThrow(BadRequestException);
+		await expect(service.update("card-1", "p1", { annualFee: 650 })).rejects.toThrow(
+			BadRequestException,
+		);
+		// The stored month satisfies the rule on update
+		prisma.creditCard.findFirst.mockResolvedValueOnce(makeCard({ annualFeeMonth: 3 }));
+		await expect(service.update("card-1", "p1", { annualFee: 650 })).resolves.toBeDefined();
+
+		// null month: rejected while a fee is charged, accepted once it is 0
+		prisma.creditCard.findFirst.mockResolvedValueOnce(
+			makeCard({ annualFee: new Decimal(650), annualFeeMonth: 3 }),
+		);
+		await expect(service.update("card-1", "p1", { annualFeeMonth: null })).rejects.toThrow(
+			BadRequestException,
+		);
+		await expect(
+			service.update("card-1", "p1", { annualFee: 0, annualFeeMonth: null }),
+		).resolves.toBeDefined();
+
+		for (const [dto, valid] of [
+			[{ annualFee: 650.5, lateFee: 0 }, true],
+			[{ annualFee: null }, false],
+			[{ lateFee: null }, false],
+			[{ annualFeeMonth: null }, true],
+			[{ annualFee: 650.555 }, false],
+			[{ lateFee: -1 }, false],
+			[{ annualFeeMonth: 13 }, false],
+			[{ annualFeeMonth: 0 }, false],
+		] as const) {
+			const errors = await validate(plainToInstance(UpdateCreditCardDto, dto));
 			expect(errors.length === 0).toBe(valid);
 		}
 	});

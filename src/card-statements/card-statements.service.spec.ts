@@ -1,4 +1,4 @@
-import { NotFoundException } from "@nestjs/common";
+import { BadRequestException, NotFoundException } from "@nestjs/common";
 import { Test, type TestingModule } from "@nestjs/testing";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
@@ -230,5 +230,39 @@ describe("QueryCardStatementsDto validation", () => {
 		const instance = plainToInstance(QueryCardStatementsDto, { sortBy: "bogus" });
 		const errors = await validate(instance, { whitelist: true, forbidNonWhitelisted: true });
 		expect(errors.some((e) => e.property === "sortBy")).toBe(true);
+	});
+});
+
+describe("CardStatementsService.removePermanent", () => {
+	const manual = { id: "stmt-1", isGenerated: false, isImported: false };
+
+	async function build(statement: object, systemRows: number) {
+		const prisma = {
+			cardStatement: {
+				findFirst: jest.fn().mockResolvedValue(statement),
+				delete: jest.fn().mockResolvedValue(statement),
+			},
+			transaction: { count: jest.fn().mockResolvedValue(systemRows) },
+		};
+		const module: TestingModule = await Test.createTestingModule({
+			providers: [CardStatementsService, { provide: PrismaService, useValue: prisma }],
+		}).compile();
+		return { service: module.get(CardStatementsService), prisma };
+	}
+
+	it.each([
+		["generated", { ...manual, isGenerated: true }, 0],
+		["imported", { ...manual, isImported: true }, 0],
+		["with linked system rows", manual, 1],
+	])("refuses a %s statement with 400 and deletes nothing", async (_label, statement, rows) => {
+		const { service, prisma } = await build(statement, rows);
+		await expect(service.removePermanent("stmt-1", "p1")).rejects.toThrow(BadRequestException);
+		expect(prisma.cardStatement.delete).not.toHaveBeenCalled();
+	});
+
+	it("deletes a manual statement without system rows", async () => {
+		const { service, prisma } = await build(manual, 0);
+		await service.removePermanent("stmt-1", "p1");
+		expect(prisma.cardStatement.delete).toHaveBeenCalledWith({ where: { id: "stmt-1" } });
 	});
 });

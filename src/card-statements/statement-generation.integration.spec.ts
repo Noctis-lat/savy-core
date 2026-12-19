@@ -86,6 +86,7 @@ interface TxWhere {
 	destinationAccountId?: string;
 	type?: string | { not: string };
 	statementId?: string | null;
+	commissionType?: string;
 	date?: DateFilter;
 	OR?: TxWhere[];
 }
@@ -231,6 +232,9 @@ class FakeStore {
 		if (typeof where.type === "string" && t.type !== where.type) return false;
 		if (typeof where.type === "object" && t.type === where.type.not) return false;
 		if (where.statementId !== undefined && t.statementId !== where.statementId) return false;
+		if (where.commissionType !== undefined && t.commissionType !== where.commissionType) {
+			return false;
+		}
 		if (!this.matchesDate(t.date, where.date)) return false;
 		if (where.OR && !where.OR.some((clause) => this.matches(t, clause))) return false;
 		return true;
@@ -240,11 +244,16 @@ class FakeStore {
 	buildTx() {
 		return {
 			cardStatement: {
-				findFirst: async ({ where }: { where: { creditCardId: string; isActive?: boolean } }) => {
+				findFirst: async ({
+					where,
+				}: {
+					where: { creditCardId: string; isActive?: boolean; periodEnd?: DateFilter };
+				}) => {
 					const own = this.statements.filter(
 						(s) =>
 							s.creditCardId === where.creditCardId &&
-							(where.isActive === undefined || (s.isActive ?? true) === where.isActive),
+							(where.isActive === undefined || (s.isActive ?? true) === where.isActive) &&
+							this.matchesDate(s.periodEnd, where.periodEnd),
 					);
 					own.sort((a, b) => b.periodEnd.getTime() - a.periodEnd.getTime());
 					return own[0] ?? null;
@@ -280,6 +289,8 @@ class FakeStore {
 			transaction: {
 				findMany: async ({ where }: { where: TxWhere }) =>
 					this.transactions.filter((t) => this.matches(t, where)),
+				findFirst: async ({ where }: { where: TxWhere }) =>
+					this.transactions.find((t) => this.matches(t, where)) ?? null,
 				updateMany: async ({ where, data }: { where: TxWhere; data: { statementId: string } }) => {
 					const hit = this.transactions.filter((t) => this.matches(t, where));
 					for (const t of hit) t.statementId = data.statementId;
@@ -351,6 +362,12 @@ async function buildHarness(
 	creditLimit = 20000,
 	maxCatchUp = "12",
 	timeZone = PROCESS_TZ,
+	fees: {
+		annualFee?: number;
+		annualFeeMonth?: number;
+		lateFee?: number;
+		paymentDueDays?: number;
+	} = {},
 ) {
 	const card = {
 		id: CARD_ID,
@@ -361,6 +378,7 @@ async function buildHarness(
 		paymentDueDays: 20,
 		createdAt: new Date(2000, 0, 1),
 		account: { profile: { timezone: timeZone } },
+		...fees,
 	};
 	const prisma = {
 		creditCard: { findMany: jest.fn().mockResolvedValue([card]) },
@@ -1073,6 +1091,143 @@ describe("Catch-up limits and cancelled statements (integration)", () => {
 			new Date(2026, 8, 16),
 		]);
 		expect(generated.map((s) => s.interestAmount.toFixed(2))).toEqual(["0.00", "0.00"]);
+	});
+});
+
+// ─── Automatic commissions: late payment fee and annual fee ───
+
+describe("Automatic commissions (integration)", () => {
+	const feeRows = (store: FakeStore, type: string) =>
+		store.transactions.filter((t) => t.commissionType === type);
+
+	/** Previous statement Sep 16 – Oct 15: PNGI 3000, minimum 600, due Wed Nov 4. */
+	async function withPrevious(payment: number, paidOn: Date, lateFee = 400, dueDate?: Date) {
+		const store = new FakeStore(new Decimal(0));
+		store.addExpense(3000, new Date(2026, 9, 5));
+		pushStatement(store, new Date(2026, 8, 16), new Date(2026, 9, 15, 23, 59, 59, 999), 3000);
+		latest(store).minPayment = new Decimal(600);
+		latest(store).paymentDueDate = dueDate ?? null;
+		store.addPayment(payment, paidOn);
+		const { service } = await buildHarness(store, 15, "0.36", 20000, "12", PROCESS_TZ, {
+			lateFee,
+		});
+		await generateAt(service, new Date(2026, 10, 16));
+		return { store, service };
+	}
+
+	it("charges min(lateFee, unpaid minimum) + IVA inside the next statement, once", async () => {
+		const { store, service } = await withPrevious(300, new Date(2026, 9, 25));
+
+		const [fee] = feeRows(store, "LATE_PAYMENT");
+		// min(400, 600 − 300) = 300 × 1.16
+		expect(fee.amount.toFixed(2)).toBe("348.00");
+		expect(fee.date).toEqual(new Date(2026, 10, 4, 23, 59, 59, 999));
+		const s = latest(store);
+		expect(fee.statementId).toBe(s.id);
+		// 3000 − 300 + 348 = 3048 at the cut, plus the period interest
+		expect(s.balance.toFixed(2)).toBe(s.interestAmount.add(3048).toFixed(2));
+		expect(s.noInterestPayment.toFixed(2)).toBe(s.interestAmount.add(3048).toFixed(2));
+		expect(store.accountBalance.toFixed(2)).toBe(s.balance.toFixed(2));
+
+		await generateAt(service, new Date(2026, 10, 20));
+		expect(feeRows(store, "LATE_PAYMENT")).toHaveLength(1);
+	});
+
+	it("charges nothing when the minimum is covered by the due date", async () => {
+		const { store } = await withPrevious(600, new Date(2026, 10, 4, 18));
+		expect(feeRows(store, "LATE_PAYMENT")).toHaveLength(0);
+	});
+
+	it("charges the fee when the minimum is paid after the due date", async () => {
+		const { store } = await withPrevious(600, new Date(2026, 10, 5));
+		expect(feeRows(store, "LATE_PAYMENT")[0].amount.toFixed(2)).toBe("464.00");
+	});
+
+	it("charges a fee whose due day ends exactly at the cut inside that statement", async () => {
+		const cut = new Date(2026, 10, 15, 23, 59, 59, 999);
+		const { store } = await withPrevious(300, new Date(2026, 9, 25), 400, new Date(2026, 10, 15));
+
+		const [fee] = feeRows(store, "LATE_PAYMENT");
+		expect(fee.date).toEqual(cut);
+		expect(fee.statementId).toBe(latest(store).id);
+		expect(latest(store).periodEnd).toEqual(cut);
+	});
+
+	it("charges the fee of a due day past the next cut in the period where it ends", async () => {
+		// Cut 31 + 30-day offset: Jan 31 statement is due Mon Mar 2, after the Feb 28 cut
+		const store = new FakeStore(new Decimal(0));
+		store.addExpense(3000, new Date(2026, 0, 10));
+		pushStatement(store, new Date(2026, 0, 1), new Date(2026, 0, 31, 23, 59, 59, 999), 3000);
+		latest(store).minPayment = new Decimal(600);
+		const { service } = await buildHarness(store, 31, "0.36", 20000, "12", PROCESS_TZ, {
+			lateFee: 400,
+			paymentDueDays: 30,
+		});
+
+		await generateAt(service, new Date(2026, 2, 1)); // Feb statement
+		expect(feeRows(store, "LATE_PAYMENT")).toHaveLength(0);
+
+		await generateAt(service, new Date(2026, 3, 1)); // Mar statement
+		const january = feeRows(store, "LATE_PAYMENT").find(
+			(t) => t.date.getTime() === new Date(2026, 2, 2, 23, 59, 59, 999).getTime(),
+		);
+		expect(january?.amount.toFixed(2)).toBe("464.00");
+		expect(january?.statementId).toBe(latest(store).id);
+	});
+
+	it("charges nothing when the card has no late fee", async () => {
+		const { store } = await withPrevious(300, new Date(2026, 9, 25), 0);
+		expect(feeRows(store, "LATE_PAYMENT")).toHaveLength(0);
+	});
+
+	it("charges no late fee in the first period after skipped catch-up periods", async () => {
+		const store = new FakeStore(new Decimal(0));
+		pushStatement(store, new Date(2025, 11, 16), new Date(2026, 0, 15, 23, 59, 59, 999), 3000);
+		latest(store).minPayment = new Decimal(600);
+		const { service } = await buildHarness(store, 15, "0.36", 20000, "3", PROCESS_TZ, {
+			lateFee: 400,
+		});
+
+		await generateAt(service, new Date(2026, 9, 20));
+
+		expect(store.statements).toHaveLength(4);
+		expect(feeRows(store, "LATE_PAYMENT")).toHaveLength(0);
+	});
+
+	it("charges one annual fee when a cut-day change puts two cuts in its month", async () => {
+		const store = new FakeStore(new Decimal(0));
+		store.addExpense(580, new Date(2026, 2, 5, 23, 59, 59, 999), "ANNUAL_FEE");
+		pushStatement(store, new Date(2026, 1, 6), new Date(2026, 2, 5, 23, 59, 59, 999), 580);
+		// Cut day moved from 5 to 31: the next cut is Mar 31, in the same month
+		const { service } = await buildHarness(store, 31, "0.36", 20000, "12", PROCESS_TZ, {
+			annualFee: 500,
+			annualFeeMonth: 3,
+		});
+
+		await generateAt(service, new Date(2026, 3, 2));
+
+		expect(latest(store).periodEnd).toEqual(new Date(2026, 2, 31, 23, 59, 59, 999));
+		expect(feeRows(store, "ANNUAL_FEE")).toHaveLength(1);
+	});
+
+	it("charges the annual fee + IVA only at the cut of its month across 12 periods", async () => {
+		const store = new FakeStore(new Decimal(0));
+		pushStatement(store, new Date(2025, 8, 16), new Date(2025, 9, 15, 23, 59, 59, 999), 0);
+		const { service } = await buildHarness(store, 15, "0.36", 20000, "12", PROCESS_TZ, {
+			annualFee: 500,
+			annualFeeMonth: 3,
+		});
+
+		await generateAt(service, new Date(2026, 9, 20));
+
+		expect(store.statements).toHaveLength(13);
+		const fees = feeRows(store, "ANNUAL_FEE");
+		expect(fees).toHaveLength(1);
+		const march = store.statements.find((st) => st.id === fees[0].statementId);
+		expect(march?.periodEnd).toEqual(new Date(2026, 2, 15, 23, 59, 59, 999));
+		expect(fees[0].date).toEqual(march?.periodEnd);
+		expect(fees[0].amount.toFixed(2)).toBe("580.00");
+		expect(march?.balance.toFixed(2)).toBe("580.00");
 	});
 });
 

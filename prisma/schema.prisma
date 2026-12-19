@@ -351,6 +351,11 @@ model CreditCard {
   overLimitTolerance Decimal  @default(0) @map("over_limit_tolerance") @db.Decimal(12, 2)
   // Cash advance commission rate before IVA (0.0650 = 6.5%), charged once per advance
   cashAdvanceFeeRate Decimal  @default(0) @map("cash_advance_fee_rate") @db.Decimal(5, 4)
+  // Annual fee before IVA, charged at the cut of annualFeeMonth (1-12); 0 = no annual fee
+  annualFee          Decimal  @default(0) @map("annual_fee") @db.Decimal(12, 2)
+  annualFeeMonth     Int?     @map("annual_fee_month")
+  // Late payment fee before IVA, capped per period at the unpaid part of the minimum payment
+  lateFee            Decimal  @default(0) @map("late_fee") @db.Decimal(12, 2)
   // Deprecated: replaced by paymentDueDays. Kept nullable for backward compatibility during transition.
   paymentDay         Int?    @map("payment_day") // 1-31
 
