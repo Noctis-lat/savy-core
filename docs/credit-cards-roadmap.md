@@ -3,7 +3,9 @@
 Plan to make the credit card module behave like a real Mexican credit card (Banxico, CONDUSEF, LTOSF, LIVA).
 This document tracks what has shipped and what is left.
 
-Last updated: 2026-12-18 · `main` @ `3d1f203`
+Last updated: 2026-12-22 · `main` @ `9d7d397`
+
+Research backing this plan: `docs/reports/Funcionamiento tarjetas de crédito México.md` (source notes in `docs/research_notes/Funcionamiento tarjetas de crédito México/`).
 
 ---
 
@@ -23,42 +25,94 @@ Last updated: 2026-12-18 · `main` @ `3d1f203`
 
 All migrations are applied to the Supabase database. The backfill was run with `--apply` after PR3. A dry-run after every later step reported 0 diffs.
 
+### 1.1 Validation against research
+
+Confirmed by cited sources:
+
+| Behavior | Evidence |
+|---|---|
+| Interest = ADB × annual / 360 × days, financed installment principal excluded | CONDUSEF 360-day footnote; LTOSF 18 Bis 6; Nu contract |
+| All-or-nothing grace when the previous PNGI is covered | Nu contract (partial-PNGI treatment is a gap, see PR9) |
+| Minimum = max(1.5% revolving + interest and IVA, 1.25% limit), capped | C34 4.1; C13/2011 2.1 |
+| PNGI and `minPaymentWithInstallments` (minimum + current installments) | CONDUSEF statement glossary and §7 |
+| Due date rolls to the next business day | LTOSF; BBVA contract (20-day offset is contractual) |
+| Cash advance fee + IVA, interest from day one | BBVA contract (7% + IVA); LIVA (fee taxed in full) |
+| Late fee capped at the unpaid minimum | C22/2010 4.e (one of two readings of "amount of the default") |
+| CAT informational only | CONDUSEF format |
+
+Contradicted by evidence:
+
+- **MSCI formula** `P/n + P·rate/n`: inconsistent with any plausible bank method (see PR8).
+- **Payment waterfall**: paying exactly "minimum + installments" leaves the installment unpaid (see PR8).
+- **Cash-advance interest** not reduced by same-period repayments: BBVA accrues on the daily unpaid cash balance (see Known limitations).
+
 ---
 
 ## 2. Remaining backend work
 
-### PR8 — Installment plans (next)
+### PR8 — Installment plans and payment order (next)
 
+- **MSCI amortization (high priority).**
+  - Today `calculateMsciMonthlyAmount` returns `P/n + P·rate/n`, so total interest is always `P × rate` regardless of term.
+  - Recommendation (inference from CONDUSEF per-plan fields, declining "saldo pendiente" and Nu's "prepaying saves interest"): **French annuity on the outstanding balance**, monthly rate = annual / 12, plus **16% IVA on each period's interest**. Whether IVA sits inside or on top of the constant payment is **unverified**.
+  - Comparison (computed for the report, not from a source; French payment before IVA):
+
+| Plan (P / annual / n) | Current: payment · total interest | French: payment · total interest | Implied annual of current |
+|---|---|---|---|
+| 6,000 / 12% / 12 | 560.00 · 720.00 | 533.09 · 397.11 | 21.46% |
+| 10,000 / 24% / 24 | 516.67 · 2,400.00 | 528.71 · 2,689.06 | 21.57% |
+| 20,000 / 30% / 18 | 1,444.44 · 6,000.00 | 1,393.40 · 5,081.23 | 35.05% |
+| 12,000 / 24% / 6 | 2,480.00 · 2,880.00 | 2,142.31 · 853.86 | 78.18% |
+| 12,000 / 24% / 3 | 4,960.00 · 2,880.00 | 4,161.06 · 483.17 | 138.94% |
+
+  - Code impacts:
+    - `splitInstallment` derives interest as `monthlyAmount − P/n`. Under French, interest falls each month (`interest_k = balance_{k−1} × r`), so it needs a per-installment schedule.
+    - `remainingPrincipal` (`financed-principal.util.ts`) is linear; French principal is back-loaded. This feeds the ADB exclusion, available credit and `remainingAmount`.
+    - IVA on MSCI interest is not modeled today.
+    - Existing plans keep their stored `monthlyAmount`; the imported statement amount stays the authoritative override.
+    - The current test (6000 / 12% / 12) cannot detect the bug: at 12 months the formula equals flat annual interest.
+  - Open points: IVA placement (inside vs on top); annual / 12 vs annual / 360 × days for the schedule.
+- **Payment application order (high priority, same PR).**
+  - Banxico only mandates that the amount **above the minimum** goes first to the highest-rate revolving balance (C34 4.3, C13/2011 2.3). Below the minimum the order is contractual.
+  - Current waterfall (commissions → interest → revolving → MSCI → MSI) leaves the installment unpaid when the client pays exactly "minimum + installments", which CONDUSEF says keeps installments current.
+  - Suggested order (inference): fees, interest and IVA → revolving principal up to the minimum → this period's installments → remaining revolving, highest rate first → saldo a favor.
+  - Results change only for payments between the minimum and the PNGI.
+  - Contracts: BBVA applies overdue before current, taxes → fees → interest → principal; Nu applies IVA → interest → fees → older balances → latest period.
+- **Early payoff of a single plan.** Supported by sources: CONDUSEF notes some banks require an explicit request (otherwise the extra payment stays as saldo a favor); Nu allows prepaying and unaccrued interest is saved. Add an explicit payoff (endpoint or payment option) that bills remaining principal plus accrued interest.
+- **Auto payoff when the whole balance reaches 0** (`payOffInstallmentPlans`): varies by issuer (some keep billing, BBVA nets saldo a favor). Consider a per-card setting.
+- **Missed installment.** C34 3.10: an unpaid installment rolls into the revolving balance (ordinary-interest base next period) and future installments cannot be accelerated before the credit is past due. Task: verify Savy rolls an unpaid billed installment into revolving instead of leaving it in the plan.
 - **Cancel / refund an MSI or MSCI purchase.**
-  - `InstallmentPlanStatus.CANCELLED` exists, but no code path sets it.
-  - Define what a refund does: remove the pending principal, decide what happens to installments already billed, and handle partial refunds.
-  - Release the plan from the financed principal from that day on (`financed-principal.util.ts` already supports CANCELLED via `updatedAt`).
-- **Early payoff of a single plan.** Today plans only become `PAID_OFF` when the whole card balance reaches 0 or less (`payOffInstallmentPlans`). Add an explicit payoff for one plan (endpoint or payment option) that bills the remaining principal.
-- **MSCI amortization.**
-  - `calculateMsciMonthlyAmount` uses `P/n + P·rate/n`, which treats the rate as a total rate instead of an annual one.
-  - Replace it with a proper annual-rate amortization (French method or the bank's flat method). Decide which and document it.
-  - Existing MSCI plans keep their stored `monthlyAmount`.
+  - No primary source on billed vs unbilled installments or partial refunds; this stays a product decision.
+  - `InstallmentPlanStatus.CANCELLED` exists, but no code path sets it. `financed-principal.util.ts` already supports CANCELLED via `updatedAt`.
 - **Reverting `PAID_OFF`:** a plan reopened after a payment is deleted does not catch up on installments for the cuts that passed while it was paid off.
 
-### PR9 — Bank fidelity
+### PR9 — Bank fidelity corrections
 
-- **Variable rate:** TIIE 28 + points. This needs a TIIE source (Banxico SIE API) and the rate in effect at each cut.
-- **Per-issuer interest mode:**
-  - Some issuers (for example Nu) charge interest only from the due date, not from the cut.
-  - Add a card setting and use it in `computePeriodFigures`.
-- **Reconciliation:**
-  - Let the user enter the real bank statement figures for a cut.
-  - Store the difference against the computed figures.
-  - Optionally adopt the bank's figures for that statement, as with imported statements.
-- **Moratorium interest (optional):** it cannot be charged in the same period as the late fee (Banxico C22/2010 4.d).
+- **Variable rate.**
+  - BBVA uses **TIIE de Fondeo + 52 points**, not TIIE 28. Support a reference series per card.
+  - Banxico SIE series: SF331451 (TIIE de Fondeo), SF43783 (TIIE 28). IDs inferred from SIE metadata, not verified.
+  - LTOSF 18 Bis 3: changes that follow the reference rate need no notice. The reset date within a period is unverified; use the value at cut (configurable).
+- **Partial-PNGI interest mode (replaces "per-issuer interest mode").**
+  - The earlier premise was wrong: Nu charges interest on the whole period's daily balance, not from the due date.
+  - What varies is the treatment of a partial PNGI payment: interest on the whole ADB vs only on the unpaid part. Make that the per-card setting in `computePeriodFigures`.
+- **Moratorium interest (low priority).** Base is only the unpaid minimum payments until the credit is past due (C34 3.11). Cannot coexist with the late fee in the same period (C22/2010 4.d). BBVA lists it as "No aplica"; Nu uses only a late fee.
+- **Reconciliation.**
+  - Let the user enter the real bank statement figures for a cut (CONDUSEF §5/§7/§13/§19/§20 give the fields).
+  - Store the difference against the computed figures; optionally adopt the bank's figures, as with imported statements.
+  - Expected mismatch causes: operation vs posting date, FX settlement, rounding per line, IVA basis (real vs nominal interest), provisional dispute credits.
 
 ### Backlog
 
 - **CAT:** informational only. Store the value the user enters and display it; it is not part of any calculation.
-- **IVA on interest:** LIVA art. 18-A taxes *real* interest (nominal minus UDI inflation). We charge 16% on nominal interest, which is an approximation.
-- **Foreign currency purchases:** USD charge ≤ amount × FIX × 1.005 (Banxico C34 2.10).
-- **Additional cards:** several plastics sharing one credit line.
-- **Deferred-installment fees:** "meses con comisión" (deferral fee charged once at purchase).
+- **IVA on interest:** LIVA art. 18-A taxes *real* interest (nominal minus UDI inflation); confirmed in law, but bank practice is unverified. We charge 16% on nominal interest. Prefer storing the statement's IVA during reconciliation.
+- **Foreign currency purchases:** MXN ≤ USD amount × FIX × 1.005 (C34 2.10 Bis), using the latest FIX at authorization (or at settlement for two-step charges). Non-USD currencies convert to USD first. Store original amount, currency and FX rate.
+- **Additional cards:** shared account and credit line; the titular is liable (additional holders are not); per-card amount caps; one statement with per-card sections for movements and plans.
+- **Deferred-installment fees:** "meses con comisión" (one-time fee + IVA at acceptance; BBVA 5.5% / 7.0% for 3 / 6 months). Nu's 19–44% figures are unverified.
+- **Disputes (aclaraciones):** 90 days to file; issuer answers in 45 days (180 for foreign operations); disputed amount withheld from required payments while open; if lost, only ordinary interest is owed.
+- **Card cancellation:** no fee; pro-rata annual fee refund unless 30 or fewer days remain (C22/2010 §8.1); balance and MSI plans keep their schedule (inference).
+- **Credit limit history:** store dated limit versions; the minimum payment uses the limit in force at the cut (inference).
+- **Over-limit:** over-limit fees are banned (LTOSF 18 Bis 8). Savy's over-limit block on transfers and payments is a modeling choice; interest and fees must still be allowed to exceed the limit.
+- **Saldo a favor:** model overpayments as a 0% credit balance, netted against next charges and refunded on cancellation (BBVA, Nu).
 - **Shared timezone helpers:** `income-generation` and `recurring-expenses` still have private timezone helpers; move them to `src/common/utils/timezone.util.ts`.
 - **Tests:**
   - CANCELLED-plan boundaries in `financed-principal.util`.
@@ -70,7 +124,7 @@ All migrations are applied to the Supabase database. The backfill was run with `
 
 - Statements whose due dates were stored before the timezone change end at 23:59:59.999Z. For those, a payment between 18:00 and midnight Mexico City time on the due date still counts as late.
 - Imported statements: interest on the first statement after the import is estimated (`isEstimated`), because the daily balances before registration are unknown.
-- Cash-advance interest is not reduced by repayments made within the same period.
+- Cash-advance interest is not reduced by repayments made within the same period. BBVA does reduce it (interest accrues on the daily unpaid cash balance), so this is a real fidelity gap, not just a simplification.
 - Statements generated by the catch-up cap: skipped periods are never generated, so fees and interest for those periods are lost.
 - Fees use the card's current settings when a catch-up period is generated.
 
@@ -114,8 +168,11 @@ bun run backfill:card-statements -- --apply       # persist
 
 ## 5. References
 
-- Banxico Circular 34/2010 (credit card rules), 13/2011 (minimum payment), 22/2010 (fees), 22/2008 (payment crediting), 21/2009 (CAT).
-- CONDUSEF standardized credit card statement agreement (DOF 2022-12-29).
-- Ley para la Transparencia y Ordenamiento de los Servicios Financieros, art. 18 Bis.
+- Banxico Circular 34/2010 (credit card rules), 13/2011 (minimum payment, non-bank issuers), 22/2010 (fees), 21/2009 (CAT).
+- Banxico Circular 22/2008 (payment crediting): cash same day; SPEI and same-bank transfers same business day; other-bank cheques next business day before 16:00, otherwise the second; direct debit on the agreed or due date.
+- CONDUSEF standardized credit card statement agreement (DOF 2022-12-29, mandatory since 2024-10-17).
+- Ley para la Transparencia y Ordenamiento de los Servicios Financieros, art. 18 Bis and 23.
 - Ley del IVA, art. 15-X-b and 18-A.
-- Research notes: Engram topics `research/mexico-credit-cards` and `discovery/credit-card-gap-analysis`.
+- Ley para Regular las Sociedades de Información Crediticia (LRSIC): bureau records kept 72 months.
+- Research report: `docs/reports/Funcionamiento tarjetas de crédito México.md` (notes in `docs/research_notes/Funcionamiento tarjetas de crédito México/`).
+- Engram topic: `research/mexico-credit-cards`.
