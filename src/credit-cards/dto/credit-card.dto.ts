@@ -74,7 +74,7 @@ export class ImportedInstallmentPlanDto {
 	@ApiPropertyOptional({
 		example: 1000,
 		description:
-			"Monthly installment. Defaults to originalAmount / totalMonths (MSI) or the same MSCI formula used for purchases",
+			"Monthly installment without IVA, as on the statement. Defaults to originalAmount / totalMonths (MSI) or the French fixed payment used for MSCI purchases (annual rate / 12)",
 	})
 	@IsOptional()
 	@Type(() => Number)
@@ -83,8 +83,9 @@ export class ImportedInstallmentPlanDto {
 	monthlyAmount?: number;
 
 	@ApiPropertyOptional({
-		example: 0.12,
-		description: "MSCI only, required for MSCI: promotional interest rate (0.12 = 12%)",
+		example: 0.24,
+		description:
+			"MSCI only, required for MSCI: ANNUAL interest rate as a decimal (0.24 = 24% annual; monthly rate = annual / 12). 16% IVA on each period's interest is billed on top of the installment",
 	})
 	@ValidateIf((o: ImportedInstallmentPlanDto) => o.type === "MSCI" || o.interestRate !== undefined)
 	@Type(() => Number)

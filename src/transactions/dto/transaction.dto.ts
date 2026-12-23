@@ -135,12 +135,17 @@ export class CreateTransactionDto {
 	msiType?: InstallmentPlanType;
 
 	@ApiPropertyOptional({
-		example: 0.12,
-		description: "Promotional interest rate for MSCI plans (e.g. 0.12 = 12%)",
+		example: 0.24,
+		description:
+			"ANNUAL interest rate of an MSCI plan as a decimal (0.24 = 24% annual; monthly rate = annual / 12). " +
+			"Required and greater than 0 for MSCI; ignored for MSI. The plan is amortized with the French " +
+			"method and 16% IVA on each period's interest is billed on top of the fixed installment",
 	})
 	@IsOptional()
 	@Type(() => Number)
 	@IsNumber()
+	@Min(0)
+	@Max(9.9999)
 	msiRate?: number;
 
 	@ApiPropertyOptional({

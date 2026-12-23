@@ -1,5 +1,10 @@
-import type { InstallmentPlanStatus } from "../generated/prisma/client";
+import type {
+	InstallmentAmortization,
+	InstallmentPlanStatus,
+	InstallmentPlanType,
+} from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
+import { planRemainingPrincipal } from "./installment-billing.util";
 
 type Decimal = Prisma.Decimal;
 const Decimal = Prisma.Decimal;
@@ -10,6 +15,11 @@ export interface FinancedPlan {
 	currentMonth: number;
 	updatedAt: Date;
 	transaction: { amount: Decimal; date: Date };
+	/** FRENCH MSCI plans need type, amortization, interestRate and monthlyAmount; others are linear. */
+	type?: InstallmentPlanType;
+	amortization?: InstallmentAmortization;
+	interestRate?: Decimal | null;
+	monthlyAmount?: Decimal;
 }
 
 export interface FinancedPrincipal {
@@ -19,11 +29,23 @@ export interface FinancedPrincipal {
 	movements: Array<{ date: Date; delta: Decimal }>;
 }
 
-/** Principal not billed yet: purchase × (totalMonths - currentMonth) / totalMonths. */
+/**
+ * Principal not billed yet after currentMonth installments: the French schedule
+ * balance for FRENCH MSCI plans, purchase × (totalMonths - currentMonth) / totalMonths
+ * for MSI and LEGACY_FLAT MSCI.
+ */
 export function remainingPrincipal(plan: Omit<FinancedPlan, "status" | "updatedAt">): Decimal {
-	return new Decimal(plan.transaction.amount)
-		.mul(plan.totalMonths - plan.currentMonth)
-		.div(plan.totalMonths);
+	return planRemainingPrincipal(
+		{
+			type: plan.type ?? "MSI",
+			amortization: plan.amortization,
+			interestRate: plan.interestRate,
+			monthlyAmount: plan.monthlyAmount,
+			purchaseAmount: plan.transaction.amount,
+			totalMonths: plan.totalMonths,
+		},
+		plan.currentMonth,
+	);
 }
 
 /**

@@ -14,7 +14,7 @@ import {
 	zonedInstant,
 } from "../common/utils/timezone.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
-import type { InstallmentPlanType } from "../generated/prisma/client";
+import type { InstallmentAmortization, InstallmentPlanType } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import type { CardMovement } from "./card-debt-delta.util";
@@ -26,7 +26,12 @@ import {
 } from "./card-debt-delta.util";
 import type { FinancedPlan } from "./financed-principal.util";
 import { financedPrincipalForPeriod, remainingPrincipal } from "./financed-principal.util";
-import { formatInstallmentDescription, splitInstallment } from "./installment-billing.util";
+import type { InstallmentChargeInput } from "./installment-billing.util";
+import {
+	formatInstallmentDescription,
+	installmentCharge,
+	isFrenchMsci,
+} from "./installment-billing.util";
 
 type Decimal = Prisma.Decimal;
 const Decimal = Prisma.Decimal;
@@ -79,8 +84,29 @@ export interface Period {
 	periodEnd: Date;
 }
 
-/** Installment plan as it stood at the cut (ACTIVE plans are the ones billed there). */
-export type PeriodPlan = FinancedPlan & { type: InstallmentPlanType; monthlyAmount: Decimal };
+/**
+ * Installment plan as it stood at the cut (ACTIVE plans are the ones billed there).
+ * amortization/interestRate come from the plan row; absent amortization bills as
+ * LEGACY_FLAT.
+ */
+export type PeriodPlan = FinancedPlan & {
+	type: InstallmentPlanType;
+	monthlyAmount: Decimal;
+	amortization?: InstallmentAmortization;
+	interestRate?: Decimal | null;
+};
+
+/** Charge input of a plan (see installmentCharge). */
+function chargeInput(plan: PeriodPlan): InstallmentChargeInput {
+	return {
+		type: plan.type,
+		amortization: plan.amortization,
+		interestRate: plan.interestRate,
+		monthlyAmount: plan.monthlyAmount,
+		purchaseAmount: plan.transaction.amount,
+		totalMonths: plan.totalMonths,
+	};
+}
 
 /** Data a period's figures are computed from, as seen right before its cut is posted. */
 export interface PeriodInputs {
@@ -393,16 +419,19 @@ export class StatementGenerationService {
 					.total.toDecimalPlaces(2)
 			: this.cashAdvanceInterest(card, periodTransactions, days, startingBalance);
 
-		const planInputs = activePlans.map((p) => ({
+		// Installment billed at this cut per active plan (currentMonth is read before billing)
+		const charges = activePlans.map((p) => installmentCharge(chargeInput(p), p.currentMonth + 1));
+		const planInputs = activePlans.map((p, i) => ({
 			type: p.type,
 			// Remaining principal; monthlyAmount would wrongly include MSCI interest
 			remainingBalance: remainingPrincipal(p),
-			currentMensualidad: p.monthlyAmount,
+			// Mensualidad billed at this cut plus the IVA on its interest (FRENCH MSCI)
+			currentMensualidad: charges[i].amount.add(charges[i].iva),
 			status: p.status,
 		}));
 
 		// PNGI = revolving principal + interest + mensualidades, floored at 0. The MSCI
-		// interest share is already inside currentMensualidad.
+		// interest share (and its IVA) is already inside currentMensualidad.
 		const noInterestPayment = this.calculationService
 			.calculatePngi({
 				totalSaldoDeudor: statementBalance,
@@ -420,19 +449,9 @@ export class StatementGenerationService {
 		});
 
 		// Cut-time charges are part of this statement's balance: period interest (posted
-		// below as INTEREST_CHARGE) and the MSCI interest share billed in billInstallment.
-		const msciInterest = activePlans.reduce(
-			(sum, p) =>
-				sum.add(
-					splitInstallment({
-						type: p.type,
-						monthlyAmount: p.monthlyAmount,
-						purchaseAmount: p.transaction.amount,
-						totalMonths: p.totalMonths,
-					}).interest,
-				),
-			new Decimal(0),
-		);
+		// below as INTEREST_CHARGE) and the MSCI interest share (+ IVA for FRENCH plans)
+		// billed in billInstallment.
+		const msciInterest = charges.reduce((sum, c) => sum.add(c.interest).add(c.iva), new Decimal(0));
 
 		const paymentDueDate = this.calculationService.calculatePaymentDueDate(
 			period.periodEnd,
@@ -633,7 +652,9 @@ export class StatementGenerationService {
 	 *
 	 * Balance effect: MSI rows are informational (the full purchase already hit
 	 * account.balance). For MSCI, the interest component of the mensualidad is new
-	 * debt and is added to account.balance here.
+	 * debt and is added to account.balance here; FRENCH plans also add the 16% IVA on
+	 * that interest, billed on top of the mensualidad and stored on the row
+	 * (installmentInterest / installmentIva) together with the interest.
 	 *
 	 * Frozen balance choice: like INTEREST_CHARGE, this interest is part of this
 	 * statement's `balance` (added in generatePeriod), but NOT of the principal used
@@ -645,21 +666,19 @@ export class StatementGenerationService {
 		accountId: string,
 		statementId: string,
 		cutDate: Date,
-		plan: {
-			id: string;
-			type: "MSI" | "MSCI";
-			totalMonths: number;
-			currentMonth: number;
-			monthlyAmount: Decimal;
-			transaction: { amount: Decimal; description: string | null };
-		},
+		plan: PeriodPlan & { id: string; transaction: { description: string | null } },
 	): Promise<void> {
 		const installmentNumber = plan.currentMonth + 1;
+		const charge = installmentCharge(chargeInput(plan), installmentNumber);
+		const french = isFrenchMsci(plan);
 		await tx.transaction.create({
 			data: {
 				accountId,
 				type: "INSTALLMENT",
-				amount: plan.monthlyAmount,
+				// Without IVA, so category spending (budgets) only counts the mensualidad
+				amount: charge.amount,
+				installmentInterest: french ? charge.interest : null,
+				installmentIva: french ? charge.iva : null,
 				description: formatInstallmentDescription(
 					plan.transaction.description,
 					installmentNumber,
@@ -673,16 +692,11 @@ export class StatementGenerationService {
 			},
 		});
 
-		const { interest } = splitInstallment({
-			type: plan.type,
-			monthlyAmount: plan.monthlyAmount,
-			purchaseAmount: plan.transaction.amount,
-			totalMonths: plan.totalMonths,
-		});
-		if (interest.gt(0)) {
+		const newDebt = charge.interest.add(charge.iva);
+		if (newDebt.gt(0)) {
 			await tx.account.update({
 				where: { id: accountId },
-				data: { balance: { increment: interest.toNumber() } },
+				data: { balance: { increment: newDebt.toNumber() } },
 			});
 		}
 	}

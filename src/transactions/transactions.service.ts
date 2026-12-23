@@ -777,7 +777,9 @@ export class TransactionsService {
 	 * and msiType are provided.
 	 *
 	 * MSI: monthlyAmount = amount / msiMonths, interestRate = null
-	 * MSCI: monthlyAmount via calculateMsciMonthlyAmount, interestRate = msiRate
+	 * MSCI: FRENCH amortization; monthlyAmount = French fixed payment via
+	 * calculateMsciMonthlyAmount, interestRate = msiRate (annual, required and > 0).
+	 * The IVA of each period's interest is billed on top at each cut.
 	 *
 	 * The full purchase amount still hits account.balance (credit consumed
 	 * immediately) — this is the existing EXPENSE behavior, not changed here.
@@ -796,7 +798,12 @@ export class TransactionsService {
 		let interestRate: Prisma.Decimal | null;
 
 		if (dto.msiType === "MSCI") {
-			const rate = new Prisma.Decimal(dto.msiRate ?? 0);
+			if (dto.msiRate === undefined || dto.msiRate === null || dto.msiRate <= 0) {
+				throw new BadRequestException(
+					"msiRate is required for MSCI plans and must be an annual rate greater than 0 (0.24 = 24% annual)",
+				);
+			}
+			const rate = new Prisma.Decimal(dto.msiRate);
 			monthlyAmount = this.calculationService.calculateMsciMonthlyAmount(
 				principal,
 				rate,
@@ -816,6 +823,7 @@ export class TransactionsService {
 				currentMonth: 0,
 				monthlyAmount: monthlyAmount.toDecimalPlaces(2),
 				interestRate: interestRate ? interestRate.toDecimalPlaces(4) : null,
+				amortization: "FRENCH",
 				status: "ACTIVE",
 			},
 		});

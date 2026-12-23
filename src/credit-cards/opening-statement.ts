@@ -263,6 +263,7 @@ export async function importOpeningStatement(
 				importedMonths: plan.billedMonths,
 				monthlyAmount: plan.monthlyAmount,
 				interestRate: plan.interestRate,
+				amortization: "FRENCH",
 				status: "ACTIVE",
 			},
 		});
@@ -325,22 +326,29 @@ function preparePlans(
 		const amount = new Decimal(plan.originalAmount);
 		const date = zonedInstant(day, timeZone, 12);
 		const rate = plan.type === "MSCI" ? new Decimal(plan.interestRate ?? 0) : null;
-		const monthly =
+		const monthly = (
 			plan.monthlyAmount !== undefined
 				? new Decimal(plan.monthlyAmount)
 				: rate
 					? calculation.calculateMsciMonthlyAmount(amount, rate, plan.totalMonths)
-					: amount.div(plan.totalMonths);
+					: amount.div(plan.totalMonths)
+		).toDecimalPlaces(2);
+		const interestRate = rate?.toDecimalPlaces(4) ?? null;
 		return {
 			description: plan.description,
 			type: plan.type,
 			amount,
 			totalMonths: plan.totalMonths,
 			billedMonths: plan.billedMonths,
-			monthlyAmount: monthly.toDecimalPlaces(2),
-			interestRate: rate?.toDecimalPlaces(4) ?? null,
+			monthlyAmount: monthly,
+			interestRate,
 			date,
+			// MSCI: French schedule balance after the bank's billed installments
 			remaining: remainingPrincipal({
+				type: plan.type,
+				amortization: "FRENCH",
+				interestRate,
+				monthlyAmount: monthly,
 				totalMonths: plan.totalMonths,
 				currentMonth: plan.billedMonths,
 				transaction: { amount, date },

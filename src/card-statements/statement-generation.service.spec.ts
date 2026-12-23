@@ -517,7 +517,7 @@ describe("StatementGenerationService", () => {
 			};
 		}
 
-		async function runWithPlans(plans: unknown[]) {
+		async function runWithPlans(plans: unknown[], balance = 3000) {
 			prisma.creditCard.findMany.mockResolvedValue([card]);
 			const tx = createMockTx();
 			tx.cardStatement = {
@@ -535,7 +535,7 @@ describe("StatementGenerationService", () => {
 				update: jest.fn().mockResolvedValue({}),
 			};
 			tx.account = {
-				findFirst: jest.fn().mockResolvedValue({ id: "acc-1", balance: new Decimal(3000) }),
+				findFirst: jest.fn().mockResolvedValue({ id: "acc-1", balance: new Decimal(balance) }),
 				update: jest.fn().mockResolvedValue({}),
 			};
 			prisma.$transaction.mockImplementation(async (cb: (tx: unknown) => Promise<unknown>) =>
@@ -567,15 +567,18 @@ describe("StatementGenerationService", () => {
 				categoryId: null,
 				installmentPlanId: "plan-1",
 				installmentNumber: 2,
+				installmentInterest: null,
+				installmentIva: null,
 			});
 			// MSI installments are informational: no balance movement
 			expect(tx.account.update).not.toHaveBeenCalled();
 		});
 
-		it("increments the balance by the MSCI interest component only", async () => {
+		it("LEGACY_FLAT MSCI: increments the balance by the flat interest component only", async () => {
 			const tx = await runWithPlans([
 				planFixture({
 					type: "MSCI",
+					amortization: "LEGACY_FLAT",
 					totalMonths: 12,
 					currentMonth: 0,
 					monthlyAmount: new Decimal(560),
@@ -591,10 +594,85 @@ describe("StatementGenerationService", () => {
 
 			const { data } = tx.transaction.create.mock.calls[0][0];
 			expect(data.description).toBe("Installment purchase (1/12)");
+			// Legacy rows keep the stored mensualidad and no separate IVA
+			expect(data.amount.toFixed(2)).toBe("560.00");
+			expect(data.installmentInterest).toBeNull();
+			expect(data.installmentIva).toBeNull();
 			expect(tx.account.update).toHaveBeenCalledWith({
 				where: { id: "acc-1" },
 				data: { balance: { increment: 60 } },
 			});
+		});
+
+		// 12,000 at 24% annual over 6 months: fixed payment 2,142.31
+		function frenchPlan(overrides: Record<string, unknown> = {}) {
+			return planFixture({
+				type: "MSCI",
+				amortization: "FRENCH",
+				totalMonths: 6,
+				currentMonth: 0,
+				monthlyAmount: new Decimal("2142.31"),
+				interestRate: new Decimal("0.24"),
+				transaction: {
+					id: "tx-purchase",
+					amount: new Decimal(12000),
+					description: "TV",
+					date: new Date(2026, 8, 20),
+				},
+				...overrides,
+			});
+		}
+
+		it("FRENCH MSCI: bills interest on the balance with IVA on top and stores both", async () => {
+			const tx = await runWithPlans([frenchPlan()], 12000);
+
+			const { data } = tx.transaction.create.mock.calls[0][0];
+			expect(data.description).toBe("TV (1/6)");
+			expect(data.amount.toFixed(2)).toBe("2142.31");
+			expect(data.installmentInterest.toFixed(2)).toBe("240.00");
+			expect(data.installmentIva.toFixed(2)).toBe("38.40");
+			// interest + IVA are new debt
+			expect(tx.account.update).toHaveBeenCalledWith({
+				where: { id: "acc-1" },
+				data: { balance: { increment: 278.4 } },
+			});
+			const statement = tx.cardStatement.create.mock.calls[0][0].data;
+			// 12,000 principal + 240.00 interest + 38.40 IVA
+			expect(statement.balance.toFixed(2)).toBe("12278.40");
+			// PNGI bills the mensualidad 2,142.31 + IVA 38.40; the whole 12,000 is financed
+			const [plan] = calcService.calculatePngi.mock.calls[0][0].installmentPlans;
+			expect(plan.currentMensualidad.toFixed(2)).toBe("2180.71");
+			expect(plan.remainingBalance.toFixed(2)).toBe("12000.00");
+		});
+
+		it("FRENCH MSCI: the last installment closes the plan (6/6 due 2,149.03)", async () => {
+			const tx = await runWithPlans([frenchPlan({ currentMonth: 5 })], 2100.3);
+
+			const { data } = tx.transaction.create.mock.calls[0][0];
+			expect(data.installmentNumber).toBe(6);
+			expect(data.amount.toFixed(2)).toBe("2142.31");
+			expect(data.installmentInterest.toFixed(2)).toBe("42.01");
+			expect(data.installmentIva.toFixed(2)).toBe("6.72");
+			const [plan] = calcService.calculatePngi.mock.calls[0][0].installmentPlans;
+			expect(plan.currentMensualidad.toFixed(2)).toBe("2149.03");
+			expect(plan.remainingBalance.toFixed(2)).toBe("2100.30");
+			expect(tx.installmentPlan.update).toHaveBeenCalledWith({
+				where: { id: "plan-1" },
+				data: { currentMonth: 6, status: "COMPLETED" },
+			});
+		});
+
+		it("FRENCH MSCI imported plan: continues the schedule after the imported installments", async () => {
+			const tx = await runWithPlans([frenchPlan({ currentMonth: 2, importedMonths: 2 })], 8157.33);
+
+			const { data } = tx.transaction.create.mock.calls[0][0];
+			expect(data.installmentNumber).toBe(3);
+			// Opening balance of 3/6 is 8,157.33 → interest 163.15, IVA 26.10
+			expect(data.installmentInterest.toFixed(2)).toBe("163.15");
+			expect(data.installmentIva.toFixed(2)).toBe("26.10");
+			const [plan] = calcService.calculatePngi.mock.calls[0][0].installmentPlans;
+			expect(plan.currentMensualidad.toFixed(2)).toBe("2168.41");
+			expect(plan.remainingBalance.toFixed(2)).toBe("8157.33");
 		});
 
 		it("excludes INSTALLMENT rows from every period query", async () => {

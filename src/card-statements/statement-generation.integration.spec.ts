@@ -43,6 +43,8 @@ interface FakeTransaction {
 	description?: string | null;
 	installmentPlanId?: string | null;
 	installmentNumber?: number | null;
+	installmentInterest?: Decimal | null;
+	installmentIva?: Decimal | null;
 }
 
 interface FakeStatement {
@@ -69,6 +71,8 @@ interface FakePlan {
 	currentMonth: number;
 	monthlyAmount: Decimal;
 	interestRate: Decimal | null;
+	/** Absent = LEGACY_FLAT billing (plans created before the French method). */
+	amortization?: "FRENCH" | "LEGACY_FLAT";
 	status: "ACTIVE" | "COMPLETED" | "CANCELLED" | "PAID_OFF";
 	updatedAt: Date;
 }
@@ -195,7 +199,10 @@ class FakeStore {
 
 	addPlan(
 		transactionId: string,
-		plan: Pick<FakePlan, "type" | "totalMonths" | "monthlyAmount" | "interestRate">,
+		plan: Pick<
+			FakePlan,
+			"type" | "totalMonths" | "monthlyAmount" | "interestRate" | "amortization"
+		>,
 	): FakePlan {
 		const p: FakePlan = {
 			id: this.nextId("plan"),
@@ -578,11 +585,12 @@ describe("Statement generation lifecycle (integration)", () => {
 		expect(s.interestAmount.toFixed(2)).toBe("0.00");
 	});
 
-	it("excludes MSCI plan principal from PNGI but includes the monthly payment", async () => {
+	it("LEGACY_FLAT MSCI: excludes plan principal from PNGI but includes the monthly payment", async () => {
 		const store = new FakeStore(new Decimal(0));
 		const purchase = store.addExpense(6000, new Date(2026, 9, 5)); // Oct 5
 		store.addPlan(purchase.id, {
 			type: "MSCI",
+			amortization: "LEGACY_FLAT",
 			totalMonths: 12,
 			monthlyAmount: new Decimal(560), // 6000/12 + 6000 × 0.12 / 12
 			interestRate: new Decimal("0.12"),
@@ -897,11 +905,12 @@ describe("Installment transactions billed at each cut (integration)", () => {
 		expect(installmentRows(store)).toHaveLength(0);
 	});
 
-	it("adds the MSCI interest component to the debt at each cut and keeps PNGI at the mensualidad", async () => {
+	it("LEGACY_FLAT MSCI: adds the flat interest to the debt at each cut, PNGI = mensualidad", async () => {
 		const store = new FakeStore(new Decimal(0));
 		const purchase = store.addExpense(6000, new Date(2026, 9, 5), null, "Phone");
 		store.addPlan(purchase.id, {
 			type: "MSCI",
+			amortization: "LEGACY_FLAT",
 			totalMonths: 12,
 			monthlyAmount: new Decimal(560), // 500 principal + 60 interest
 			interestRate: new Decimal("0.12"),
@@ -931,6 +940,45 @@ describe("Installment transactions billed at each cut (integration)", () => {
 		expect(s2.interestAmount.toFixed(2)).toBe("0.00");
 		expect(store.accountBalance.toFixed(2)).toBe("5560.00");
 		expect(installmentRows(store).map((r) => r.installmentNumber)).toEqual([1, 2]);
+	});
+
+	it("FRENCH MSCI: bills declining interest + IVA on top and PNGI = mensualidad + IVA", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		store.addPlan(purchase.id, {
+			type: "MSCI",
+			amortization: "FRENCH",
+			totalMonths: 6,
+			monthlyAmount: new Decimal("2142.31"), // 12,000 at 24% annual, French
+			interestRate: new Decimal("0.24"),
+		});
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+		const s1 = latest(store);
+		// 240.00 interest (2% of 12,000) + 38.40 IVA are new debt
+		expect(store.accountBalance.toFixed(2)).toBe("12278.40");
+		expect(s1.balance.toFixed(2)).toBe("12278.40");
+		// PNGI = 12,000 − 12,000 financed + 2,142.31 + 38.40
+		expect(s1.noInterestPayment.toFixed(2)).toBe("2180.71");
+		const [row1] = installmentRows(store);
+		expect(row1.amount.toFixed(2)).toBe("2142.31");
+		expect(row1.installmentInterest?.toFixed(2)).toBe("240.00");
+		expect(row1.installmentIva?.toFixed(2)).toBe("38.40");
+
+		store.addPayment(2180.71, new Date(2026, 9, 20));
+		s1.paidAmount = new Decimal("2180.71");
+
+		await generateAt(service, new Date(2026, 10, 16));
+		const s2 = latest(store);
+		// 12,278.40 − 2,180.71 = 10,097.69 (the French balance) + 201.95 + 32.31 IVA
+		expect(s2.balance.toFixed(2)).toBe("10331.95");
+		// Revolving 0: PNGI = 2,142.31 + 32.31; no ordinary interest (PNGI covered)
+		expect(s2.noInterestPayment.toFixed(2)).toBe("2174.62");
+		expect(s2.interestAmount.toFixed(2)).toBe("0.00");
+		const row2 = installmentRows(store)[1];
+		expect(row2.installmentInterest?.toFixed(2)).toBe("201.95");
+		expect(row2.installmentIva?.toFixed(2)).toBe("32.31");
 	});
 });
 

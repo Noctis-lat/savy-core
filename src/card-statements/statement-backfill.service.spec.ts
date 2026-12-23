@@ -869,10 +869,11 @@ describe("Opening statement import (integration)", () => {
 		expect(linkedNet(imported.id)).toBe("16000.00");
 		const linked = db.tables.transaction.filter((t) => t.statementId === imported.id);
 		expect(linked.map((t) => [t.type, Number(t.amount), t.description])).toEqual([
-			["EXPENSE", 3000, "Balance at last cut"], // 16,000 − 9,000 − 4,000 pending
+			// 16,000 − 9,000 MSI pending − 4,039.67 MSCI pending (French balance after 2 of 6)
+			["EXPENSE", 2960.33, "Balance at last cut"],
 			["EXPENSE", 12000, "Laptop"],
 			["EXPENSE", 6000, "Phone"],
-			["INCOME", 5000, "Installments billed before card import"], // 3,000 + 2,000
+			["INCOME", 4960.33, "Installments billed before card import"], // 3,000 + 1,960.33
 		]);
 		expect(
 			db.tables.installmentPlan.map((p) => [
@@ -880,10 +881,12 @@ describe("Opening statement import (integration)", () => {
 				p.importedMonths,
 				Number(p.monthlyAmount),
 				p.interestRate === null ? null : Number(p.interestRate),
+				p.amortization,
 			]),
 		).toEqual([
-			[3, 3, 1000, null],
-			[2, 2, 1120, 0.12], // same MSCI formula as purchases: 1,000 + 6,000 × 12% / 6
+			[3, 3, 1000, null, "FRENCH"],
+			// same French payment as purchases: 6,000 at 12% annual (1% monthly) over 6
+			[2, 2, 1035.29, 0.12, "FRENCH"],
 		]);
 	});
 
