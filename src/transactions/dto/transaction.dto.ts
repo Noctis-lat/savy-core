@@ -143,7 +143,7 @@ export class CreateTransactionDto {
 	})
 	@IsOptional()
 	@Type(() => Number)
-	@IsNumber()
+	@IsNumber({ maxDecimalPlaces: 4 })
 	@Min(0)
 	@Max(9.9999)
 	msiRate?: number;
