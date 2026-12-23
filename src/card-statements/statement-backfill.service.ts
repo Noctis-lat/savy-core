@@ -355,7 +355,9 @@ export class StatementBackfillService {
 	/**
 	 * Plans as generation saw them at this cut. currentMonth is the number of
 	 * installments billed before the cut: importedMonths plus the INSTALLMENT rows
-	 * dated before it (billing is the only thing that advances it).
+	 * dated before it (billing is the only thing that advances it), or totalMonths
+	 * once the final row (numbered totalMonths, e.g. an early payoff) was billed.
+	 * payoffRequestedAt is kept, so the cut that billed a payoff recomputes it as one.
 	 * - Billed here: ACTIVE at the cut.
 	 * - Created after this statement: generation never saw it, excluded.
 	 * - Currently PAID_OFF/CANCELLED: kept with that status and updatedAt.
@@ -376,12 +378,16 @@ export class StatementBackfillService {
 			billedFromCut.filter((r) => r.statementId === statement.id).map((r) => r.installmentPlanId),
 		);
 		const billedBefore = new Map<string, number>();
+		// Highest installment number billed before the cut, to spot the final row
+		const lastNumberBefore = new Map<string, number>();
 		const earlierRows = await tx.transaction.findMany({
 			where: { accountId, type: "INSTALLMENT", date: { lt: statement.periodEnd } },
-			select: { installmentPlanId: true },
+			select: { installmentPlanId: true, installmentNumber: true },
 		});
-		for (const { installmentPlanId: id } of earlierRows) {
-			if (id) billedBefore.set(id, (billedBefore.get(id) ?? 0) + 1);
+		for (const { installmentPlanId: id, installmentNumber } of earlierRows) {
+			if (!id) continue;
+			billedBefore.set(id, (billedBefore.get(id) ?? 0) + 1);
+			lastNumberBefore.set(id, Math.max(lastNumberBefore.get(id) ?? 0, installmentNumber ?? 0));
 		}
 		const plans = await tx.installmentPlan.findMany({
 			where: { transaction: { accountId, date: { lte: statement.periodEnd } } },
@@ -389,7 +395,10 @@ export class StatementBackfillService {
 		});
 		return plans.flatMap((plan): PeriodPlan[] => {
 			// Imported plans start with the installments the bank billed before registration
-			const billed = plan.importedMonths + (billedBefore.get(plan.id) ?? 0);
+			const billed =
+				(lastNumberBefore.get(plan.id) ?? 0) >= plan.totalMonths
+					? plan.totalMonths
+					: plan.importedMonths + (billedBefore.get(plan.id) ?? 0);
 			const asOfCut = { ...plan, currentMonth: billed };
 			if (billedHere.has(plan.id)) return [{ ...asOfCut, status: "ACTIVE" }];
 			if (plan.createdAt > statement.createdAt) return [];

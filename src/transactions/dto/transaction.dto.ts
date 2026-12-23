@@ -277,7 +277,7 @@ export class TransactionResponseDto {
 		nullable: true,
 		type: Number,
 		description:
-			"Interest share of the mensualidad (INSTALLMENT rows of MSCI plans with French amortization; null otherwise)",
+			"Interest share of the mensualidad (INSTALLMENT rows of MSCI plans with French amortization; 0 on the final row of an early payoff, which bills principal only; null otherwise)",
 	})
 	installmentInterest?: number | null;
 

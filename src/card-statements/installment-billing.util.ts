@@ -123,14 +123,50 @@ export function planRemainingPrincipal(
 		.div(plan.totalMonths);
 }
 
-/** Builds the statement label of an installment row, e.g. "Laptop (2/12)". */
+/**
+ * Final charge of an early payoff after `billedMonths` installments: the whole
+ * remaining principal (planRemainingPrincipal), with no interest and no IVA.
+ *
+ * Assumption: unaccrued MSCI interest (future installments) and the interest of the
+ * current period are not charged; only principal is billed. Unverified whether
+ * banks charge the interest accrued since the last cut.
+ */
+export function payoffCharge(
+	plan: InstallmentChargeInput,
+	billedMonths: number,
+): InstallmentCharge {
+	const principal = planRemainingPrincipal(plan, billedMonths).toDecimalPlaces(2);
+	return { amount: principal, principal, interest: new Decimal(0), iva: new Decimal(0) };
+}
+
+/**
+ * True when an ACTIVE plan's early payoff is billed at the cut ending `periodEnd`:
+ * the request was placed on or before that cut (a later request waits for the next).
+ */
+export function isPayoffDue(
+	plan: { status: InstallmentPlanStatus; payoffRequestedAt?: Date | null },
+	periodEnd: Date,
+): boolean {
+	return (
+		plan.status === "ACTIVE" &&
+		plan.payoffRequestedAt !== null &&
+		plan.payoffRequestedAt !== undefined &&
+		plan.payoffRequestedAt.getTime() <= periodEnd.getTime()
+	);
+}
+
+/**
+ * Builds the statement label of an installment row, e.g. "Laptop (2/12)", or
+ * "Laptop (12/12, payoff)" for the final installment of an early payoff.
+ */
 export function formatInstallmentDescription(
 	purchaseDescription: string | null,
 	installmentNumber: number,
 	totalInstallments: number,
+	payoff = false,
 ): string {
 	const label = purchaseDescription ?? FALLBACK_PURCHASE_DESCRIPTION;
-	return `${label} (${installmentNumber}/${totalInstallments})`;
+	return `${label} (${installmentNumber}/${totalInstallments}${payoff ? ", payoff" : ""})`;
 }
 
 /** Installment plan shape needed to describe one installment in a statement. */
@@ -153,8 +189,12 @@ export interface InstallmentPlanForDetail {
 		/** Imported plans: the imported statement, which billed the last imported installment. */
 		statement?: { isPaid: boolean } | null;
 	};
-	/** Every installment row generated so far, with the paid flag of its statement. */
-	installments: Array<{ statement: { isPaid: boolean } | null }>;
+	/**
+	 * Every installment row generated so far, with the paid flag of its statement. The
+	 * row numbered totalMonths is the final one (an early payoff row bills every
+	 * installment left).
+	 */
+	installments: Array<{ statement: { isPaid: boolean } | null; installmentNumber?: number | null }>;
 }
 
 export interface InstallmentDetail {
@@ -194,8 +234,10 @@ export interface InstallmentRowAmounts {
  * present; otherwise it is recomputed from the plan (installmentCharge).
  *
  * paidInstallments counts installment rows whose statement is paid (plus imported
- * installments, see importedMonths); a PAID_OFF
- * plan counts all of its installments as paid. remainingAmount is the unpaid
+ * installments, see importedMonths); the final row (numbered totalMonths) counts
+ * every installment it closes, so an early payoff row counts all the installments
+ * left. A PAID_OFF plan without a final row (automatic payoff when the card is
+ * cleared) counts all of its installments as paid. remainingAmount is the unpaid
  * principal: the French schedule balance after the paid installments for FRENCH
  * MSCI, purchase × remainingInstallments / totalInstallments otherwise.
  */
@@ -210,10 +252,18 @@ export function buildInstallmentDetail(
 	// Imported installments count as paid, except the one on an unpaid imported statement
 	const importedPaid =
 		imported > 0 && plan.transaction.statement?.isPaid === false ? imported - 1 : imported;
+	const rows = plan.installments.length;
+	const hasFinalRow = plan.installments.some((i) => i.installmentNumber === total);
+	// Installments a row closes: 1, or every installment left for the final row
+	const covers = (i: (typeof plan.installments)[number]) =>
+		i.installmentNumber === total ? Math.max(total - imported - rows + 1, 1) : 1;
 	const paid =
-		plan.status === "PAID_OFF"
+		plan.status === "PAID_OFF" && !hasFinalRow
 			? total
-			: importedPaid + plan.installments.filter((i) => i.statement?.isPaid === true).length;
+			: importedPaid +
+				plan.installments
+					.filter((i) => i.statement?.isPaid === true)
+					.reduce((sum, i) => sum + covers(i), 0);
 	const remaining = Math.max(total - paid, 0);
 	const chargeInput: InstallmentChargeInput = {
 		type: plan.type,
@@ -236,7 +286,7 @@ export function buildInstallmentDetail(
 	return {
 		number: installmentNumber,
 		totalInstallments: total,
-		billedInstallments: imported + plan.installments.length,
+		billedInstallments: hasFinalRow ? total : imported + rows,
 		paidInstallments: paid,
 		remainingInstallments: remaining,
 		monthlyAmount: toMoney(row?.amount ?? charge.amount),
