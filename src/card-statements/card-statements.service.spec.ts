@@ -77,6 +77,30 @@ describe("CardStatementsService (findAll filters)", () => {
 			statementId: { in: ["stmt-1", "stmt-2"] },
 			type: "INSTALLMENT",
 		});
+		expect(groupBy.mock.calls[0][0]._sum).toEqual({ amount: true, installmentIva: true });
+	});
+
+	it("adds the IVA billed on top of FRENCH MSCI mensualidades", async () => {
+		const statement = {
+			id: "stmt-1",
+			minPayment: new Decimal(750),
+			noInterestPayment: new Decimal(5000),
+			paidAmount: new Decimal(0),
+			paymentDueDate: null,
+		};
+		prisma.cardStatement.findMany.mockResolvedValue([statement]);
+		const groupBy = jest.fn().mockResolvedValue([
+			{
+				statementId: "stmt-1",
+				_sum: { amount: new Decimal("2142.31"), installmentIva: new Decimal("38.40") },
+			},
+		]);
+		Object.assign(prisma, { transaction: { groupBy } });
+
+		const [result] = await service.findAllByProfile("p1");
+
+		// 750 + 2,142.31 mensualidad + 38.40 IVA
+		expect(result.minPaymentWithInstallments).toBe(2930.71);
 	});
 });
 
@@ -200,6 +224,50 @@ describe("CardStatementsService.findTransactions", () => {
 		});
 		expect(result[2].installment).toBeNull();
 		expect(result[3].installment).toBeNull();
+	});
+
+	it("exposes the interest and IVA stored on FRENCH MSCI rows", async () => {
+		prisma.cardStatement.findFirst.mockResolvedValue({ id: "stmt-3" });
+		prisma.transaction.findMany.mockResolvedValue([
+			{
+				id: "tx-i-fridge",
+				type: "INSTALLMENT",
+				date: new Date(2026, 9, 15),
+				amount: new Decimal("2142.31"),
+				installmentInterest: new Decimal("240.00"),
+				installmentIva: new Decimal("38.40"),
+				installmentPlanId: "plan-fridge",
+				installmentNumber: 1,
+			},
+		]);
+		prisma.installmentPlan.findMany.mockResolvedValue([
+			{
+				id: "plan-fridge",
+				type: "MSCI",
+				amortization: "FRENCH",
+				interestRate: new Decimal("0.24"),
+				status: "ACTIVE",
+				totalMonths: 6,
+				monthlyAmount: new Decimal("2142.31"),
+				transaction: {
+					id: "tx-fridge",
+					description: "Fridge",
+					amount: new Decimal(12000),
+					date: new Date(2026, 9, 1),
+				},
+				installments: [{ statement: { isPaid: false } }],
+			},
+		]);
+
+		const [row] = await service.findTransactions("stmt-3", "profile-1");
+
+		expect(row.installment).toMatchObject({
+			monthlyAmount: 2142.31,
+			principalAmount: 1902.31,
+			interestAmount: 240,
+			ivaAmount: 38.4,
+			remainingAmount: 12000,
+		});
 	});
 
 	it("scopes the statement lookup to the profile", async () => {

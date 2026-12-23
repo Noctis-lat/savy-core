@@ -139,6 +139,10 @@ export interface InstallmentPlanForDetail {
 	status: InstallmentPlanStatus;
 	totalMonths: number;
 	monthlyAmount: Decimal;
+	/** MSCI method. Absent = LEGACY_FLAT. */
+	amortization?: InstallmentAmortization;
+	/** MSCI annual rate (0.24 = 24%). */
+	interestRate?: Decimal | null;
 	/** Installments billed by the bank before the card was imported (no INSTALLMENT rows). */
 	importedMonths?: number;
 	transaction: {
@@ -162,6 +166,8 @@ export interface InstallmentDetail {
 	monthlyAmount: number;
 	principalAmount: number;
 	interestAmount: number;
+	/** IVA billed on top of the interest (FRENCH MSCI); 0 otherwise. */
+	ivaAmount: number;
 	remainingAmount: number;
 	type: InstallmentPlanType;
 	status: InstallmentPlanStatus;
@@ -173,18 +179,30 @@ export interface InstallmentDetail {
 	};
 }
 
+/** Stored split of an INSTALLMENT row (FRENCH MSCI rows; null on the others). */
+export interface InstallmentRowAmounts {
+	amount: Decimal;
+	installmentInterest?: Decimal | null;
+	installmentIva?: Decimal | null;
+}
+
 /**
  * Describes one installment row for the statement detail. Money values are
  * numbers rounded to 2 decimals.
  *
+ * The split comes from the row's stored installmentInterest/installmentIva when
+ * present; otherwise it is recomputed from the plan (installmentCharge).
+ *
  * paidInstallments counts installment rows whose statement is paid (plus imported
  * installments, see importedMonths); a PAID_OFF
  * plan counts all of its installments as paid. remainingAmount is the unpaid
- * principal: purchase × remainingInstallments / totalInstallments.
+ * principal: the French schedule balance after the paid installments for FRENCH
+ * MSCI, purchase × remainingInstallments / totalInstallments otherwise.
  */
 export function buildInstallmentDetail(
 	installmentNumber: number,
 	plan: InstallmentPlanForDetail,
+	row?: InstallmentRowAmounts,
 ): InstallmentDetail {
 	const total = plan.totalMonths;
 	const purchaseAmount = new Decimal(plan.transaction.amount);
@@ -197,12 +215,23 @@ export function buildInstallmentDetail(
 			? total
 			: importedPaid + plan.installments.filter((i) => i.statement?.isPaid === true).length;
 	const remaining = Math.max(total - paid, 0);
-	const { principal, interest } = splitInstallment({
+	const chargeInput: InstallmentChargeInput = {
 		type: plan.type,
+		amortization: plan.amortization,
+		interestRate: plan.interestRate,
 		monthlyAmount: plan.monthlyAmount,
 		purchaseAmount,
 		totalMonths: total,
-	});
+	};
+	const stored = row?.installmentInterest !== null && row?.installmentInterest !== undefined;
+	const charge = stored
+		? {
+				amount: new Decimal(row.amount),
+				principal: new Decimal(row.amount).sub(row.installmentInterest ?? 0),
+				interest: new Decimal(row.installmentInterest ?? 0),
+				iva: new Decimal(row.installmentIva ?? 0),
+			}
+		: installmentCharge(chargeInput, installmentNumber);
 
 	return {
 		number: installmentNumber,
@@ -210,10 +239,11 @@ export function buildInstallmentDetail(
 		billedInstallments: imported + plan.installments.length,
 		paidInstallments: paid,
 		remainingInstallments: remaining,
-		monthlyAmount: toMoney(plan.monthlyAmount),
-		principalAmount: toMoney(principal),
-		interestAmount: toMoney(interest),
-		remainingAmount: toMoney(purchaseAmount.mul(remaining).div(total)),
+		monthlyAmount: toMoney(row?.amount ?? charge.amount),
+		principalAmount: toMoney(charge.principal),
+		interestAmount: toMoney(charge.interest),
+		ivaAmount: toMoney(charge.iva),
+		remainingAmount: toMoney(planRemainingPrincipal(chargeInput, total - remaining)),
 		type: plan.type,
 		status: plan.status,
 		purchase: {

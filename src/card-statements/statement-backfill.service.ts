@@ -260,26 +260,29 @@ export class StatementBackfillService {
 
 		// account.balance also holds the charges posted at this cut and every later one,
 		// which generation had not posted yet: this statement's own interest (rolled back
-		// with the later movements) and the MSCI interest of each billed installment
-		// (INSTALLMENT rows never move the debt in cardDebtDelta, so subtract it here).
+		// with the later movements) and the MSCI interest (+ IVA for FRENCH plans) of each
+		// billed installment (INSTALLMENT rows never move the debt in cardDebtDelta, so
+		// subtract it here).
 		const billedFromCut = await tx.transaction.findMany({
 			where: { accountId: card.accountId, type: "INSTALLMENT", date: { gte: statement.periodEnd } },
 			include: { billedPlan: { include: { transaction: true } } },
 		});
-		const msciInterestFromCut = billedFromCut.reduce(
-			(sum, row) =>
-				row.billedPlan
-					? sum.add(
-							splitInstallment({
-								type: row.billedPlan.type,
-								monthlyAmount: row.amount,
-								purchaseAmount: row.billedPlan.transaction.amount,
-								totalMonths: row.billedPlan.totalMonths,
-							}).interest,
-						)
-					: sum,
-			new Decimal(0),
-		);
+		// FRENCH rows store the interest and IVA they added; legacy rows are re-split.
+		const msciInterestFromCut = billedFromCut.reduce((sum, row) => {
+			if (row.installmentInterest !== null && row.installmentInterest !== undefined) {
+				return sum.add(row.installmentInterest).add(row.installmentIva ?? 0);
+			}
+			return row.billedPlan
+				? sum.add(
+						splitInstallment({
+							type: row.billedPlan.type,
+							monthlyAmount: row.amount,
+							purchaseAmount: row.billedPlan.transaction.amount,
+							totalMonths: row.billedPlan.totalMonths,
+						}).interest,
+					)
+				: sum;
+		}, new Decimal(0));
 		const account = await tx.account.findFirst({
 			where: { id: card.accountId },
 			select: { balance: true },

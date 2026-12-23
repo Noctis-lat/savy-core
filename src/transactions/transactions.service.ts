@@ -856,7 +856,8 @@ export class TransactionsService {
 	 * Amounts owed come from the statement itself:
 	 * - commissions: linked EXPENSE rows with a commissionType other than INTEREST_CHARGE
 	 * - interest: statement.interestAmount (IVA included)
-	 * - mensualidades: linked INSTALLMENT rows (MSCI before MSI)
+	 * - mensualidades: linked INSTALLMENT rows (MSCI before MSI); MSCI rows add their
+	 *   installmentIva (FRENCH plans), billed on top of the row amount
 	 * - revolving principal: PNGI − the above, floored at 0 (includes carried-over debt)
 	 *
 	 * Previous payments' stored breakdowns are subtracted first. Only up to the
@@ -896,8 +897,14 @@ export class TransactionsService {
 					t.commissionType !== "INTEREST_CHARGE",
 			),
 		);
-		const msci = sum(installments.filter((t) => t.billedPlan?.type === "MSCI"));
-		const msi = sum(installments).sub(msci);
+		// MSCI bucket includes the IVA billed on top of FRENCH interest, so it is never
+		// mistaken for revolving principal
+		const msciRows = installments.filter((t) => t.billedPlan?.type === "MSCI");
+		const msci = msciRows.reduce(
+			(total, t) => total.add(t.amount).add(t.installmentIva ?? 0),
+			new Decimal(0),
+		);
+		const msi = sum(installments.filter((t) => t.billedPlan?.type !== "MSCI"));
 		const interest = new Decimal(statement.interestAmount);
 		const pngi = new Decimal(statement.noInterestPayment);
 		const revolving = Decimal.max(pngi.sub(interest).sub(commissions).sub(msci).sub(msi), 0);
