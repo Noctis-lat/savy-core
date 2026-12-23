@@ -140,7 +140,9 @@ export class CardStatementsService {
 						statement: { select: { isPaid: true } },
 					},
 				},
-				installments: { select: { statement: { select: { isPaid: true } } } },
+				installments: {
+					select: { installmentNumber: true, statement: { select: { isPaid: true } } },
+				},
 			},
 		});
 		return new Map(plans.map((p) => [p.id, p]));

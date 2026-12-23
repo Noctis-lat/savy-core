@@ -75,6 +75,7 @@ interface FakePlan {
 	amortization?: "FRENCH" | "LEGACY_FLAT";
 	status: "ACTIVE" | "COMPLETED" | "CANCELLED" | "PAID_OFF";
 	updatedAt: Date;
+	payoffRequestedAt?: Date | null;
 }
 
 interface DateFilter {
@@ -979,6 +980,189 @@ describe("Installment transactions billed at each cut (integration)", () => {
 		const row2 = installmentRows(store)[1];
 		expect(row2.installmentInterest?.toFixed(2)).toBe("201.95");
 		expect(row2.installmentIva?.toFixed(2)).toBe("32.31");
+	});
+});
+
+describe("Early payoff of a single plan billed at the next cut (integration)", () => {
+	it("MSI: bills the remaining principal once as the final installment and closes the plan", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const laptop = store.addExpense(12000, new Date(2026, 9, 5), null, "Laptop");
+		const plan = store.addPlan(laptop.id, {
+			type: "MSI",
+			totalMonths: 12,
+			monthlyAmount: new Decimal(1000),
+			interestRate: null,
+		});
+		const phone = store.addExpense(900, new Date(2026, 9, 6), null, "Phone");
+		const other = store.addPlan(phone.id, {
+			type: "MSI",
+			totalMonths: 3,
+			monthlyAmount: new Decimal(300),
+			interestRate: null,
+		});
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+		const s1 = latest(store);
+		expect(s1.noInterestPayment.toFixed(2)).toBe("1300.00");
+		store.addPayment(1300, new Date(2026, 9, 20));
+		s1.paidAmount = new Decimal(1300);
+		// The user requests the payoff of the laptop before the next cut
+		plan.payoffRequestedAt = new Date(2026, 9, 25);
+
+		await generateAt(service, new Date(2026, 10, 16));
+		const s2 = latest(store);
+
+		const s2Rows = installmentRows(store).filter((r) => r.statementId === s2.id);
+		const payoffRow = s2Rows.find((r) => r.installmentPlanId === plan.id);
+		expect(s2Rows).toHaveLength(2);
+		expect(payoffRow?.installmentNumber).toBe(12);
+		expect(payoffRow?.amount.toFixed(2)).toBe("11000.00");
+		expect(payoffRow?.installmentInterest?.toFixed(2)).toBe("0.00");
+		expect(payoffRow?.installmentIva?.toFixed(2)).toBe("0.00");
+		expect(payoffRow?.description).toBe("Laptop (12/12, payoff)");
+		// The other plan bills its regular installment
+		expect(s2Rows.find((r) => r.installmentPlanId === other.id)?.description).toBe("Phone (2/3)");
+		// Principal was already debt: the payoff row does not move the balance
+		expect(store.accountBalance.toFixed(2)).toBe("11600.00");
+		expect(s2.balance.toFixed(2)).toBe("11600.00");
+		// PNGI = 11,600 − 11,600 financed + 11,000 payoff + 300 → the payoff counted once
+		expect(s2.noInterestPayment.toFixed(2)).toBe("11300.00");
+		expect(s2.interestAmount.toFixed(2)).toBe("0.00");
+		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 12 });
+		expect(plan.payoffRequestedAt).toEqual(new Date(2026, 9, 25));
+		expect(other).toMatchObject({ status: "ACTIVE", currentMonth: 2 });
+
+		store.addPayment(11300, new Date(2026, 10, 20));
+		s2.paidAmount = new Decimal(11300);
+		await generateAt(service, new Date(2026, 11, 16));
+		const s3 = latest(store);
+
+		// Nothing more is billed for the paid-off plan
+		expect(installmentRows(store).filter((r) => r.installmentPlanId === plan.id)).toHaveLength(2);
+		expect(s3.noInterestPayment.toFixed(2)).toBe("300.00");
+		expect(s3.interestAmount.toFixed(2)).toBe("0.00");
+	});
+
+	it("FRENCH MSCI: bills the schedule balance without interest or IVA", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, {
+			type: "MSCI",
+			amortization: "FRENCH",
+			totalMonths: 6,
+			monthlyAmount: new Decimal("2142.31"),
+			interestRate: new Decimal("0.24"),
+		});
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+		const s1 = latest(store);
+		store.addPayment(2180.71, new Date(2026, 9, 20));
+		s1.paidAmount = new Decimal("2180.71");
+		plan.payoffRequestedAt = new Date(2026, 10, 1);
+
+		await generateAt(service, new Date(2026, 10, 16));
+		const s2 = latest(store);
+
+		const row = installmentRows(store)[1];
+		expect(row.installmentNumber).toBe(6);
+		expect(row.amount.toFixed(2)).toBe("10097.69");
+		expect(row.installmentInterest?.toFixed(2)).toBe("0.00");
+		expect(row.installmentIva?.toFixed(2)).toBe("0.00");
+		// No MSCI interest or IVA added to the debt at this cut
+		expect(store.accountBalance.toFixed(2)).toBe("10097.69");
+		expect(s2.balance.toFixed(2)).toBe("10097.69");
+		expect(s2.noInterestPayment.toFixed(2)).toBe("10097.69");
+		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 6 });
+	});
+
+	it("LEGACY_FLAT MSCI: bills the linear remaining principal without the flat interest", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(6000, new Date(2026, 9, 5), null, "Phone");
+		const plan = store.addPlan(purchase.id, {
+			type: "MSCI",
+			amortization: "LEGACY_FLAT",
+			totalMonths: 12,
+			monthlyAmount: new Decimal(560),
+			interestRate: new Decimal("0.12"),
+		});
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+		const s1 = latest(store);
+		store.addPayment(560, new Date(2026, 9, 20));
+		s1.paidAmount = new Decimal(560);
+		plan.payoffRequestedAt = new Date(2026, 10, 1);
+
+		await generateAt(service, new Date(2026, 10, 16));
+		const s2 = latest(store);
+
+		const row = installmentRows(store)[1];
+		expect(row.amount.toFixed(2)).toBe("5500.00");
+		// Stored as 0 so the backfill and the detail never re-split it as a flat mensualidad
+		expect(row.installmentInterest?.toFixed(2)).toBe("0.00");
+		expect(store.accountBalance.toFixed(2)).toBe("5500.00");
+		expect(s2.balance.toFixed(2)).toBe("5500.00");
+		expect(s2.noInterestPayment.toFixed(2)).toBe("5500.00");
+		expect(plan.status).toBe("PAID_OFF");
+	});
+
+	it("does not bill a request placed after a cut at that cut during catch-up", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "Laptop");
+		const plan = store.addPlan(purchase.id, {
+			type: "MSI",
+			totalMonths: 12,
+			monthlyAmount: new Decimal(1000),
+			interestRate: null,
+		});
+		const { service } = await buildHarness(store);
+		await generateAt(service, new Date(2026, 9, 16));
+		plan.payoffRequestedAt = new Date(2026, 10, 20); // after the Nov 15 cut
+
+		// Catches up the Nov 15 and Dec 15 cuts in one run
+		await generateAt(service, new Date(2026, 11, 16));
+
+		expect(
+			installmentRows(store).map((r) => [r.installmentNumber, r.amount.toFixed(2), r.description]),
+		).toEqual([
+			[1, "1000.00", "Laptop (1/12)"],
+			[2, "1000.00", "Laptop (2/12)"],
+			[12, "10000.00", "Laptop (12/12, payoff)"],
+		]);
+		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 12 });
+	});
+
+	it("skips a plan settled by an automatic payoff and bills the request if it is reopened", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(3000, new Date(2026, 9, 5), null, "Laptop");
+		const plan = store.addPlan(purchase.id, {
+			type: "MSI",
+			totalMonths: 3,
+			monthlyAmount: new Decimal(1000),
+			interestRate: null,
+		});
+		const { service } = await buildHarness(store);
+		await generateAt(service, new Date(2026, 9, 16));
+		plan.payoffRequestedAt = new Date(2026, 9, 18);
+		// A payment clears the card: payOffInstallmentPlans marks the plan PAID_OFF
+		const payment = store.addPayment(3000, new Date(2026, 9, 20));
+		plan.status = "PAID_OFF";
+
+		await generateAt(service, new Date(2026, 10, 16));
+		expect(installmentRows(store)).toHaveLength(1);
+
+		// Undoing that payment reopens the plan; reassignPaidOffPlans keeps payoffRequestedAt
+		store.transactions = store.transactions.filter((t) => t.id !== payment.id);
+		store.accountBalance = store.accountBalance.add(3000);
+		plan.status = "ACTIVE";
+
+		await generateAt(service, new Date(2026, 11, 16));
+		const last = installmentRows(store).at(-1);
+		expect(last?.description).toBe("Laptop (3/3, payoff)");
+		expect(last?.amount.toFixed(2)).toBe("2000.00");
+		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 3 });
 	});
 });
 

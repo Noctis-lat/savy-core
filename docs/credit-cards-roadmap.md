@@ -3,7 +3,7 @@
 Plan to make the credit card module behave like a real Mexican credit card (Banxico, CONDUSEF, LTOSF, LIVA).
 This document tracks what has shipped and what is left.
 
-Last updated: 2026-12-22 · `main` @ `9d7d397`
+Last updated: 2026-12-23 · `main` @ `9d7d397`
 
 Research backing this plan: `docs/reports/Funcionamiento tarjetas de crédito México.md` (source notes in `docs/research_notes/Funcionamiento tarjetas de crédito México/`).
 
@@ -23,6 +23,7 @@ Research backing this plan: `docs/reports/Funcionamiento tarjetas de crédito M�
 | PR6 | `ee62707` | Cash advances: `cashAdvanceFeeRate` fee + IVA, interest from day one with no grace period, over-limit check on transfers and payments drawn from a card. | `20261218130000` |
 | PR7 | `3d1f203` | Automatic fees: annual fee (once per year, in `annualFeeMonth`) and late payment fee (capped at the unpaid minimum). Generated and imported statements can no longer be hard-deleted. | `20261218150000` |
 | PR8 (MSCI) | branch `feat/msci-french-amortization` (not merged yet) | MSCI plans amortize with the French method (annual / 12) and bill 16% IVA on each period's interest on top of the fixed installment. Existing MSCI plans are marked `LEGACY_FLAT` and keep billing as before. | `20261222120000` (not applied yet) |
+| PR8 (payoff) | branch `feat/installment-plan-payoff` (not merged yet) | Early payoff of a single MSI/MSCI plan: the user requests it and the next cut bills the remaining principal as the final installment; the plan becomes `PAID_OFF`. | `20261223120000` (not applied yet) |
 
 All migrations up to PR7 are applied to the Supabase database. The backfill was run with `--apply` after PR3. A dry-run after every later step reported 0 diffs.
 
@@ -79,7 +80,16 @@ Contradicted by evidence:
     - `msiRate` (purchases) and `installmentPlans[].interestRate` (imports) are documented as ANNUAL rates; `msiRate` is required and > 0 for MSCI (400 otherwise).
     - Tests cover 12,000 / 24% / 6 (2,142.31; 2,180.71 → 2,149.03), `r = 0`, last-installment closing, imported start offset, and LEGACY_FLAT plans keeping the old numbers.
   - Open point: real statements may bill period interest as annual / 360 × days (CONDUSEF format) instead of the simulator's annual / 12; we use annual / 12 for the schedule.
-- **Early payoff of a single plan (next).** Supported by sources: CONDUSEF notes some banks require an explicit request (otherwise the extra payment stays as saldo a favor); Nu allows prepaying and unaccrued interest is saved. Add an explicit payoff (endpoint or payment option) that bills remaining principal plus accrued interest.
+- **Early payoff of a single plan — shipped on branch `feat/installment-plan-payoff` (migration `20261223120000_installment_plan_payoff_request`, not applied yet).**
+  - Sources: CONDUSEF notes some banks require an explicit request (otherwise the extra payment stays as saldo a favor); Nu allows prepaying and unaccrued interest is saved ("prepaying saves interest").
+  - Endpoints (`:id` = CreditCard id; each one generates the card's missing statements first, so a request never lands on a cut that already passed):
+    - `GET /credit-cards/:id/installment-plans`: ACTIVE plans, oldest purchase first, with billed/remaining installments, `remainingPrincipal` (the payoff amount) and `payoffRequestedAt`.
+    - `PATCH /credit-cards/:id/installment-plans/:planId/pay-off`: sets `InstallmentPlan.payoffRequestedAt`. 400 when the plan is not ACTIVE, already has a request or has no remaining principal (or the card is inactive); 404 when the plan is not on the user's card.
+    - `PATCH /credit-cards/:id/installment-plans/:planId/cancel-pay-off`: clears the request while the plan is still ACTIVE (undo until the cut bills it).
+  - Billing at the next cut (`isPayoffDue`: ACTIVE and `payoffRequestedAt <= periodEnd`, so a request placed after a cut waits for the next one even during catch-up): one final `INSTALLMENT` row numbered `totalMonths` (`"<purchase> (N/N, payoff)"`) with amount = remaining principal (`planRemainingPrincipal`: French schedule balance for FRENCH MSCI, linear for MSI and LEGACY_FLAT) and `installmentInterest` / `installmentIva` stored as 0 on every plan type, so the statement detail and the backfill never re-split it as a regular mensualidad. `account.balance` does not move (the principal already counts). PNGI counts the payoff once (out of revolving through `remainingBalance`, back in as `currentMensualidad`), and `minPaymentWithInstallments`, the payment waterfall and budgets pick up the row like any installment. The plan becomes `PAID_OFF` with `currentMonth = totalMonths`; `payoffRequestedAt` stays as the audit trail and `paidOffByTransactionId` stays null, so undoing a payment never reopens it.
+  - Statement detail: the payoff row closes every installment left (billed = total; paid = total once its statement is paid). Backfill: `plansAsOfCut` keeps `payoffRequestedAt` (the payoff cut recomputes as a payoff) and treats a plan whose final row was billed before the cut as fully billed.
+  - **Assumption (principal only):** unaccrued future MSCI interest and the interest of the current period are not charged. Unverified whether banks charge the interest accrued since the last cut.
+  - Auto payoff interplay: if a payment clears the card before the cut, `payOffInstallmentPlans` marks the plan `PAID_OFF` and the request is moot (not billed). If that payment is undone and the plan reopens, `payoffRequestedAt` is still set, so the next cut bills the payoff. Accepted.
 - **Auto payoff when the whole balance reaches 0** (`payOffInstallmentPlans`): varies by issuer (some keep billing, BBVA nets saldo a favor). Consider a per-card setting.
 - **Missed installment — verified, no change needed.** C34 3.10: an unpaid installment rolls into the revolving balance (ordinary-interest base next period) and future installments cannot be accelerated before the credit is past due. Savy already does this: `currentMonth` advances at each cut, so the billed principal leaves `remainingPrincipal` and an unpaid installment stays in `account.balance` as revolving (PNGI, minimum, ADB); future installments are never accelerated.
 - **Cancel / refund an MSI or MSCI purchase.**
@@ -133,6 +143,7 @@ Contradicted by evidence:
 - Cash-advance interest is not reduced by repayments made within the same period. BBVA does reduce it (interest accrues on the daily unpaid cash balance), so this is a real fidelity gap, not just a simplification.
 - Statements generated by the catch-up cap: skipped periods are never generated, so fees and interest for those periods are lost.
 - Fees use the card's current settings when a catch-up period is generated.
+- Automatic `PAID_OFF` (`payOffInstallmentPlans`) still uses `updatedAt` as the date the financed principal is released in the ADB walk. It is fragile: any later write to the plan (e.g. the re-stamp in `reassignPaidOffPlans`) moves it. Plans closed by an early payoff are not affected (their remaining principal is 0 after the payoff cut).
 
 ---
 
@@ -144,6 +155,7 @@ Contradicted by evidence:
 | Statement status | `partial` / `overdue` are now measured against `minPayment`, and `paid` means `paidAmount ≥ PNGI`. Review `getCardStatementHeaderStatus`. |
 | Statement view | Show `minPaymentWithInstallments`, `isEstimated` ("approximate interest") and `isImported`. |
 | Installment detail | Money fields are numbers (they were strings). Paid/billed counts include imported months. |
+| Installment plans | List a card's active plans (`GET /credit-cards/:id/installment-plans`) with the payoff amount; request or cancel an early payoff (`PATCH .../:planId/pay-off`, `.../:planId/cancel-pay-off`). Show the pending request until the next cut and the `(N/N, payoff)` row in the statement. |
 | Card form | New fields: `cashAdvanceFeeRate`, `annualFee`, `annualFeeMonth` (required when `annualFee > 0`), `lateFee`. |
 | Card registration | Optional **last statement** section (`lastStatement`): cut date, saldo deudor total, PNGI, minimum payment, due date, amount paid, payment date, and the list of running MSI/MSCI plans. Warn the user not to also record the same payment as a separate transaction. |
 | Transactions | Show the cash-advance fee row (read-only, `parentTransactionId`). Handle the over-limit 400 on transfers and payments drawn from a card. |

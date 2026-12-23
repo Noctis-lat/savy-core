@@ -31,6 +31,8 @@ import {
 	formatInstallmentDescription,
 	installmentCharge,
 	isFrenchMsci,
+	isPayoffDue,
+	payoffCharge,
 } from "./installment-billing.util";
 
 type Decimal = Prisma.Decimal;
@@ -87,14 +89,31 @@ export interface Period {
 /**
  * Installment plan as it stood at the cut (ACTIVE plans are the ones billed there).
  * amortization/interestRate come from the plan row; absent amortization bills as
- * LEGACY_FLAT.
+ * LEGACY_FLAT. payoffRequestedAt on or before the cut bills the early payoff.
  */
 export type PeriodPlan = FinancedPlan & {
 	type: InstallmentPlanType;
 	monthlyAmount: Decimal;
 	amortization?: InstallmentAmortization;
 	interestRate?: Decimal | null;
+	payoffRequestedAt?: Date | null;
 };
+
+/**
+ * What a plan bills at the cut ending `periodEnd` (currentMonth read before billing):
+ * the next installment, or the whole remaining principal as the final installment
+ * when its early payoff is due.
+ */
+function periodCharge(plan: PeriodPlan, periodEnd: Date) {
+	const payoff = isPayoffDue(plan, periodEnd);
+	return {
+		payoff,
+		installmentNumber: payoff ? plan.totalMonths : plan.currentMonth + 1,
+		charge: payoff
+			? payoffCharge(chargeInput(plan), plan.currentMonth)
+			: installmentCharge(chargeInput(plan), plan.currentMonth + 1),
+	};
+}
 
 /** Charge input of a plan (see installmentCharge). */
 function chargeInput(plan: PeriodPlan): InstallmentChargeInput {
@@ -343,12 +362,26 @@ export class StatementGenerationService {
 			});
 		}
 
-		// Bill one installment per active plan, then advance it (currentMonth++, COMPLETED at the end)
+		// Bill one installment per active plan, then advance it (currentMonth++, COMPLETED at
+		// the end). An early payoff bills the rest at once and closes the plan as PAID_OFF;
+		// payoffRequestedAt stays as its audit trail and paidOffByTransactionId stays null,
+		// so undoing a payment never reopens it.
 		for (const plan of activePlans) {
-			await this.billInstallment(tx, card.accountId, statement.id, period.periodEnd, plan);
+			const billed = await this.billInstallment(
+				tx,
+				card.accountId,
+				statement.id,
+				period.periodEnd,
+				plan,
+			);
 
 			const nextMonth = plan.currentMonth + 1;
-			if (nextMonth >= plan.totalMonths) {
+			if (billed.payoff) {
+				await tx.installmentPlan.update({
+					where: { id: plan.id },
+					data: { currentMonth: plan.totalMonths, status: "PAID_OFF" },
+				});
+			} else if (nextMonth >= plan.totalMonths) {
 				await tx.installmentPlan.update({
 					where: { id: plan.id },
 					data: { currentMonth: nextMonth, status: "COMPLETED" },
@@ -419,8 +452,10 @@ export class StatementGenerationService {
 					.total.toDecimalPlaces(2)
 			: this.cashAdvanceInterest(card, periodTransactions, days, startingBalance);
 
-		// Installment billed at this cut per active plan (currentMonth is read before billing)
-		const charges = activePlans.map((p) => installmentCharge(chargeInput(p), p.currentMonth + 1));
+		// Installment billed at this cut per active plan (currentMonth is read before billing).
+		// An early payoff bills the remaining principal, so PNGI counts it exactly once:
+		// out of revolving (remainingBalance) and back in as the mensualidad.
+		const charges = activePlans.map((p) => periodCharge(p, period.periodEnd).charge);
 		const planInputs = activePlans.map((p, i) => ({
 			type: p.type,
 			// Remaining principal; monthlyAmount would wrongly include MSCI interest
@@ -660,6 +695,11 @@ export class StatementGenerationService {
 	 * statement's `balance` (added in generatePeriod), but NOT of the principal used
 	 * for PNGI, which already bills it through currentMensualidad. It carries into the
 	 * next period's opening balance via account.balance.
+	 *
+	 * Early payoff (see isPayoffDue): one final row numbered totalMonths bills the
+	 * remaining principal with interest and IVA stored as 0 on every plan type (so the
+	 * statement detail and the backfill never re-split it as a regular mensualidad).
+	 * The principal is already in account.balance, so the balance does not move.
 	 */
 	private async billInstallment(
 		tx: Prisma.TransactionClient,
@@ -667,22 +707,22 @@ export class StatementGenerationService {
 		statementId: string,
 		cutDate: Date,
 		plan: PeriodPlan & { id: string; transaction: { description: string | null } },
-	): Promise<void> {
-		const installmentNumber = plan.currentMonth + 1;
-		const charge = installmentCharge(chargeInput(plan), installmentNumber);
-		const french = isFrenchMsci(plan);
+	): Promise<{ payoff: boolean }> {
+		const { payoff, installmentNumber, charge } = periodCharge(plan, cutDate);
+		const storeSplit = payoff || isFrenchMsci(plan);
 		await tx.transaction.create({
 			data: {
 				accountId,
 				type: "INSTALLMENT",
 				// Without IVA, so category spending (budgets) only counts the mensualidad
 				amount: charge.amount,
-				installmentInterest: french ? charge.interest : null,
-				installmentIva: french ? charge.iva : null,
+				installmentInterest: storeSplit ? charge.interest : null,
+				installmentIva: storeSplit ? charge.iva : null,
 				description: formatInstallmentDescription(
 					plan.transaction.description,
 					installmentNumber,
 					plan.totalMonths,
+					payoff,
 				),
 				date: cutDate,
 				statementId,
@@ -699,6 +739,7 @@ export class StatementGenerationService {
 				data: { balance: { increment: newDebt.toNumber() } },
 			});
 		}
+		return { payoff };
 	}
 
 	/**

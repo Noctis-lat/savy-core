@@ -602,6 +602,70 @@ describe("StatementBackfillService (integration)", () => {
 		expect(view(db)).toEqual(generated);
 	});
 
+	it.each([
+		["MSI", { type: "MSI", monthlyAmount: new Decimal(400), interestRate: null }],
+		[
+			"LEGACY_FLAT MSCI",
+			{
+				type: "MSCI",
+				amortization: "LEGACY_FLAT",
+				monthlyAmount: new Decimal(420),
+				interestRate: new Decimal("0.2"),
+			},
+		],
+		[
+			"FRENCH MSCI",
+			{
+				type: "MSCI",
+				amortization: "FRENCH",
+				monthlyAmount: new Decimal("416.11"),
+				interestRate: new Decimal("0.24"),
+			},
+		],
+	])("leaves statements with an early payoff row of a %s plan untouched", async (_label, terms) => {
+		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
+		const plan = db.insert("installmentPlan", {
+			transactionId: purchase.id,
+			totalMonths: 3,
+			currentMonth: 0,
+			status: "ACTIVE",
+			updatedAt: new Date(0),
+			payoffRequestedAt: null,
+			...terms,
+		});
+		db.expense(card.accountId, 300, new Date(2026, 9, 1));
+		await generateAt(db, h, card.accountId, new Date(2026, 9, 16));
+		const payment = db.payment(card.accountId, 500, new Date(2026, 9, 25));
+		await inTx(db, (tx) =>
+			h.transactions.applyPaymentToStatement(tx, {
+				id: payment.id,
+				date: payment.date as Date,
+				amount: 500,
+				destinationAccountId: card.accountId,
+			}),
+		);
+		plan.payoffRequestedAt = new Date(2026, 9, 26);
+		// The Nov 15 cut is generated on the user's next read, ten days later
+		await generateAt(db, h, card.accountId, new Date(2026, 10, 25));
+		// @updatedAt of the payoff write (the fake does not stamp it): inside the next period
+		plan.updatedAt = new Date(2026, 10, 25);
+		db.expense(card.accountId, 200, new Date(2026, 10, 20));
+		await generateAt(db, h, card.accountId, new Date(2026, 11, 16));
+		const rows = db.tables.transaction.filter((t) => t.type === "INSTALLMENT");
+		expect(rows.map((r) => [r.installmentNumber, r.description])).toEqual([
+			[1, "Installment purchase (1/3)"],
+			[3, "Installment purchase (3/3, payoff)"],
+		]);
+		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 3 });
+		const generated = view(db);
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(generated);
+	});
+
 	it("fails only the card whose statement has duplicate INTEREST_CHARGE rows", async () => {
 		const { s2 } = await oldStyleInterest();
 		const { id: _id, ...duplicate } = interestRows(db)[0];
