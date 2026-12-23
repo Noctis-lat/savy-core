@@ -99,7 +99,7 @@ describe("InstallmentPlansService", () => {
 					purchaseDate: new Date("2026-10-05T18:00:00.000Z"),
 					purchaseAmount: 12000,
 					type: "MSI",
-					amortization: "FRENCH",
+					amortization: null,
 					status: "ACTIVE",
 					totalMonths: 12,
 					billedInstallments: 3,
