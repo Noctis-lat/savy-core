@@ -16,6 +16,7 @@ import { CreditCardsModule } from "./credit-cards/credit-cards.module";
 import { DashboardModule } from "./dashboard/dashboard.module";
 import { IncomeGenerationModule } from "./income-generation/income-generation.module";
 import { IncomeSourcesModule } from "./income-sources/income-sources.module";
+import { InstallmentPlansModule } from "./installment-plans/installment-plans.module";
 import { LoansModule } from "./loans/loans.module";
 import { PrismaModule } from "./prisma/prisma.module";
 import { ProfilesModule } from "./profiles/profiles.module";
@@ -49,6 +50,7 @@ import { TransactionsModule } from "./transactions/transactions.module";
 		BudgetsModule,
 		CreditCardsModule,
 		CardStatementsModule,
+		InstallmentPlansModule,
 		LoansModule,
 		DashboardModule,
 		RecurringExpensesModule,
