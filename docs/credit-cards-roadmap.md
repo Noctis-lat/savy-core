@@ -54,7 +54,10 @@ Contradicted by evidence:
 
 - **MSCI amortization (high priority).**
   - Today `calculateMsciMonthlyAmount` returns `P/n + P·rate/n`, so total interest is always `P × rate` regardless of term.
-  - Recommendation (inference from CONDUSEF per-plan fields, declining "saldo pendiente" and Nu's "prepaying saves interest"): **French annuity on the outstanding balance**, monthly rate = annual / 12, plus **16% IVA on each period's interest**. Whether IVA sits inside or on top of the constant payment is **unverified**.
+  - **Decision (2026-12-22):** **French annuity on the outstanding balance**, monthly rate = annual / 12, with **16% IVA on each period's interest added on top** of the fixed payment. Amount due per cut = fixed payment + IVA, so it decreases slightly every month.
+    - Evidence (primary, Banamex "Pagos Fijos"): FAQ "El pago mensual incluye capital e intereses, no incluye IVA"; amortization table has separate "Pago mensual" and "Pago con IVA" columns; calculator code uses `r = tasa/12`, `interest_k = balance_{k−1} × r`, `IVA_k = 0.16 × interest_k`. Supported by the CONDUSEF per-plan "IVA de intereses del periodo" field and LIVA art. 17 (IVA accrues per period). Details: `docs/research_notes/Funcionamiento tarjetas de crédito México/msci_iva_placement.md`.
+    - Example (Banamex method): 12,000 / 24% / 6 → fixed 2,142.31; due 2,180.71 in month 1 down to 2,149.03 in month 6.
+    - Confidence: high for Banamex, medium for other issuers. IVA is 16% of nominal interest (as the simulator does), not the LIVA 18-A real-interest base; banks call simulator figures approximate, so the user's statement amount stays the override.
   - Comparison (computed for the report, not from a source; French payment before IVA):
 
 | Plan (P / annual / n) | Current: payment · total interest | French: payment · total interest | Implied annual of current |
@@ -68,10 +71,10 @@ Contradicted by evidence:
   - Code impacts:
     - `splitInstallment` derives interest as `monthlyAmount − P/n`. Under French, interest falls each month (`interest_k = balance_{k−1} × r`), so it needs a per-installment schedule.
     - `remainingPrincipal` (`financed-principal.util.ts`) is linear; French principal is back-loaded. This feeds the ADB exclusion, available credit and `remainingAmount`.
-    - IVA on MSCI interest is not modeled today.
+    - IVA on MSCI interest is not modeled today: each cut must bill `IVA_k` on top of the installment (PNGI, minimum + installments, statement totals).
     - Existing plans keep their stored `monthlyAmount`; the imported statement amount stays the authoritative override.
     - The current test (6000 / 12% / 12) cannot detect the bug: at 12 months the formula equals flat annual interest.
-  - Open points: IVA placement (inside vs on top); annual / 12 vs annual / 360 × days for the schedule.
+  - Open point: real statements may bill period interest as annual / 360 × days (CONDUSEF format) instead of the simulator's annual / 12; we use annual / 12 for the schedule.
 - **Payment application order (high priority, same PR).**
   - Banxico only mandates that the amount **above the minimum** goes first to the highest-rate revolving balance (C34 4.3, C13/2011 2.3). Below the minimum the order is contractual.
   - Current waterfall (commissions → interest → revolving → MSCI → MSI) leaves the installment unpaid when the client pays exactly "minimum + installments", which CONDUSEF says keeps installments current.
