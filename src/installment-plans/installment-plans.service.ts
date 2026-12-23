@@ -133,7 +133,7 @@ export class InstallmentPlansService {
 			purchaseDate: plan.transaction.date,
 			purchaseAmount: plan.transaction.amount.toNumber(),
 			type: plan.type,
-			amortization: plan.amortization,
+			amortization: plan.type === "MSCI" ? plan.amortization : null,
 			status: plan.status,
 			totalMonths: plan.totalMonths,
 			billedInstallments: plan.currentMonth,

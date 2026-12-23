@@ -34,9 +34,10 @@ export class InstallmentPlanResponseDto {
 	@ApiProperty({
 		example: "FRENCH",
 		enum: ["FRENCH", "LEGACY_FLAT"],
-		description: "MSCI amortization method; MSI plans ignore it (no interest)",
+		nullable: true,
+		description: "MSCI amortization method; null for MSI plans (no interest)",
 	})
-	amortization!: string;
+	amortization!: string | null;
 
 	@ApiProperty({
 		example: "ACTIVE",
