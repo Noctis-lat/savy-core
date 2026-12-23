@@ -17,7 +17,7 @@ export type StatementTransaction = Transaction & { installment: InstallmentDetai
 /** Response shape with computed fields. */
 export type CardStatementWithComputed = CardStatement & {
 	status: StatementStatus;
-	/** minPayment + the mensualidades billed on this statement. */
+	/** minPayment + the mensualidades billed on this statement (+ IVA of FRENCH MSCI interest). */
 	minPaymentWithInstallments: number;
 };
 
@@ -105,7 +105,7 @@ export class CardStatementsService {
 					...r,
 					installment:
 						plan && r.installmentNumber !== null
-							? buildInstallmentDetail(r.installmentNumber, plan)
+							? buildInstallmentDetail(r.installmentNumber, plan, r)
 							: null,
 				};
 			})
@@ -199,7 +199,10 @@ export class CardStatementsService {
 		await this.prisma.cardStatement.delete({ where: { id } });
 	}
 
-	/** Sum of the INSTALLMENT rows (mensualidades) billed on each statement. */
+	/**
+	 * Sum of the INSTALLMENT rows (mensualidades) billed on each statement, plus the
+	 * IVA billed on top of FRENCH MSCI interest (null on other rows).
+	 */
 	private async installmentTotals(statementIds: string[]): Promise<Map<string, Prisma.Decimal>> {
 		if (statementIds.length === 0) {
 			return new Map();
@@ -207,12 +210,15 @@ export class CardStatementsService {
 		const rows = await this.prisma.transaction.groupBy({
 			by: ["statementId"],
 			where: { statementId: { in: statementIds }, type: "INSTALLMENT" },
-			_sum: { amount: true },
+			_sum: { amount: true, installmentIva: true },
 		});
 		return new Map(
 			rows
 				.filter((r) => r.statementId !== null)
-				.map((r) => [r.statementId as string, new Prisma.Decimal(r._sum.amount ?? 0)]),
+				.map((r) => [
+					r.statementId as string,
+					new Prisma.Decimal(r._sum.amount ?? 0).add(r._sum.installmentIva ?? 0),
+				]),
 		);
 	}
 

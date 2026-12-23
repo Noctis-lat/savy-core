@@ -40,7 +40,8 @@ export class CardStatementResponseDto {
 
 	@ApiProperty({
 		example: 1250,
-		description: "Minimum payment plus the mensualidades (MSI/MSCI) billed on this statement",
+		description:
+			"Minimum payment plus the mensualidades (MSI/MSCI) billed on this statement, including the IVA on MSCI interest",
 	})
 	minPaymentWithInstallments!: number;
 
@@ -192,7 +193,10 @@ export class InstallmentDetailDto {
 	@ApiProperty({ example: 2, description: "totalInstallments − paidInstallments" })
 	remainingInstallments!: number;
 
-	@ApiProperty({ example: 1000, description: "Mensualidad (principal + interest)" })
+	@ApiProperty({
+		example: 1000,
+		description: "Mensualidad billed on this row (principal + interest, IVA not included)",
+	})
 	monthlyAmount!: number;
 
 	@ApiProperty({ example: 1000, description: "Principal part of this installment" })
@@ -202,8 +206,16 @@ export class InstallmentDetailDto {
 	interestAmount!: number;
 
 	@ApiProperty({
+		example: 0,
+		description:
+			"16% IVA on the interest, billed on top of the mensualidad (MSCI plans with French amortization; 0 for MSI and legacy MSCI plans)",
+	})
+	ivaAmount!: number;
+
+	@ApiProperty({
 		example: 2000,
-		description: "Unpaid principal: purchase × remainingInstallments / total (0 if PAID_OFF)",
+		description:
+			"Unpaid principal after the paid installments: French schedule balance for MSCI, purchase × remainingInstallments / total otherwise (0 if PAID_OFF)",
 	})
 	remainingAmount!: number;
 

@@ -755,6 +755,21 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		expect(breakdownOf()).toEqual([0, 0, 0, 400]);
 	});
 
+	it("counts the IVA of FRENCH MSCI rows in the MSCI bucket, not as revolving", async () => {
+		// PNGI 5000 = 100 commission + 300 interest + 4038.40 revolving + 300 MSCI + 61.60 IVA + 200 MSI
+		const withIva = linked.map((row) =>
+			row.billedPlan?.type === "MSCI" ? { ...row, installmentIva: new Decimal("61.60") } : row,
+		);
+		tx.transaction.findMany.mockImplementation(({ where }) =>
+			where.statementId ? withIva : unapplied,
+		);
+
+		await pay(7000);
+
+		// revolving 4,038.40; installments 361.60 MSCI + 200 MSI
+		expect(breakdownOf()).toEqual([100, 300, 4038.4, 561.6]);
+	});
+
 	it("does not touch a statement that is already paid", async () => {
 		tx.cardStatement.findFirst.mockResolvedValue({ ...statement, isPaid: true });
 

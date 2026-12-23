@@ -271,6 +271,24 @@ export class TransactionResponseDto {
 		description: "1-based installment number within its plan (INSTALLMENT rows only)",
 	})
 	installmentNumber?: number | null;
+
+	@ApiPropertyOptional({
+		example: 240,
+		nullable: true,
+		type: Number,
+		description:
+			"Interest share of the mensualidad (INSTALLMENT rows of MSCI plans with French amortization; null otherwise)",
+	})
+	installmentInterest?: number | null;
+
+	@ApiPropertyOptional({
+		example: 38.4,
+		nullable: true,
+		type: Number,
+		description:
+			"16% IVA on installmentInterest, billed on top of the row amount (same rows; null otherwise)",
+	})
+	installmentIva?: number | null;
 }
 
 export class TransactionsInfoDto {

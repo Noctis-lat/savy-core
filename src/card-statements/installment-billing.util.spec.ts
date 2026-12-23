@@ -176,6 +176,7 @@ describe("buildInstallmentDetail", () => {
 			monthlyAmount: 1000,
 			principalAmount: 1000,
 			interestAmount: 0,
+			ivaAmount: 0,
 			remainingAmount: 2000,
 			type: "MSI",
 			status: "ACTIVE",
@@ -188,7 +189,7 @@ describe("buildInstallmentDetail", () => {
 		});
 	});
 
-	it("splits MSCI installments into principal and interest", () => {
+	it("splits LEGACY_FLAT MSCI installments into principal and interest, no IVA", () => {
 		const detail = buildInstallmentDetail(
 			1,
 			plan({
@@ -202,9 +203,53 @@ describe("buildInstallmentDetail", () => {
 
 		expect(detail.principalAmount).toBe(500);
 		expect(detail.interestAmount).toBe(60);
+		expect(detail.ivaAmount).toBe(0);
 		expect(detail.paidInstallments).toBe(0);
 		expect(detail.remainingInstallments).toBe(12);
 		expect(detail.remainingAmount).toBe(6000);
+	});
+
+	// 12,000 at 24% annual over 6 months, French: payment 2,142.31
+	const french = (installments: InstallmentPlanForDetail["installments"]) =>
+		plan({
+			type: "MSCI",
+			amortization: "FRENCH",
+			interestRate: new Decimal("0.24"),
+			totalMonths: 6,
+			monthlyAmount: new Decimal("2142.31"),
+			transaction: { ...purchase, amount: new Decimal(12000) },
+			installments,
+		});
+
+	it("FRENCH MSCI: reads the split and IVA stored on the row", () => {
+		const detail = buildInstallmentDetail(
+			2,
+			french([{ statement: { isPaid: true } }, { statement: { isPaid: false } }]),
+			{
+				amount: new Decimal("2142.31"),
+				installmentInterest: new Decimal("201.95"),
+				installmentIva: new Decimal("32.31"),
+			},
+		);
+
+		expect(detail.monthlyAmount).toBe(2142.31);
+		expect(detail.principalAmount).toBe(1940.36);
+		expect(detail.interestAmount).toBe(201.95);
+		expect(detail.ivaAmount).toBe(32.31);
+		// French balance after 1 paid installment, not 12,000 × 5 / 6
+		expect(detail.remainingAmount).toBe(10097.69);
+	});
+
+	it("FRENCH MSCI: recomputes the schedule row when the row has no stored split", () => {
+		const detail = buildInstallmentDetail(1, french([{ statement: { isPaid: false } }]), {
+			amount: new Decimal("2142.31"),
+			installmentInterest: null,
+			installmentIva: null,
+		});
+
+		expect(detail.interestAmount).toBe(240);
+		expect(detail.ivaAmount).toBe(38.4);
+		expect(detail.remainingAmount).toBe(12000);
 	});
 
 	it("counts every installment as paid when the plan was PAID_OFF", () => {

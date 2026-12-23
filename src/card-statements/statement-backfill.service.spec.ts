@@ -548,13 +548,14 @@ describe("StatementBackfillService (integration)", () => {
 		expect(view(db)).toEqual(expected);
 	});
 
-	it("leaves correctly generated statements with an MSCI plan untouched", async () => {
+	it("leaves correctly generated statements with a LEGACY_FLAT MSCI plan untouched", async () => {
 		// MSCI interest billed at each cut is in account.balance but not in the rollback
 		// rows, and the plan advanced since: both must be rebuilt as of each cut.
 		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
 		db.insert("installmentPlan", {
 			transactionId: purchase.id,
 			type: "MSCI",
+			amortization: "LEGACY_FLAT",
 			totalMonths: 3,
 			currentMonth: 0,
 			monthlyAmount: new Decimal(420),
@@ -564,6 +565,35 @@ describe("StatementBackfillService (integration)", () => {
 		});
 		await scenario(db, h, card.accountId, 1000);
 		expect(db.tables.installmentPlan[0].currentMonth).toBe(2);
+		const generated = view(db);
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(generated);
+	});
+
+	it("leaves correctly generated statements with a FRENCH MSCI plan untouched", async () => {
+		// Each cut added interest + IVA to account.balance; the backfill must reverse the
+		// stored installmentInterest + installmentIva, not a flat re-split of the row.
+		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
+		db.insert("installmentPlan", {
+			transactionId: purchase.id,
+			type: "MSCI",
+			amortization: "FRENCH",
+			totalMonths: 3,
+			currentMonth: 0,
+			monthlyAmount: new Decimal("416.11"), // 1,200 at 24% annual (2% monthly) over 3
+			interestRate: new Decimal("0.24"),
+			status: "ACTIVE",
+			updatedAt: new Date(0),
+		});
+		await scenario(db, h, card.accountId, 1000);
+		const rows = db.tables.transaction.filter((t) => t.type === "INSTALLMENT");
+		expect(rows.map((r) => new Decimal(r.installmentIva as Decimal).toFixed(2))).toEqual([
+			"3.84", // 16% of 24.00 (2% of 1,200)
+			"2.59", // 16% of 16.16 (2% of 807.89)
+		]);
 		const generated = view(db);
 
 		const summary = await h.backfill.run({ apply: true });

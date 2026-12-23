@@ -22,8 +22,9 @@ Research backing this plan: `docs/reports/Funcionamiento tarjetas de crédito M�
 | PR5 | `2868586`, `54d2c3a` | `lastStatement.installmentPlans` imports MSI/MSCI plans that are already running (`importedMonths`). | `20261218110000` |
 | PR6 | `ee62707` | Cash advances: `cashAdvanceFeeRate` fee + IVA, interest from day one with no grace period, over-limit check on transfers and payments drawn from a card. | `20261218130000` |
 | PR7 | `3d1f203` | Automatic fees: annual fee (once per year, in `annualFeeMonth`) and late payment fee (capped at the unpaid minimum). Generated and imported statements can no longer be hard-deleted. | `20261218150000` |
+| PR8 (MSCI) | branch `feat/msci-french-amortization` (not merged yet) | MSCI plans amortize with the French method (annual / 12) and bill 16% IVA on each period's interest on top of the fixed installment. Existing MSCI plans are marked `LEGACY_FLAT` and keep billing as before. | `20261222120000` (not applied yet) |
 
-All migrations are applied to the Supabase database. The backfill was run with `--apply` after PR3. A dry-run after every later step reported 0 diffs.
+All migrations up to PR7 are applied to the Supabase database. The backfill was run with `--apply` after PR3. A dry-run after every later step reported 0 diffs.
 
 ### 1.1 Validation against research
 
@@ -42,7 +43,7 @@ Confirmed by cited sources:
 
 Contradicted by evidence:
 
-- **MSCI formula** `P/n + P·rate/n`: inconsistent with any plausible bank method (see PR8).
+- **MSCI formula** `P/n + P·rate/n`: inconsistent with any plausible bank method. Replaced for new plans on `feat/msci-french-amortization` (see PR8).
 - **Payment waterfall**: paying exactly "minimum + installments" leaves the installment unpaid (see PR8).
 - **Cash-advance interest** not reduced by same-period repayments: BBVA accrues on the daily unpaid cash balance (see Known limitations).
 
@@ -52,8 +53,8 @@ Contradicted by evidence:
 
 ### PR8 — Installment plans and payment order (next)
 
-- **MSCI amortization (high priority).**
-  - Today `calculateMsciMonthlyAmount` returns `P/n + P·rate/n`, so total interest is always `P × rate` regardless of term.
+- **MSCI amortization — implemented on `feat/msci-french-amortization` (migration `20261222120000_msci_french_amortization`).**
+  - Before: `calculateMsciMonthlyAmount` returned `P/n + P·rate/n`, so total interest was always `P × rate` regardless of term.
   - **Decision (2026-12-22):** **French annuity on the outstanding balance**, monthly rate = annual / 12, with **16% IVA on each period's interest added on top** of the fixed payment. Amount due per cut = fixed payment + IVA, so it decreases slightly every month.
     - Evidence (primary, Banamex "Pagos Fijos"): FAQ "El pago mensual incluye capital e intereses, no incluye IVA"; amortization table has separate "Pago mensual" and "Pago con IVA" columns; calculator code uses `r = tasa/12`, `interest_k = balance_{k−1} × r`, `IVA_k = 0.16 × interest_k`. Supported by the CONDUSEF per-plan "IVA de intereses del periodo" field and LIVA art. 17 (IVA accrues per period). Details: `docs/research_notes/Funcionamiento tarjetas de crédito México/msci_iva_placement.md`.
     - Example (Banamex method): 12,000 / 24% / 6 → fixed 2,142.31; due 2,180.71 in month 1 down to 2,149.03 in month 6.
@@ -68,12 +69,15 @@ Contradicted by evidence:
 | 12,000 / 24% / 6 | 2,480.00 · 2,880.00 | 2,142.31 · 853.86 | 78.18% |
 | 12,000 / 24% / 3 | 4,960.00 · 2,880.00 | 4,161.06 · 483.17 | 138.94% |
 
-  - Code impacts:
-    - `splitInstallment` derives interest as `monthlyAmount − P/n`. Under French, interest falls each month (`interest_k = balance_{k−1} × r`), so it needs a per-installment schedule.
-    - `remainingPrincipal` (`financed-principal.util.ts`) is linear; French principal is back-loaded. This feeds the ADB exclusion, available credit and `remainingAmount`.
-    - IVA on MSCI interest is not modeled today: each cut must bill `IVA_k` on top of the installment (PNGI, minimum + installments, statement totals).
-    - Existing plans keep their stored `monthlyAmount`; the imported statement amount stays the authoritative override.
-    - The current test (6000 / 12% / 12) cannot detect the bug: at 12 months the formula equals flat annual interest.
+  - What shipped:
+    - `InstallmentPlan.amortization` (`FRENCH` default, `LEGACY_FLAT`). The migration marks every existing MSCI plan `LEGACY_FLAT`: they keep their stored `monthlyAmount`, flat split and no separate IVA, so their money figures do not change.
+    - Pure schedule in `src/credit-cards/calculations/msci-amortization.util.ts`: fixed payment `P·r / (1 − (1 + r)^−n)` rounded to cents (`r = 0` → `P/n`); per installment `interest_k = round(balance_{k−1} × r, 2)`, `IVA_k = round(16% × interest_k, 2)`, principal = payment − interest; the last installment amortizes whatever is left, so the plan closes at exactly 0. The balance walks from the purchase with the stored `monthlyAmount`, so imported plans with a bank-provided payment work too.
+    - Billing (`StatementGenerationService.billInstallment`): installment `k = currentMonth + 1` (imported plans continue at `importedMonths + 1`). The `INSTALLMENT` row amount is principal + interest (no IVA, so budgets are unchanged); `Transaction.installmentInterest` / `installmentIva` store the split. `account.balance` grows by interest + IVA. PNGI, the statement balance and `minPaymentWithInstallments` include the IVA.
+    - `remainingPrincipal` uses the French schedule balance for FRENCH plans (ADB exclusion, revolving principal, imported plan validation, statement detail `remainingAmount`). It does not feed available credit: that is `creditLimit − account.balance`, where the full purchase already counts.
+    - Payment waterfall: the MSCI bucket is row amount + `installmentIva`, so IVA is not treated as revolving. The order itself is unchanged (see "Payment application order").
+    - Statement detail: `installment.ivaAmount`; the split is read from the stored columns. The backfill reverses the stored interest + IVA of FRENCH rows.
+    - `msiRate` (purchases) and `installmentPlans[].interestRate` (imports) are documented as ANNUAL rates; `msiRate` is required and > 0 for MSCI (400 otherwise).
+    - Tests cover 12,000 / 24% / 6 (2,142.31; 2,180.71 → 2,149.03), `r = 0`, last-installment closing, imported start offset, and LEGACY_FLAT plans keeping the old numbers.
   - Open point: real statements may bill period interest as annual / 360 × days (CONDUSEF format) instead of the simulator's annual / 12; we use annual / 12 for the schedule.
 - **Payment application order (high priority, same PR).**
   - Banxico only mandates that the amount **above the minimum** goes first to the highest-rate revolving balance (C34 4.3, C13/2011 2.3). Below the minimum the order is contractual.
