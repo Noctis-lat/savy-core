@@ -44,16 +44,16 @@ Confirmed by cited sources:
 Contradicted by evidence:
 
 - **MSCI formula** `P/n + P·rate/n`: inconsistent with any plausible bank method. Replaced for new plans on `feat/msci-french-amortization` (see PR8).
-- **Payment waterfall**: paying exactly "minimum + installments" leaves the installment unpaid (see PR8).
+- **Payment waterfall**: paying exactly "minimum + installments" leaves the installment unpaid in the stored breakdown. Money figures are unaffected (they use totals); see "Payment application order" in the backlog.
 - **Cash-advance interest** not reduced by same-period repayments: BBVA accrues on the daily unpaid cash balance (see Known limitations).
 
 ---
 
 ## 2. Remaining backend work
 
-### PR8 — Installment plans and payment order (next)
+### PR8 — Installment plans (next)
 
-- **MSCI amortization — implemented on `feat/msci-french-amortization` (migration `20261222120000_msci_french_amortization`).**
+- **MSCI amortization — shipped in PR #1 (`c344257`, `0667cd6`, `f975149`; migration `20261222120000_msci_french_amortization`, applied).**
   - Before: `calculateMsciMonthlyAmount` returned `P/n + P·rate/n`, so total interest was always `P × rate` regardless of term.
   - **Decision (2026-12-22):** **French annuity on the outstanding balance**, monthly rate = annual / 12, with **16% IVA on each period's interest added on top** of the fixed payment. Amount due per cut = fixed payment + IVA, so it decreases slightly every month.
     - Evidence (primary, Banamex "Pagos Fijos"): FAQ "El pago mensual incluye capital e intereses, no incluye IVA"; amortization table has separate "Pago mensual" and "Pago con IVA" columns; calculator code uses `r = tasa/12`, `interest_k = balance_{k−1} × r`, `IVA_k = 0.16 × interest_k`. Supported by the CONDUSEF per-plan "IVA de intereses del periodo" field and LIVA art. 17 (IVA accrues per period). Details: `docs/research_notes/Funcionamiento tarjetas de crédito México/msci_iva_placement.md`.
@@ -74,20 +74,14 @@ Contradicted by evidence:
     - Pure schedule in `src/credit-cards/calculations/msci-amortization.util.ts`: fixed payment `P·r / (1 − (1 + r)^−n)` rounded to cents (`r = 0` → `P/n`); per installment `interest_k = round(balance_{k−1} × r, 2)`, `IVA_k = round(16% × interest_k, 2)`, principal = payment − interest; the last installment amortizes whatever is left, so the plan closes at exactly 0. The balance walks from the purchase with the stored `monthlyAmount`, so imported plans with a bank-provided payment work too.
     - Billing (`StatementGenerationService.billInstallment`): installment `k = currentMonth + 1` (imported plans continue at `importedMonths + 1`). The `INSTALLMENT` row amount is principal + interest (no IVA, so budgets are unchanged); `Transaction.installmentInterest` / `installmentIva` store the split. `account.balance` grows by interest + IVA. PNGI, the statement balance and `minPaymentWithInstallments` include the IVA.
     - `remainingPrincipal` uses the French schedule balance for FRENCH plans (ADB exclusion, revolving principal, imported plan validation, statement detail `remainingAmount`). It does not feed available credit: that is `creditLimit − account.balance`, where the full purchase already counts.
-    - Payment waterfall: the MSCI bucket is row amount + `installmentIva`, so IVA is not treated as revolving. The order itself is unchanged (see "Payment application order").
+    - Payment waterfall: the MSCI bucket is row amount + `installmentIva`, so IVA is not treated as revolving. The order itself is unchanged (see "Payment application order" in the backlog).
     - Statement detail: `installment.ivaAmount`; the split is read from the stored columns. The backfill reverses the stored interest + IVA of FRENCH rows.
     - `msiRate` (purchases) and `installmentPlans[].interestRate` (imports) are documented as ANNUAL rates; `msiRate` is required and > 0 for MSCI (400 otherwise).
     - Tests cover 12,000 / 24% / 6 (2,142.31; 2,180.71 → 2,149.03), `r = 0`, last-installment closing, imported start offset, and LEGACY_FLAT plans keeping the old numbers.
   - Open point: real statements may bill period interest as annual / 360 × days (CONDUSEF format) instead of the simulator's annual / 12; we use annual / 12 for the schedule.
-- **Payment application order (high priority, same PR).**
-  - Banxico only mandates that the amount **above the minimum** goes first to the highest-rate revolving balance (C34 4.3, C13/2011 2.3). Below the minimum the order is contractual.
-  - Current waterfall (commissions → interest → revolving → MSCI → MSI) leaves the installment unpaid when the client pays exactly "minimum + installments", which CONDUSEF says keeps installments current.
-  - Suggested order (inference): fees, interest and IVA → revolving principal up to the minimum → this period's installments → remaining revolving, highest rate first → saldo a favor.
-  - Results change only for payments between the minimum and the PNGI.
-  - Contracts: BBVA applies overdue before current, taxes → fees → interest → principal; Nu applies IVA → interest → fees → older balances → latest period.
-- **Early payoff of a single plan.** Supported by sources: CONDUSEF notes some banks require an explicit request (otherwise the extra payment stays as saldo a favor); Nu allows prepaying and unaccrued interest is saved. Add an explicit payoff (endpoint or payment option) that bills remaining principal plus accrued interest.
+- **Early payoff of a single plan (next).** Supported by sources: CONDUSEF notes some banks require an explicit request (otherwise the extra payment stays as saldo a favor); Nu allows prepaying and unaccrued interest is saved. Add an explicit payoff (endpoint or payment option) that bills remaining principal plus accrued interest.
 - **Auto payoff when the whole balance reaches 0** (`payOffInstallmentPlans`): varies by issuer (some keep billing, BBVA nets saldo a favor). Consider a per-card setting.
-- **Missed installment.** C34 3.10: an unpaid installment rolls into the revolving balance (ordinary-interest base next period) and future installments cannot be accelerated before the credit is past due. Task: verify Savy rolls an unpaid billed installment into revolving instead of leaving it in the plan.
+- **Missed installment — verified, no change needed.** C34 3.10: an unpaid installment rolls into the revolving balance (ordinary-interest base next period) and future installments cannot be accelerated before the credit is past due. Savy already does this: `currentMonth` advances at each cut, so the billed principal leaves `remainingPrincipal` and an unpaid installment stays in `account.balance` as revolving (PNGI, minimum, ADB); future installments are never accelerated.
 - **Cancel / refund an MSI or MSCI purchase.**
   - No primary source on billed vs unbilled installments or partial refunds; this stays a product decision.
   - `InstallmentPlanStatus.CANCELLED` exists, but no code path sets it. `financed-principal.util.ts` already supports CANCELLED via `updatedAt`.
@@ -110,6 +104,11 @@ Contradicted by evidence:
 
 ### Backlog
 
+- **Payment application order (deprioritized 2026-12-23).**
+  - Banxico only mandates that the amount **above the minimum** goes first to the highest-rate revolving balance (C34 4.3, C13/2011 2.3). Below the minimum the order is contractual. Contracts: BBVA applies overdue before current, taxes → fees → interest → principal; Nu applies IVA → interest → fees → older balances → latest period.
+  - Current waterfall: commissions → interest → revolving → MSCI → MSI. Suggested order (inference): fees, interest and IVA → revolving principal up to the minimum → this period's installments → remaining revolving, highest rate first → saldo a favor.
+  - Why it is not urgent: the order only decides the stored `applied*` breakdown on PAYMENT rows. Statement status, the interest trigger, the late-fee cap and next period's revolving balance are all computed from totals (`paidAmount`, on-time credits, `account.balance`), and no response exposes the breakdown. A client paying exactly "minimum + installments" already keeps installments current in money terms. Rule 4.3 has nothing to order yet: each card has a single revolving rate.
+  - Revisit when the breakdown gets a consumer (showing the user where a payment went) or when balances get different rates. Costs to plan for: `appliedPrincipal` / `appliedInstallments` merge buckets, edits and deletes do not replay later payments, and the backfill does not diff the breakdown.
 - **CAT:** informational only. Store the value the user enters and display it; it is not part of any calculation.
 - **IVA on interest:** LIVA art. 18-A taxes *real* interest (nominal minus UDI inflation); confirmed in law, but bank practice is unverified. We charge 16% on nominal interest. Prefer storing the statement's IVA during reconciliation.
 - **Foreign currency purchases:** MXN ≤ USD amount × FIX × 1.005 (C34 2.10 Bis), using the latest FIX at authorization (or at settlement for two-step charges). Non-USD currencies convert to USD first. Store original amount, currency and FX rate.
