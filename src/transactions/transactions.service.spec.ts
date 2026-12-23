@@ -382,7 +382,8 @@ describe("TransactionsService — over-limit validation (create)", () => {
 //
 // Spec: installment-plans/spec.md
 // MSI: monthlyAmount = amount / msiMonths, interestRate = null
-// MSCI: monthlyAmount via calculateMsciMonthlyAmount, interestRate = rate
+// MSCI: FRENCH amortization, monthlyAmount via calculateMsciMonthlyAmount (annual rate),
+// interestRate = rate; the rate is required and > 0
 
 describe("TransactionsService — installment plan creation (create)", () => {
 	let service: TransactionsService;
@@ -520,9 +521,35 @@ describe("TransactionsService — installment plan creation (create)", () => {
 		expect(tx.installmentPlan.create).toHaveBeenCalledTimes(1);
 		const planData = tx.installmentPlan.create.mock.calls[0][0].data;
 		expect(planData.type).toBe("MSCI");
-		expect(planData.interestRate).toBeDefined(); // not null for MSCI
+		expect(new Decimal(planData.interestRate).toString()).toBe("0.12");
+		expect(planData.amortization).toBe("FRENCH");
 		expect(planData.status).toBe("ACTIVE");
 	});
+
+	it.each([
+		["missing", undefined],
+		["zero", 0],
+	])(
+		"(2b) MSCI with a %s msiRate → 400 and no plan created (the transaction rolls back)",
+		async (_label, msiRate) => {
+			const tx = setupCreateMocksForPlan({ amount: 6000 });
+
+			const dto = {
+				accountId: "acc-credit",
+				type: "EXPENSE" as TxType,
+				amount: 6000,
+				msiMonths: 12,
+				msiType: "MSCI" as const,
+				msiRate,
+			} as unknown as CreateTransactionDto;
+
+			await expect(service.create("p1", dto)).rejects.toThrow(
+				"msiRate is required for MSCI plans and must be an annual rate greater than 0",
+			);
+			expect(tx.installmentPlan.create).not.toHaveBeenCalled();
+			expect(calcService.calculateMsciMonthlyAmount).not.toHaveBeenCalled();
+		},
+	);
 
 	it("(3) no msiMonths → no installmentPlan.create call", async () => {
 		const tx = setupCreateMocksForPlan({ amount: 1000 });

@@ -155,6 +155,9 @@ model Transaction {
   // INSTALLMENT rows only: the plan this installment belongs to and its 1-based number
   installmentPlanId   String?         @map("installment_plan_id")
   installmentNumber   Int?            @map("installment_number")
+  // MSCI rows of FRENCH plans: interest share of the mensualidad and the IVA billed on top of it
+  installmentInterest Decimal?        @map("installment_interest") @db.Decimal(12, 2)
+  installmentIva      Decimal?        @map("installment_iva") @db.Decimal(12, 2)
 
   // Income generation: the source that generated this transaction (null for user-created)
   incomeSourceId      String?         @map("income_source_id")
@@ -422,6 +425,8 @@ model InstallmentPlan {
   monthlyAmount Decimal               @map("monthly_amount") @db.Decimal(12, 2)
   // null for MSI, non-null for MSCI (per-plan interest rate)
   interestRate  Decimal?              @map("interest_rate") @db.Decimal(5, 4)
+  // MSCI amortization method; MSI plans ignore it (no interest)
+  amortization  InstallmentAmortization @default(FRENCH)
   status        InstallmentPlanStatus @default(ACTIVE)
   // PAYMENT that settled the plan early (PAID_OFF); reverted when that payment is undone
   paidOffByTransactionId String?        @map("paid_off_by_transaction_id")
@@ -468,6 +473,14 @@ enum CommissionType {
 enum InstallmentPlanType {
   MSI
   MSCI
+}
+
+// MSCI amortization: FRENCH = fixed payment on the outstanding balance (annual rate / 12),
+// 16% IVA billed on top of each period's interest. LEGACY_FLAT = plans created before it:
+// principal / n + principal × rate / n, no separate IVA (kept as billed)
+enum InstallmentAmortization {
+  FRENCH
+  LEGACY_FLAT
 }
 
 // Installment plan lifecycle states

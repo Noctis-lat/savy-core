@@ -3,6 +3,8 @@ import {
 	buildInstallmentDetail,
 	formatInstallmentDescription,
 	type InstallmentPlanForDetail,
+	installmentCharge,
+	planRemainingPrincipal,
 	splitInstallment,
 } from "./installment-billing.util";
 
@@ -57,6 +59,78 @@ describe("splitInstallment", () => {
 
 		expect(split.interest.toFixed(2)).toBe("0.00");
 		expect(split.principal.toFixed(2)).toBe("333.33");
+	});
+});
+
+describe("installmentCharge", () => {
+	const msci = {
+		type: "MSCI" as const,
+		monthlyAmount: new Decimal("2142.31"),
+		interestRate: new Decimal("0.24"),
+		purchaseAmount: new Decimal(12000),
+		totalMonths: 6,
+	};
+
+	it("FRENCH: bills the schedule row with IVA on top", () => {
+		const charge = installmentCharge({ ...msci, amortization: "FRENCH" }, 1);
+
+		expect(charge.amount.toFixed(2)).toBe("2142.31");
+		expect(charge.principal.toFixed(2)).toBe("1902.31");
+		expect(charge.interest.toFixed(2)).toBe("240.00");
+		expect(charge.iva.toFixed(2)).toBe("38.40");
+	});
+
+	it("LEGACY_FLAT: keeps the flat split of the stored mensualidad and no IVA", () => {
+		const legacy = { ...msci, monthlyAmount: new Decimal(560), purchaseAmount: new Decimal(6000) };
+		const charge = installmentCharge(
+			{ ...legacy, totalMonths: 12, amortization: "LEGACY_FLAT" },
+			3,
+		);
+
+		expect(charge.amount.toFixed(2)).toBe("560.00");
+		expect(charge.interest.toFixed(2)).toBe("60.00");
+		expect(charge.iva.toFixed(2)).toBe("0.00");
+	});
+
+	it("bills as LEGACY_FLAT when the amortization is unknown", () => {
+		const charge = installmentCharge(msci, 1);
+
+		expect(charge.amount.toFixed(2)).toBe("2142.31");
+		expect(charge.iva.toFixed(2)).toBe("0.00");
+	});
+
+	it("MSI: the whole mensualidad is principal, even with FRENCH amortization", () => {
+		const charge = installmentCharge(
+			{ ...msci, type: "MSI", interestRate: null, amortization: "FRENCH" },
+			1,
+		);
+
+		expect(charge.principal.toFixed(2)).toBe("2142.31");
+		expect(charge.interest.toFixed(2)).toBe("0.00");
+		expect(charge.iva.toFixed(2)).toBe("0.00");
+	});
+});
+
+describe("planRemainingPrincipal", () => {
+	const msci = {
+		type: "MSCI" as const,
+		monthlyAmount: new Decimal("2142.31"),
+		interestRate: new Decimal("0.24"),
+		purchaseAmount: new Decimal(12000),
+		totalMonths: 6,
+	};
+
+	it("FRENCH: the schedule balance", () => {
+		expect(planRemainingPrincipal({ ...msci, amortization: "FRENCH" }, 1).toFixed(2)).toBe(
+			"10097.69",
+		);
+	});
+
+	it("MSI and LEGACY_FLAT: purchase × remaining / total", () => {
+		expect(planRemainingPrincipal({ ...msci, amortization: "LEGACY_FLAT" }, 1).toFixed(2)).toBe(
+			"10000.00",
+		);
+		expect(planRemainingPrincipal({ ...msci, type: "MSI" }, 3).toFixed(2)).toBe("6000.00");
 	});
 });
 

@@ -1,6 +1,6 @@
 import type { InstallmentPlanStatus } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
-import { financedPrincipalForPeriod } from "./financed-principal.util";
+import { financedPrincipalForPeriod, remainingPrincipal } from "./financed-principal.util";
 
 const Decimal = Prisma.Decimal;
 const START = new Date(2026, 8, 16);
@@ -52,5 +52,30 @@ describe("financedPrincipalForPeriod", () => {
 				plan("COMPLETED", 3, new Date(2026, 6, 1)),
 			]),
 		).toEqual({ opening: "0", movements: [] });
+	});
+});
+
+describe("remainingPrincipal", () => {
+	const msci = {
+		type: "MSCI" as const,
+		totalMonths: 6,
+		currentMonth: 2,
+		monthlyAmount: new Decimal("2142.31"),
+		interestRate: new Decimal("0.24"),
+		transaction: { amount: new Decimal(12000), date: new Date(2026, 7, 1) },
+	};
+
+	it("FRENCH MSCI: the schedule balance after the billed installments", () => {
+		expect(remainingPrincipal({ ...msci, amortization: "FRENCH" }).toFixed(2)).toBe("8157.33");
+	});
+
+	it("LEGACY_FLAT MSCI keeps the linear share", () => {
+		expect(remainingPrincipal({ ...msci, amortization: "LEGACY_FLAT" }).toFixed(2)).toBe("8000.00");
+	});
+
+	it("feeds the French balance into the financed principal of the period", () => {
+		const plan = { ...msci, amortization: "FRENCH" as const, status: "ACTIVE" as const };
+		const { opening } = financedPrincipalForPeriod([{ ...plan, updatedAt: START }], START, END);
+		expect(opening.toFixed(2)).toBe("8157.33");
 	});
 });

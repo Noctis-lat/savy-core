@@ -1,4 +1,12 @@
-import type { InstallmentPlanStatus, InstallmentPlanType } from "../generated/prisma/client";
+import {
+	frenchInstallment,
+	frenchRemainingPrincipal,
+} from "../credit-cards/calculations/msci-amortization.util";
+import type {
+	InstallmentAmortization,
+	InstallmentPlanStatus,
+	InstallmentPlanType,
+} from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 
 type Decimal = Prisma.Decimal;
@@ -39,6 +47,80 @@ export function splitInstallment(input: InstallmentSplitInput): InstallmentSplit
 	const principalShare = new Decimal(input.purchaseAmount).div(input.totalMonths);
 	const interest = Decimal.max(monthly.sub(principalShare), 0).toDecimalPlaces(2);
 	return { principal: monthly.sub(interest), interest };
+}
+
+export interface InstallmentChargeInput extends InstallmentSplitInput {
+	/** MSCI method. Absent = LEGACY_FLAT (rows created before FRENCH existed). */
+	amortization?: InstallmentAmortization;
+	/** MSCI annual rate (0.24 = 24%). */
+	interestRate?: Decimal | null;
+}
+
+/** What one installment bills: the row amount (principal + interest) and the IVA on top. */
+export interface InstallmentCharge extends InstallmentSplit {
+	/** The mensualidad stored as the INSTALLMENT row amount (IVA apart). */
+	amount: Decimal;
+	/** 16% IVA on the interest; billed on top of `amount` (0 for MSI and LEGACY_FLAT). */
+	iva: Decimal;
+}
+
+/** True for MSCI plans amortized with the French method. */
+export function isFrenchMsci(plan: {
+	type: InstallmentPlanType;
+	amortization?: InstallmentAmortization;
+}): boolean {
+	return plan.type === "MSCI" && plan.amortization === "FRENCH";
+}
+
+/**
+ * Charge of installment `installmentNumber` (1-based).
+ * - MSI: the mensualidad, all principal.
+ * - MSCI LEGACY_FLAT: the stored mensualidad split by splitInstallment, no separate IVA.
+ * - MSCI FRENCH: the French schedule row (interest on the outstanding balance, IVA
+ *   on top, last installment closes the plan).
+ */
+export function installmentCharge(
+	plan: InstallmentChargeInput,
+	installmentNumber: number,
+): InstallmentCharge {
+	if (isFrenchMsci(plan)) {
+		const row = frenchInstallment(
+			{
+				principal: plan.purchaseAmount,
+				annualRate: plan.interestRate ?? null,
+				totalMonths: plan.totalMonths,
+				monthlyAmount: plan.monthlyAmount,
+			},
+			installmentNumber,
+		);
+		return { amount: row.amount, principal: row.principal, interest: row.interest, iva: row.iva };
+	}
+	const split = splitInstallment(plan);
+	return { ...split, amount: new Decimal(plan.monthlyAmount), iva: new Decimal(0) };
+}
+
+/**
+ * Principal of the plan not billed yet after `billedMonths` installments: the French
+ * schedule balance for FRENCH MSCI, purchase × (total − billed) / total otherwise.
+ */
+export function planRemainingPrincipal(
+	plan: Omit<InstallmentChargeInput, "monthlyAmount"> & { monthlyAmount?: Decimal },
+	billedMonths: number,
+): Decimal {
+	if (isFrenchMsci(plan) && plan.monthlyAmount !== undefined) {
+		return frenchRemainingPrincipal(
+			{
+				principal: plan.purchaseAmount,
+				annualRate: plan.interestRate ?? null,
+				totalMonths: plan.totalMonths,
+				monthlyAmount: plan.monthlyAmount,
+			},
+			billedMonths,
+		);
+	}
+	return new Decimal(plan.purchaseAmount)
+		.mul(Math.max(plan.totalMonths - billedMonths, 0))
+		.div(plan.totalMonths);
 }
 
 /** Builds the statement label of an installment row, e.g. "Laptop (2/12)". */

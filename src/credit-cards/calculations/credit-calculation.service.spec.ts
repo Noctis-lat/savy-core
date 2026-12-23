@@ -439,14 +439,20 @@ describe("CreditCalculationService", () => {
 	});
 
 	describe("calculateMsciMonthlyAmount", () => {
-		it("principal 6000, rate 0.12, 12 months → monthlyInterest 60.00, monthlyAmount 560.00", () => {
-			const result = service.calculateMsciMonthlyAmount(new Decimal(6000), new Decimal(0.12), 12);
-			expect(result.toFixed(2)).toBe("560.00");
+		it("French annuity on annual/12: 12,000 at 24% annual over 6 months → 2,142.31", () => {
+			const result = service.calculateMsciMonthlyAmount(new Decimal(12000), new Decimal(0.24), 6);
+			expect(result.toFixed(2)).toBe("2142.31");
 		});
 
-		it("triangulation: principal 10000, rate 0.24, 24 months → monthlyInterest 100.00, monthlyAmount 516.67", () => {
-			const result = service.calculateMsciMonthlyAmount(new Decimal(10000), new Decimal(0.24), 24);
-			expect(result.toFixed(2)).toBe("516.67");
+		it("treats the rate as annual, not as the plan's total rate", () => {
+			// Old flat formula gave 560.00 (6000/12 + 6000·0.12/12)
+			const result = service.calculateMsciMonthlyAmount(new Decimal(6000), new Decimal(0.12), 12);
+			expect(result.toFixed(2)).toBe("533.09");
+		});
+
+		it("splits the principal evenly when the rate is 0", () => {
+			const result = service.calculateMsciMonthlyAmount(new Decimal(1000), new Decimal(0), 3);
+			expect(result.toFixed(2)).toBe("333.33");
 		});
 	});
 });

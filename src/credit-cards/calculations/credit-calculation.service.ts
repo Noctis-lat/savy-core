@@ -9,14 +9,12 @@ import type { InstallmentPlanStatus } from "../../generated/prisma/client";
 import { Prisma } from "../../generated/prisma/client";
 import { getNextBusinessDay } from "./business-days.util";
 import { getMexicanHolidays } from "./mexican-holidays";
+import { frenchMonthlyPayment, IVA_RATE } from "./msci-amortization.util";
 
 type Decimal = Prisma.Decimal;
 const Decimal = Prisma.Decimal;
 
 // ─── Named constants (Banxico Circular 13/2011 + Mexican tax law) ───
-
-/** IVA rate in Mexico: 16% */
-const IVA_RATE = new Decimal(0.16);
 
 /** Banxico day-count convention: 360 days per year */
 const DAYS_PER_YEAR = 360;
@@ -278,12 +276,16 @@ export class CreditCalculationService {
 		};
 	}
 
-	// ASSUMPTION — TODO: Verify exact MSCI amortization method against primary sources.
-	// Simplified: simple interest divided by months. Real banks likely use declining-balance
-	// amortization (interest accrues on remaining principal, not original).
-	calculateMsciMonthlyAmount(principal: Decimal, rate: Decimal, totalMonths: number): Decimal {
-		const monthlyPrincipal = principal.div(totalMonths);
-		const monthlyInterest = principal.mul(rate).div(totalMonths);
-		return monthlyPrincipal.add(monthlyInterest);
+	/**
+	 * Fixed MSCI payment: French annuity on the outstanding balance with monthly rate
+	 * annualRate / 12, rounded to cents (see docs/credit-cards-roadmap.md, PR8). The
+	 * 16% IVA of each period's interest is billed on top of it, not included.
+	 */
+	calculateMsciMonthlyAmount(
+		principal: Decimal,
+		annualRate: Decimal,
+		totalMonths: number,
+	): Decimal {
+		return frenchMonthlyPayment(principal, annualRate, totalMonths);
 	}
 }
