@@ -292,6 +292,7 @@ export class TransactionsService {
 						"through the installment plan refund flow (POST /credit-cards/:id/installment-plans/:planId/refunds)",
 				);
 			}
+			await this.assertPlanPurchaseEditable(tx, existing);
 
 			// Generate pending statements of every card the payment touches before any
 			// balance effect is reversed or applied (see create)
@@ -440,6 +441,9 @@ export class TransactionsService {
 			const transaction = await this.findOne(id, profileId);
 			if (transaction.refundedPlanId) {
 				await this.assertRefundDeletable(tx, transaction);
+				// Taken after the pending cuts (same account-then-plan order as recordRefund):
+				// serializes with concurrent refunds so the reopen check reads the final sum
+				await this.lockPlan(tx, transaction.refundedPlanId);
 			}
 			this.assertUserManaged(transaction);
 			await this.assertNoPlanRefunds(tx, transaction);
@@ -521,6 +525,37 @@ export class TransactionsService {
 				"This purchase has refunds recorded against its installment plan. Delete the refunds first",
 			);
 		}
+	}
+
+	/**
+	 * The purchase of a plan with refunds, or of a plan they cancelled, cannot be edited:
+	 * its amount is what the refunds are measured against and what cancelled the plan.
+	 */
+	private async assertPlanPurchaseEditable(
+		tx: Prisma.TransactionClient,
+		transaction: Transaction,
+	): Promise<void> {
+		if (transaction.type !== "EXPENSE") {
+			return;
+		}
+		const plan = await tx.installmentPlan.findUnique({
+			where: { transactionId: transaction.id },
+			select: { status: true },
+		});
+		if (!plan) {
+			return;
+		}
+		if (plan.status === "CANCELLED") {
+			throw new BadRequestException(
+				"The installment plan of this purchase was cancelled by its refunds, so the purchase can no longer be edited",
+			);
+		}
+		await this.assertNoPlanRefunds(tx, transaction);
+	}
+
+	/** Row lock on the plan, the same one recordRefund takes before summing refunds. */
+	private async lockPlan(tx: Prisma.TransactionClient, planId: string): Promise<void> {
+		await tx.$queryRaw`SELECT id FROM installment_plans WHERE id = ${planId} FOR UPDATE`;
 	}
 
 	/**
