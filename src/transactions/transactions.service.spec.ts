@@ -1401,6 +1401,7 @@ describe("TransactionsService — refunds of installment purchases", () => {
 	let service: TransactionsService;
 	let prisma: { transaction: { findFirst: jest.Mock }; $transaction: jest.Mock };
 	let tx: Record<string, Record<string, jest.Mock>>;
+	let queryRaw: jest.Mock;
 	let gen: { generateForAccount: jest.Mock };
 	const calls: string[] = [];
 	const refundDate = new Date(2026, 10, 3, 12);
@@ -1436,10 +1437,19 @@ describe("TransactionsService — refunds of installment purchases", () => {
 				findFirst: jest.fn().mockResolvedValue({ periodEnd: new Date(2026, 9, 15, 23, 59) }),
 			},
 			installmentPlan: {
-				findFirst: jest.fn().mockResolvedValue(plan()),
+				findFirst: jest.fn().mockImplementation(async () => {
+					calls.push("read-plan");
+					return plan();
+				}),
+				findUnique: jest.fn().mockResolvedValue(null),
 				update: jest.fn(),
 			},
 		};
+		queryRaw = jest.fn().mockImplementation(async () => {
+			calls.push("lock");
+			return [];
+		});
+		Object.assign(tx, { $queryRaw: queryRaw });
 		gen = {
 			generateForAccount: jest.fn().mockImplementation(async () => {
 				calls.push("generate");
@@ -1486,8 +1496,12 @@ describe("TransactionsService — refunds of installment purchases", () => {
 	it("deletes a refund before the next cut, reverses the credit and reopens the plan", async () => {
 		await service.remove("refund-1", "p1");
 
-		// Pending cuts are generated before the balance effect is reversed
-		expect(calls).toEqual(["generate", "balance"]);
+		// Pending cuts first, then the plan row lock, before any balance effect is reversed;
+		// the plan is re-read for the reopen check only under that lock
+		expect(calls).toEqual(["generate", "lock", "balance", "read-plan"]);
+		const [sql, planId] = queryRaw.mock.calls[0];
+		expect(sql.join("?")).toBe("SELECT id FROM installment_plans WHERE id = ? FOR UPDATE");
+		expect(planId).toBe("plan-1");
 		expect(gen.generateForAccount).toHaveBeenCalledWith(tx, "acc-credit");
 		// INCOME into a card reversed: the debt grows back by the refund
 		expect(tx.account.update).toHaveBeenCalledWith({
@@ -1528,6 +1542,7 @@ describe("TransactionsService — refunds of installment purchases", () => {
 			"already included in a statement cut",
 		);
 		expect(gen.generateForAccount).toHaveBeenCalled();
+		expect(queryRaw).not.toHaveBeenCalled();
 		expect(tx.account.update).not.toHaveBeenCalled();
 		expect(tx.transaction.delete).not.toHaveBeenCalled();
 		expect(tx.installmentPlan.update).not.toHaveBeenCalled();
@@ -1553,6 +1568,71 @@ describe("TransactionsService — refunds of installment purchases", () => {
 		});
 		expect(tx.account.update).not.toHaveBeenCalled();
 		expect(tx.transaction.delete).not.toHaveBeenCalled();
+	});
+
+	describe("editing the purchase of an installment plan", () => {
+		beforeEach(() => {
+			prisma.transaction.findFirst.mockResolvedValue({
+				id: "tx-purchase",
+				accountId: "acc-credit",
+				destinationAccountId: null,
+				categoryId: null,
+				type: "EXPENSE",
+				amount: new Decimal(12000),
+				description: "Laptop",
+				note: null,
+				date: new Date(2026, 10, 1),
+				statementId: null,
+				commissionType: null,
+				parentTransactionId: null,
+				refundedPlanId: null,
+			});
+			tx.creditCard = { findFirst: jest.fn().mockResolvedValue(null) };
+			tx.transaction.update.mockImplementation(async ({ data }) => ({
+				id: "tx-purchase",
+				...data,
+			}));
+		});
+
+		it("rejects editing a purchase whose plan has refunds", async () => {
+			tx.installmentPlan.findUnique.mockResolvedValue({ status: "ACTIVE" });
+			tx.transaction.count.mockResolvedValue(1);
+
+			await expect(service.update("tx-purchase", "p1", { amount: 9000 })).rejects.toThrow(
+				new BadRequestException(
+					"This purchase has refunds recorded against its installment plan. Delete the refunds first",
+				),
+			);
+			expect(tx.installmentPlan.findUnique).toHaveBeenCalledWith({
+				where: { transactionId: "tx-purchase" },
+				select: { status: true },
+			});
+			expect(tx.transaction.count).toHaveBeenCalledWith({
+				where: { refundedPlan: { transactionId: "tx-purchase" } },
+			});
+			expect(tx.account.update).not.toHaveBeenCalled();
+			expect(tx.transaction.update).not.toHaveBeenCalled();
+		});
+
+		it("rejects editing a purchase whose plan was CANCELLED", async () => {
+			tx.installmentPlan.findUnique.mockResolvedValue({ status: "CANCELLED" });
+
+			await expect(service.update("tx-purchase", "p1", { description: "x" })).rejects.toThrow(
+				"was cancelled by its refunds",
+			);
+			expect(tx.account.update).not.toHaveBeenCalled();
+			expect(tx.transaction.update).not.toHaveBeenCalled();
+		});
+
+		it("keeps editing a plan purchase without refunds", async () => {
+			tx.installmentPlan.findUnique.mockResolvedValue({ status: "ACTIVE" });
+
+			await service.update("tx-purchase", "p1", { description: "Work laptop" });
+
+			expect(tx.transaction.count).toHaveBeenCalledTimes(1);
+			expect(tx.transaction.update).toHaveBeenCalledTimes(1);
+			expect(tx.transaction.update.mock.calls[0][0].data.description).toBe("Work laptop");
+		});
 	});
 });
 
@@ -1686,6 +1766,8 @@ describe("TransactionsService — cash advance fee and over-limit", () => {
 					return {};
 				}),
 			},
+			// No purchase here is financed by an installment plan
+			installmentPlan: { findUnique: jest.fn().mockResolvedValue(null) },
 		};
 		const prisma = {
 			transaction: {

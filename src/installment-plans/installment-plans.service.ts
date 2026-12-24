@@ -128,7 +128,8 @@ export class InstallmentPlansService {
 	 * interest/IVA) and its unbilled principal stops being financed that day, the same
 	 * day the credit lowers the debt, so revolving debt drops by the principal already
 	 * billed. Installments and MSCI interest already billed stay on their statements;
-	 * whatever was paid for them ends up as saldo a favor.
+	 * whatever was paid for them ends up as saldo a favor. A pending payoff request is
+	 * kept: generation ignores CANCELLED plans, and it applies again if the plan reopens.
 	 */
 	async recordRefund(
 		cardId: string,
@@ -141,7 +142,11 @@ export class InstallmentPlansService {
 			if (!card.isActive) {
 				throw new BadRequestException("Installment plans of an inactive card cannot be refunded");
 			}
-			const plan = await this.findPlan(tx, card.accountId, planId);
+			const owned = await this.findPlan(tx, card.accountId, planId);
+			// Serializes concurrent refunds (and refund deletions) of the plan, then re-reads
+			// it so the status and the refunds summed below include every committed refund.
+			await tx.$queryRaw`SELECT id FROM installment_plans WHERE id = ${owned.id} FOR UPDATE`;
+			const plan = await this.findPlan(tx, card.accountId, owned.id);
 			if (plan.status !== "ACTIVE") {
 				throw new BadRequestException(
 					`Only active installment plans can be refunded (this plan is ${plan.status}). ` +
@@ -169,8 +174,8 @@ export class InstallmentPlansService {
 					type: "INCOME",
 					amount,
 					description:
-						dto.description ??
-						`${plan.transaction.description ?? DEFAULT_PURCHASE_DESCRIPTION} (refund)`,
+						dto.description ||
+						`${plan.transaction.description || DEFAULT_PURCHASE_DESCRIPTION} (refund)`,
 					date,
 					categoryId: null,
 					refundedPlanId: plan.id,
@@ -191,7 +196,7 @@ export class InstallmentPlansService {
 				);
 				current = await tx.installmentPlan.update({
 					where: { id: plan.id },
-					data: { status: "CANCELLED", cancelledAt, payoffRequestedAt: null },
+					data: { status: "CANCELLED", cancelledAt },
 					include: PLAN_INCLUDE,
 				});
 			}

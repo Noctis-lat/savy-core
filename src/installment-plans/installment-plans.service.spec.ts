@@ -47,6 +47,7 @@ describe("InstallmentPlansService", () => {
 		cardStatement: { findFirst: jest.Mock };
 		transaction: { create: jest.Mock };
 		account: { update: jest.Mock };
+		$queryRaw: jest.Mock;
 	};
 	let generation: { generateForAccount: jest.Mock };
 	const calls: string[] = [];
@@ -78,6 +79,10 @@ describe("InstallmentPlansService", () => {
 				})),
 			},
 			account: { update: jest.fn() },
+			$queryRaw: jest.fn().mockImplementation(async () => {
+				calls.push("lock");
+				return [];
+			}),
 		};
 		generation = {
 			generateForAccount: jest.fn().mockImplementation(async () => {
@@ -299,7 +304,11 @@ describe("InstallmentPlansService", () => {
 				amount: 12000,
 			});
 
-			expect(calls).toEqual(["generate", "read"]);
+			// Pending cuts, ownership read, plan row lock, then a fresh read of the plan
+			expect(calls).toEqual(["generate", "read", "lock", "read"]);
+			const [sql, planId] = tx.$queryRaw.mock.calls[0];
+			expect(sql.join("?")).toBe("SELECT id FROM installment_plans WHERE id = ? FOR UPDATE");
+			expect(planId).toBe("plan-1");
 			expect(tx.cardStatement.findFirst.mock.calls[0][0].where).toEqual({
 				creditCardId: "card-1",
 				isActive: true,
@@ -315,7 +324,7 @@ describe("InstallmentPlansService", () => {
 			});
 			expect(tx.installmentPlan.update.mock.calls[0][0]).toMatchObject({
 				where: { id: "plan-1" },
-				data: { status: "CANCELLED", cancelledAt: NOW, payoffRequestedAt: null },
+				data: { status: "CANCELLED", cancelledAt: NOW },
 			});
 			expect(result.plan).toMatchObject({ status: "CANCELLED", cancelledAt: NOW });
 			expect(result.refund).toEqual({
@@ -370,8 +379,42 @@ describe("InstallmentPlansService", () => {
 			expect(tx.installmentPlan.update.mock.calls[0][0].data).toEqual({
 				status: "CANCELLED",
 				cancelledAt: new Date(date),
-				payoffRequestedAt: null,
 			});
+		});
+
+		it("keeps a pending payoff request when a full refund cancels the plan", async () => {
+			const requested = new Date("2026-11-01T00:00:00.000Z");
+			tx.installmentPlan.findFirst.mockResolvedValue(makePlan({ payoffRequestedAt: requested }));
+
+			const result = await service.recordRefund("card-1", "plan-1", "profile-1", {
+				amount: 12000,
+			});
+
+			expect(tx.installmentPlan.update.mock.calls[0][0].data).not.toHaveProperty(
+				"payoffRequestedAt",
+			);
+			expect(result.plan.status).toBe("CANCELLED");
+		});
+
+		it.each([
+			["is empty", ""],
+			["is null", null],
+		])("falls back to the default description when the purchase description %s", async (_l, d) => {
+			tx.installmentPlan.findFirst.mockResolvedValue(
+				makePlan({ transaction: { ...makePlan().transaction, description: d } }),
+			);
+
+			await service.recordRefund("card-1", "plan-1", "profile-1", { amount: 100 });
+
+			expect(tx.transaction.create.mock.calls[0][0].data.description).toBe(
+				"Installment purchase (refund)",
+			);
+		});
+
+		it("falls back to the purchase description when the refund description is empty", async () => {
+			await service.recordRefund("card-1", "plan-1", "profile-1", { amount: 100, description: "" });
+
+			expect(tx.transaction.create.mock.calls[0][0].data.description).toBe("Laptop (refund)");
 		});
 
 		it("cancels at the latest refund date when an earlier-dated refund completes it", async () => {
@@ -396,6 +439,8 @@ describe("InstallmentPlansService", () => {
 			await expect(
 				service.recordRefund("card-1", "plan-1", "profile-1", { amount: 1000.01 }),
 			).rejects.toThrow("at most 1000.00 can still be refunded");
+			// The refunds were summed from the read taken under the plan row lock
+			expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
 			expect(tx.transaction.create).not.toHaveBeenCalled();
 			expect(tx.account.update).not.toHaveBeenCalled();
 		});
