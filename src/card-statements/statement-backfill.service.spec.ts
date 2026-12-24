@@ -666,6 +666,65 @@ describe("StatementBackfillService (integration)", () => {
 		expect(view(db)).toEqual(generated);
 	});
 
+	it.each([
+		["a full refund that cancelled the plan", 1200],
+		["a partial refund with the plan still active", 500],
+	])("leaves statements around %s untouched", async (_label, refunded) => {
+		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
+		const plan = db.insert("installmentPlan", {
+			transactionId: purchase.id,
+			type: "MSI",
+			totalMonths: 3,
+			currentMonth: 0,
+			monthlyAmount: new Decimal(400),
+			interestRate: null,
+			status: "ACTIVE",
+			updatedAt: new Date(0),
+			cancelledAt: null,
+		});
+		db.expense(card.accountId, 300, new Date(2026, 9, 1));
+		await generateAt(db, h, card.accountId, new Date(2026, 9, 16));
+		// Short on-time payment, so the next period charges ADB interest
+		const payment = db.payment(card.accountId, 500, new Date(2026, 9, 25));
+		await inTx(db, (tx) =>
+			h.transactions.applyPaymentToStatement(tx, {
+				id: payment.id,
+				date: payment.date as Date,
+				amount: 500,
+				destinationAccountId: card.accountId,
+			}),
+		);
+		// What InstallmentPlansService.recordRefund writes, after the Nov 4 due date
+		const refundDate = new Date(2026, 10, 6);
+		db.addBalance(card.accountId, -refunded);
+		db.insert("transaction", {
+			accountId: card.accountId,
+			type: "INCOME",
+			amount: new Decimal(refunded),
+			date: refundDate,
+			categoryId: null,
+			refundedPlanId: plan.id,
+		});
+		if (refunded === 1200) {
+			Object.assign(plan, { status: "CANCELLED", cancelledAt: refundDate });
+		}
+		await generateAt(db, h, card.accountId, new Date(2026, 10, 16));
+		// Later writes move updatedAt; the backfill must rely on cancelledAt
+		plan.updatedAt = new Date(2026, 11, 1);
+		db.expense(card.accountId, 200, new Date(2026, 10, 20));
+		await generateAt(db, h, card.accountId, new Date(2026, 11, 16));
+		const rows = db.tables.transaction.filter((t) => t.type === "INSTALLMENT");
+		expect(rows).toHaveLength(refunded === 1200 ? 1 : 3);
+		expect(new Decimal(db.tables.cardStatement[1].interestAmount as Decimal).gt(0)).toBe(true);
+		const generated = view(db);
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(generated);
+	});
+
 	it("fails only the card whose statement has duplicate INTEREST_CHARGE rows", async () => {
 		const { s2 } = await oldStyleInterest();
 		const { id: _id, ...duplicate } = interestRows(db)[0];

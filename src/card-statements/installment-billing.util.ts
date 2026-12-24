@@ -237,7 +237,9 @@ export interface InstallmentRowAmounts {
  * installments, see importedMonths); the final row (numbered totalMonths) counts
  * every installment it closes, so an early payoff row counts all the installments
  * left. A PAID_OFF plan without a final row (automatic payoff when the card is
- * cleared) counts all of its installments as paid. remainingAmount is the unpaid
+ * cleared) counts all of its installments as paid. A CANCELLED plan (purchase fully
+ * refunded) keeps its billed and paid counts as they were and owes nothing more:
+ * remainingInstallments and remainingAmount are 0. remainingAmount is otherwise the unpaid
  * principal: the French schedule balance after the paid installments for FRENCH
  * MSCI, purchase × remainingInstallments / totalInstallments otherwise.
  */
@@ -264,7 +266,8 @@ export function buildInstallmentDetail(
 				plan.installments
 					.filter((i) => i.statement?.isPaid === true)
 					.reduce((sum, i) => sum + covers(i), 0);
-	const remaining = Math.max(total - paid, 0);
+	// A cancelled plan bills nothing more: the refund settled what was not billed
+	const remaining = plan.status === "CANCELLED" ? 0 : Math.max(total - paid, 0);
 	const chargeInput: InstallmentChargeInput = {
 		type: plan.type,
 		amortization: plan.amortization,
@@ -293,7 +296,10 @@ export function buildInstallmentDetail(
 		principalAmount: toMoney(charge.principal),
 		interestAmount: toMoney(charge.interest),
 		ivaAmount: toMoney(charge.iva),
-		remainingAmount: toMoney(planRemainingPrincipal(chargeInput, total - remaining)),
+		remainingAmount:
+			plan.status === "CANCELLED"
+				? 0
+				: toMoney(planRemainingPrincipal(chargeInput, total - remaining)),
 		type: plan.type,
 		status: plan.status,
 		purchase: {

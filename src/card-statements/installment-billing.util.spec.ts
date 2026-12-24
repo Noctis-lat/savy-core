@@ -350,6 +350,19 @@ describe("buildInstallmentDetail", () => {
 		expect(detail.billedInstallments).toBe(2);
 	});
 
+	it("CANCELLED plan: keeps the billed and paid counts and owes nothing more", () => {
+		const detail = buildInstallmentDetail(2, plan({ status: "CANCELLED" }));
+
+		expect(detail).toMatchObject({
+			billedInstallments: 2,
+			paidInstallments: 1,
+			remainingInstallments: 0,
+			remainingAmount: 0,
+			monthlyAmount: 1000,
+			status: "CANCELLED",
+		});
+	});
+
 	it("early payoff row: bills the rest as principal and closes every installment left", () => {
 		// 12 × 1,000: installments 1-3 billed and paid, then the payoff row (12/12) of 9,000
 		const installments = [1, 2, 3].map((n) => ({

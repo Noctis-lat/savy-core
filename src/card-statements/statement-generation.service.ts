@@ -305,7 +305,8 @@ export class StatementGenerationService {
 		});
 
 		// Plans purchased on or before the cut. ACTIVE ones feed PNGI and billing; the
-		// others only matter for the financed principal of this period's ADB.
+		// others only matter for the financed principal of this period's ADB (a plan
+		// CANCELLED by a full refund is released at its cancelledAt and never billed again).
 		const plans = await tx.installmentPlan.findMany({
 			where: {
 				transaction: { accountId: card.accountId, date: { lte: period.periodEnd } },
