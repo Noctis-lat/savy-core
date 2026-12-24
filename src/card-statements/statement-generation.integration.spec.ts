@@ -76,6 +76,7 @@ interface FakePlan {
 	status: "ACTIVE" | "COMPLETED" | "CANCELLED" | "PAID_OFF";
 	updatedAt: Date;
 	payoffRequestedAt?: Date | null;
+	cancelledAt?: Date | null;
 }
 
 interface DateFilter {
@@ -1163,6 +1164,79 @@ describe("Early payoff of a single plan billed at the next cut (integration)", (
 		expect(last?.description).toBe("Laptop (3/3, payoff)");
 		expect(last?.amount.toFixed(2)).toBe("2000.00");
 		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 3 });
+	});
+});
+
+describe("Plan cancelled by a full refund (integration)", () => {
+	/** What InstallmentPlansService.recordRefund leaves behind for a full refund. */
+	function refundInFull(store: FakeStore, plan: FakePlan, amount: number, date: Date): void {
+		store.addMovement("INCOME", CARD_ACCOUNT_ID, null, amount, date, -amount);
+		// updatedAt moves on later writes: the release must follow cancelledAt
+		Object.assign(plan, {
+			status: "CANCELLED",
+			cancelledAt: date,
+			updatedAt: new Date(2026, 10, 30),
+		});
+	}
+
+	it("MSI: bills nothing at the next cut and releases the unbilled principal on the refund day", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const laptop = store.addExpense(12000, new Date(2026, 9, 5), null, "Laptop");
+		const plan = store.addPlan(laptop.id, {
+			type: "MSI",
+			totalMonths: 12,
+			monthlyAmount: new Decimal(1000),
+			interestRate: null,
+		});
+		store.addExpense(1000, new Date(2026, 9, 6));
+		const { service } = await buildHarness(store);
+		await generateAt(service, new Date(2026, 9, 16));
+		expect(latest(store).noInterestPayment.toFixed(2)).toBe("2000.00");
+		// Short on-time payment: the next period charges ADB interest
+		store.addPayment(500, new Date(2026, 9, 20));
+
+		// After the Nov 4 due date: a refund on time would count as an abono and cover the PNGI
+		refundInFull(store, plan, 12000, new Date(2026, 10, 6));
+		await generateAt(service, new Date(2026, 10, 16));
+		const s2 = latest(store);
+
+		// Only installment 1/12 was ever billed
+		expect(installmentRows(store)).toHaveLength(1);
+		expect(plan).toMatchObject({ status: "CANCELLED", currentMonth: 1 });
+		// ADB walk without financed principal: 2,000 (Oct 16-19), 1,500 after the payment
+		// (Oct 20 - Nov 5), then the refund (−12,000) and the release of the 11,000 still
+		// unbilled on the same day leave 500 (Nov 6-15): 38,500 × 0.001 = 38.50 + IVA
+		expect(s2.interestAmount.toFixed(2)).toBe("44.66");
+		// Revolving drops by the principal already billed: 1,500 − 1,000 = 500
+		expect(s2.noInterestPayment.toFixed(2)).toBe("544.66");
+		expect(s2.balance.toFixed(2)).toBe("544.66");
+	});
+
+	it("FRENCH MSCI: no more interest or IVA; the paid installment principal becomes saldo a favor", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const tv = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(tv.id, {
+			type: "MSCI",
+			amortization: "FRENCH",
+			totalMonths: 6,
+			monthlyAmount: new Decimal("2142.31"),
+			interestRate: new Decimal("0.24"),
+		});
+		const { service } = await buildHarness(store);
+		await generateAt(service, new Date(2026, 9, 16));
+		store.addPayment(2180.71, new Date(2026, 9, 20));
+
+		refundInFull(store, plan, 12000, new Date(2026, 10, 1));
+		await generateAt(service, new Date(2026, 10, 16));
+		const s2 = latest(store);
+
+		expect(installmentRows(store)).toHaveLength(1);
+		// 12,278.40 billed at the first cut − 2,180.71 paid − 12,000 refunded: the
+		// installment principal paid (2,142.31 − 240) is now in favor; billed interest stays
+		expect(store.accountBalance.toFixed(2)).toBe("-1902.31");
+		expect(s2.balance.toFixed(2)).toBe("-1902.31");
+		expect(s2.interestAmount.toFixed(2)).toBe("0.00");
+		expect(s2.noInterestPayment.toFixed(2)).toBe("0.00");
 	});
 });
 

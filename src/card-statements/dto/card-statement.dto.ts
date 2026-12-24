@@ -190,7 +190,10 @@ export class InstallmentDetailDto {
 	})
 	paidInstallments!: number;
 
-	@ApiProperty({ example: 2, description: "totalInstallments − paidInstallments" })
+	@ApiProperty({
+		example: 2,
+		description: "totalInstallments − paidInstallments (0 when the plan is CANCELLED)",
+	})
 	remainingInstallments!: number;
 
 	@ApiProperty({
@@ -215,7 +218,7 @@ export class InstallmentDetailDto {
 	@ApiProperty({
 		example: 2000,
 		description:
-			"Unpaid principal after the paid installments: French schedule balance for MSCI, purchase × remainingInstallments / total otherwise (0 if PAID_OFF)",
+			"Unpaid principal after the paid installments: French schedule balance for MSCI, purchase × remainingInstallments / total otherwise (0 if PAID_OFF or CANCELLED)",
 	})
 	remainingAmount!: number;
 
@@ -225,7 +228,8 @@ export class InstallmentDetailDto {
 	@ApiProperty({
 		enum: ["ACTIVE", "COMPLETED", "CANCELLED", "PAID_OFF"],
 		example: "ACTIVE",
-		description: "Installment plan status",
+		description:
+			"Current installment plan status. CANCELLED: the purchase was fully refunded and the plan bills nothing more; the rows already billed stay on their statements",
 	})
 	status!: "ACTIVE" | "COMPLETED" | "CANCELLED" | "PAID_OFF";
 

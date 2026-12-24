@@ -286,6 +286,12 @@ export class TransactionsService {
 		return this.prisma.$transaction(async (tx) => {
 			const existing = await this.findOne(id, profileId);
 			this.assertUserManaged(existing);
+			if (existing.refundedPlanId) {
+				throw new BadRequestException(
+					"Refunds of installment purchases cannot be edited. Delete it and record it again " +
+						"through the installment plan refund flow (POST /credit-cards/:id/installment-plans/:planId/refunds)",
+				);
+			}
 
 			// Generate pending statements of every card the payment touches before any
 			// balance effect is reversed or applied (see create)
@@ -432,7 +438,11 @@ export class TransactionsService {
 	async remove(id: string, profileId: string): Promise<void> {
 		return this.prisma.$transaction(async (tx) => {
 			const transaction = await this.findOne(id, profileId);
+			if (transaction.refundedPlanId) {
+				await this.assertRefundDeletable(tx, transaction);
+			}
 			this.assertUserManaged(transaction);
+			await this.assertNoPlanRefunds(tx, transaction);
 
 			// Need account types to reverse balance correctly
 			const account = await this.validateAccountOwnership(tx, transaction.accountId, profileId);
@@ -461,7 +471,78 @@ export class TransactionsService {
 			}
 
 			await tx.transaction.delete({ where: { id } });
+			if (transaction.refundedPlanId) {
+				await this.reopenRefundedPlan(tx, transaction.refundedPlanId);
+			}
 		});
+	}
+
+	// ── Installment plan refunds ──────────────────────────────────────
+
+	/**
+	 * A refund of an installment purchase can be deleted only while no statement cut
+	 * was generated on or after its date: the cut freezes it into a statement and, if it
+	 * cancelled the plan, already stopped billing the plan. Pending cuts are generated
+	 * first, before any balance effect is reversed.
+	 */
+	private async assertRefundDeletable(
+		tx: Prisma.TransactionClient,
+		refund: Transaction,
+	): Promise<void> {
+		await this.statementGeneration.generateForAccount(tx, refund.accountId);
+		const lastCut = await tx.cardStatement.findFirst({
+			where: { creditCard: { accountId: refund.accountId }, isActive: true },
+			orderBy: { periodEnd: "desc" },
+			select: { periodEnd: true },
+		});
+		if (refund.statementId !== null || (lastCut && lastCut.periodEnd >= refund.date)) {
+			throw new BadRequestException(
+				"This refund was already included in a statement cut and can no longer be deleted",
+			);
+		}
+	}
+
+	/**
+	 * The purchase of a plan with refunds cannot be deleted: the plan (and with it the
+	 * link of its refunds) would go away while the credits stay on the card.
+	 */
+	private async assertNoPlanRefunds(
+		tx: Prisma.TransactionClient,
+		transaction: Transaction,
+	): Promise<void> {
+		if (transaction.type !== "EXPENSE") {
+			return;
+		}
+		const refunds = await tx.transaction.count({
+			where: { refundedPlan: { transactionId: transaction.id } },
+		});
+		if (refunds > 0) {
+			throw new BadRequestException(
+				"This purchase has refunds recorded against its installment plan. Delete the refunds first",
+			);
+		}
+	}
+
+	/**
+	 * After a refund is deleted, a plan it had cancelled reopens when the refunds left
+	 * no longer cover the purchase. Safe because the refund was dated after the last
+	 * cut (see assertRefundDeletable), so no cut ever saw the plan cancelled.
+	 */
+	private async reopenRefundedPlan(tx: Prisma.TransactionClient, planId: string): Promise<void> {
+		const plan = await tx.installmentPlan.findFirst({
+			where: { id: planId },
+			include: { transaction: true, refunds: { select: { amount: true } } },
+		});
+		if (plan?.status !== "CANCELLED") {
+			return;
+		}
+		const refunded = plan.refunds.reduce((sum, r) => sum.add(r.amount), new Decimal(0));
+		if (refunded.lt(plan.transaction.amount)) {
+			await tx.installmentPlan.update({
+				where: { id: plan.id },
+				data: { status: "ACTIVE", cancelledAt: null },
+			});
+		}
 	}
 
 	// ── Financial info ────────────────────────────────────────────────

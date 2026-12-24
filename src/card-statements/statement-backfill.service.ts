@@ -84,6 +84,14 @@ function sameValue(a: RawValue, b: RawValue): boolean {
 }
 
 /**
+ * A CANCELLED plan whose cancellation took effect on or before `cut`. Plans cancelled
+ * before cancelledAt existed have none and keep the previous rule (always kept).
+ */
+function cancelledBy(plan: { status: string; cancelledAt: Date | null }, cut: Date): boolean {
+	return plan.status === "CANCELLED" && (!plan.cancelledAt || plan.cancelledAt <= cut);
+}
+
+/**
  * Recomputes already generated CardStatements with the current generation math
  * (interest in balance/PNGI, on-time interest trigger, ADB without financed
  * principal, Banxico minimum payment) and re-applies card payments with the stored
@@ -360,7 +368,11 @@ export class StatementBackfillService {
 	 * payoffRequestedAt is kept, so the cut that billed a payoff recomputes it as one.
 	 * - Billed here: ACTIVE at the cut.
 	 * - Created after this statement: generation never saw it, excluded.
-	 * - Currently PAID_OFF/CANCELLED: kept with that status and updatedAt.
+	 * - Currently PAID_OFF: kept with that status and updatedAt.
+	 * - Currently CANCELLED (full refund) and cancelled on or before this cut: kept, so
+	 *   its principal is released at cancelledAt like generation did. Cancelled after
+	 *   this cut, it was ACTIVE here: billed here (above) unless it had been paid off and
+	 *   reopened, which falls through to the rule below.
 	 * - Otherwise (ACTIVE or COMPLETED now, not billed here, installments left): it
 	 *   was not billable at the cut, so it was paid off then and reopened later. It
 	 *   stays out of PNGI (not ACTIVE) and is financed until its current updatedAt,
@@ -402,7 +414,7 @@ export class StatementBackfillService {
 			const asOfCut = { ...plan, currentMonth: billed };
 			if (billedHere.has(plan.id)) return [{ ...asOfCut, status: "ACTIVE" }];
 			if (plan.createdAt > statement.createdAt) return [];
-			if (plan.status === "PAID_OFF" || plan.status === "CANCELLED") return [asOfCut];
+			if (plan.status === "PAID_OFF" || cancelledBy(plan, statement.periodEnd)) return [asOfCut];
 			return asOfCut.currentMonth < plan.totalMonths ? [{ ...asOfCut, status: "PAID_OFF" }] : [];
 		});
 	}

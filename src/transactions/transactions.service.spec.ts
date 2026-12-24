@@ -1318,7 +1318,11 @@ describe("TransactionsService — INSTALLMENT rows are read-only", () => {
 					.mockResolvedValue({ id: "acc-credit", type: "CREDIT", profileId: "p1" }),
 				update: jest.fn().mockResolvedValue({}),
 			},
-			transaction: { delete: jest.fn().mockResolvedValue({}), update: jest.fn() },
+			transaction: {
+				delete: jest.fn().mockResolvedValue({}),
+				update: jest.fn(),
+				count: jest.fn().mockResolvedValue(0),
+			},
 		};
 		prisma = {
 			transaction: { findFirst: jest.fn() },
@@ -1390,6 +1394,165 @@ describe("TransactionsService — INSTALLMENT rows are read-only", () => {
 			data: { balance: { increment: -1000 } },
 		});
 		expect(tx.transaction.delete).toHaveBeenCalledWith({ where: { id: "tx-1" } });
+	});
+});
+
+describe("TransactionsService — refunds of installment purchases", () => {
+	let service: TransactionsService;
+	let prisma: { transaction: { findFirst: jest.Mock }; $transaction: jest.Mock };
+	let tx: Record<string, Record<string, jest.Mock>>;
+	let gen: { generateForAccount: jest.Mock };
+	const calls: string[] = [];
+	const refundDate = new Date(2026, 10, 3, 12);
+
+	function plan(over: Record<string, unknown> = {}) {
+		return {
+			id: "plan-1",
+			status: "CANCELLED",
+			cancelledAt: refundDate,
+			transaction: { id: "tx-purchase", amount: new Decimal(12000) },
+			refunds: [],
+			...over,
+		};
+	}
+
+	beforeEach(async () => {
+		calls.length = 0;
+		tx = {
+			account: {
+				findFirst: jest
+					.fn()
+					.mockResolvedValue({ id: "acc-credit", type: "CREDIT", profileId: "p1" }),
+				update: jest.fn().mockImplementation(async () => {
+					calls.push("balance");
+				}),
+			},
+			transaction: {
+				delete: jest.fn().mockResolvedValue({}),
+				update: jest.fn(),
+				count: jest.fn().mockResolvedValue(0),
+			},
+			cardStatement: {
+				findFirst: jest.fn().mockResolvedValue({ periodEnd: new Date(2026, 9, 15, 23, 59) }),
+			},
+			installmentPlan: {
+				findFirst: jest.fn().mockResolvedValue(plan()),
+				update: jest.fn(),
+			},
+		};
+		gen = {
+			generateForAccount: jest.fn().mockImplementation(async () => {
+				calls.push("generate");
+			}),
+		};
+		prisma = {
+			transaction: {
+				findFirst: jest.fn().mockResolvedValue({
+					id: "refund-1",
+					accountId: "acc-credit",
+					destinationAccountId: null,
+					categoryId: null,
+					type: "INCOME",
+					amount: new Decimal(12000),
+					description: "Laptop (refund)",
+					note: null,
+					date: refundDate,
+					statementId: null,
+					parentTransactionId: null,
+					refundedPlanId: "plan-1",
+				}),
+			},
+			$transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)),
+		};
+		const module: TestingModule = await Test.createTestingModule({
+			providers: [
+				TransactionsService,
+				{ provide: StatementGenerationService, useValue: gen },
+				{ provide: PrismaService, useValue: prisma },
+				{ provide: CreditCalculationService, useValue: {} },
+			],
+		}).compile();
+		service = module.get(TransactionsService);
+	});
+
+	it("rejects editing a refund row with 400", async () => {
+		await expect(service.update("refund-1", "p1", { description: "x" })).rejects.toThrow(
+			"installment plan refund flow",
+		);
+		expect(tx.account.update).not.toHaveBeenCalled();
+		expect(tx.transaction.update).not.toHaveBeenCalled();
+	});
+
+	it("deletes a refund before the next cut, reverses the credit and reopens the plan", async () => {
+		await service.remove("refund-1", "p1");
+
+		// Pending cuts are generated before the balance effect is reversed
+		expect(calls).toEqual(["generate", "balance"]);
+		expect(gen.generateForAccount).toHaveBeenCalledWith(tx, "acc-credit");
+		// INCOME into a card reversed: the debt grows back by the refund
+		expect(tx.account.update).toHaveBeenCalledWith({
+			where: { id: "acc-credit" },
+			data: { balance: { decrement: -12000 } },
+		});
+		expect(tx.transaction.delete).toHaveBeenCalledWith({ where: { id: "refund-1" } });
+		expect(tx.installmentPlan.update).toHaveBeenCalledWith({
+			where: { id: "plan-1" },
+			data: { status: "ACTIVE", cancelledAt: null },
+		});
+	});
+
+	it("keeps the plan cancelled when the remaining refunds still cover the purchase", async () => {
+		tx.installmentPlan.findFirst.mockResolvedValue(
+			plan({ refunds: [{ amount: new Decimal(12000) }] }),
+		);
+
+		await service.remove("refund-1", "p1");
+
+		expect(tx.transaction.delete).toHaveBeenCalled();
+		expect(tx.installmentPlan.update).not.toHaveBeenCalled();
+	});
+
+	it("does not touch an ACTIVE plan when a partial refund is deleted", async () => {
+		tx.installmentPlan.findFirst.mockResolvedValue(plan({ status: "ACTIVE", cancelledAt: null }));
+
+		await service.remove("refund-1", "p1");
+
+		expect(tx.transaction.delete).toHaveBeenCalled();
+		expect(tx.installmentPlan.update).not.toHaveBeenCalled();
+	});
+
+	it("rejects deleting a refund once a cut was generated on or after its date", async () => {
+		tx.cardStatement.findFirst.mockResolvedValue({ periodEnd: new Date(2026, 10, 15, 23, 59) });
+
+		await expect(service.remove("refund-1", "p1")).rejects.toThrow(
+			"already included in a statement cut",
+		);
+		expect(gen.generateForAccount).toHaveBeenCalled();
+		expect(tx.account.update).not.toHaveBeenCalled();
+		expect(tx.transaction.delete).not.toHaveBeenCalled();
+		expect(tx.installmentPlan.update).not.toHaveBeenCalled();
+	});
+
+	it("rejects deleting the purchase of a plan with refunds", async () => {
+		prisma.transaction.findFirst.mockResolvedValue({
+			id: "tx-purchase",
+			accountId: "acc-credit",
+			destinationAccountId: null,
+			type: "EXPENSE",
+			amount: new Decimal(12000),
+			date: new Date(2026, 10, 1),
+			statementId: null,
+			parentTransactionId: null,
+			refundedPlanId: null,
+		});
+		tx.transaction.count.mockResolvedValue(1);
+
+		await expect(service.remove("tx-purchase", "p1")).rejects.toThrow("Delete the refunds first");
+		expect(tx.transaction.count).toHaveBeenCalledWith({
+			where: { refundedPlan: { transactionId: "tx-purchase" } },
+		});
+		expect(tx.account.update).not.toHaveBeenCalled();
+		expect(tx.transaction.delete).not.toHaveBeenCalled();
 	});
 });
 

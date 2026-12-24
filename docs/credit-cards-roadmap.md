@@ -24,6 +24,7 @@ Research backing this plan: `docs/reports/Funcionamiento tarjetas de crédito M�
 | PR7 | `3d1f203` | Automatic fees: annual fee (once per year, in `annualFeeMonth`) and late payment fee (capped at the unpaid minimum). Generated and imported statements can no longer be hard-deleted. | `20261218150000` |
 | PR8 (MSCI) | branch `feat/msci-french-amortization` (not merged yet) | MSCI plans amortize with the French method (annual / 12) and bill 16% IVA on each period's interest on top of the fixed installment. Existing MSCI plans are marked `LEGACY_FLAT` and keep billing as before. | `20261222120000` (not applied yet) |
 | PR8 (payoff) | branch `feat/installment-plan-payoff` (not merged yet) | Early payoff of a single MSI/MSCI plan: the user requests it and the next cut bills the remaining principal as the final installment; the plan becomes `PAID_OFF`. | `20261223120000` (not applied yet) |
+| PR8 (refund) | branch `feat/installment-plan-refund` (not merged yet) | Refunds of an MSI/MSCI purchase: a credit on the card linked to the plan; a full refund cancels the plan (`CANCELLED`, `cancelledAt`), a partial refund leaves it unchanged. | `20261224120000` (not applied yet) |
 
 All migrations up to PR7 are applied to the Supabase database. The backfill was run with `--apply` after PR3. A dry-run after every later step reported 0 diffs.
 
@@ -92,9 +93,21 @@ Contradicted by evidence:
   - Auto payoff interplay: if a payment clears the card before the cut, `payOffInstallmentPlans` marks the plan `PAID_OFF` and the request is moot (not billed). If that payment is undone and the plan reopens, `payoffRequestedAt` is still set, so the next cut bills the payoff. Accepted.
 - **Auto payoff when the whole balance reaches 0** (`payOffInstallmentPlans`): varies by issuer (some keep billing, BBVA nets saldo a favor). Consider a per-card setting.
 - **Missed installment — verified, no change needed.** C34 3.10: an unpaid installment rolls into the revolving balance (ordinary-interest base next period) and future installments cannot be accelerated before the credit is past due. Savy already does this: `currentMonth` advances at each cut, so the billed principal leaves `remainingPrincipal` and an unpaid installment stays in `account.balance` as revolving (PNGI, minimum, ADB); future installments are never accelerated.
-- **Cancel / refund an MSI or MSCI purchase.**
-  - No primary source on billed vs unbilled installments or partial refunds; this stays a product decision.
-  - `InstallmentPlanStatus.CANCELLED` exists, but no code path sets it. `financed-principal.util.ts` already supports CANCELLED via `updatedAt`.
+- **Cancel / refund an MSI or MSCI purchase — shipped on branch `feat/installment-plan-refund` (migration `20261224120000_installment_plan_refunds`, not applied yet).**
+  - **No primary source** covers how banks treat billed vs unbilled installments or partial refunds of a plan. **Product decision (2026-12-24):**
+    - **Full refund** (the cumulative refunds reach the purchase amount): the plan becomes `CANCELLED`, effective at the refund date (`InstallmentPlan.cancelledAt`), and stops billing installments and MSCI interest/IVA. Installments already billed stay on their statements; if they were paid, the difference ends up as saldo a favor. **MSCI interest already billed is not refunded.**
+    - **Partial refund**: a credit to the card linked to the plan; the plan keeps billing unchanged (the credit behaves as saldo a favor). No schedule recomputation.
+    - **Budgets**: the refund is an INCOME without a category, so it does not count in any budget. Installments already billed keep counting as spending of the purchase category (accepted).
+  - Money: the purchase principal P is in `account.balance` from day one, and the unbilled principal R is excluded from revolving (ADB and PNGI) while the plan is ACTIVE. A full refund credits P and releases R on the same date, so revolving debt changes by −(P − R), the principal already billed.
+  - Endpoint (`:id` = CreditCard id; generates the card's missing statements first): `POST /credit-cards/:id/installment-plans/:planId/refunds` with `{ amount, date?, description? }`.
+    - `amount` > 0 with at most 2 decimals; previous refunds + `amount` ≤ purchase amount (400 otherwise).
+    - `date` (ISO, default now): after the last generated cut (frozen statements never change), not in the future and not before the purchase (400).
+    - The plan must be ACTIVE (400 otherwise: a refund of a finished plan is an ordinary INCOME on the card through `/transactions`); inactive card 400; plan not on the user's card 404.
+    - Writes an INCOME on the card account (`refundedPlanId` = plan, no category, description `"<purchase> (refund)"` by default) and lowers `account.balance` like any INCOME into a card. On a full refund: `status = CANCELLED`, `cancelledAt` = latest refund date, `payoffRequestedAt` cleared.
+    - Response: `{ refund, plan }`; the plan DTO (also in `GET .../installment-plans`, which stays ACTIVE-only) now has `refundedAmount` and `cancelledAt`.
+  - Auto payoff: like any INCOME into a card, a refund never triggers `payOffInstallmentPlans` (only PAYMENTs do), even if it leaves the balance ≤ 0. The other plans keep billing; the saldo a favor covers them.
+  - Statements: generation does not bill CANCELLED plans; `financedPrincipalForPeriod` releases their principal at `cancelledAt` (`updatedAt` only for legacy CANCELLED rows without it). A refund before the previous due date counts as an on-time credit ("pagos y abonos") like any refund. Statement detail: a CANCELLED plan keeps its billed/paid counts, `remainingInstallments` and `remainingAmount` are 0, `status` = `CANCELLED`. Backfill: `plansAsOfCut` keeps a plan cancelled on or before the cut (released at `cancelledAt`); earlier cuts billed it as ACTIVE. 0 diffs for refunded and non-refunded plans.
+  - Refund rows are system-managed: `PATCH /transactions/:id` returns 400. `DELETE /transactions/:id` is allowed only while no cut was generated on or after the refund date (pending cuts are generated first); it reverses the credit and reopens a plan it had cancelled (ACTIVE, `cancelledAt = null`; a cleared payoff request is not restored). Deleting the purchase of a plan with refunds returns 400 (delete the refunds first). `refundedPlanId` uses `onDelete: SetNull`, so a refund that loses its plan stays as an ordinary credit.
 - **Reverting `PAID_OFF`:** a plan reopened after a payment is deleted does not catch up on installments for the cuts that passed while it was paid off.
 
 ### PR9 — Bank fidelity corrections
@@ -131,7 +144,6 @@ Contradicted by evidence:
 - **Saldo a favor:** model overpayments as a 0% credit balance, netted against next charges and refunded on cancellation (BBVA, Nu).
 - **Shared timezone helpers:** `income-generation` and `recurring-expenses` still have private timezone helpers; move them to `src/common/utils/timezone.util.ts`.
 - **Tests:**
-  - CANCELLED-plan boundaries in `financed-principal.util`.
   - A catch-up cap of 0.
   - MSI validation branches in the plan import.
   - Pre-existing failure: `accounts.service.spec.ts` › `QueryAccountsDto` "rejects an invalid type value". `SAVINGS` is now a valid type, so the test is stale.
@@ -156,6 +168,7 @@ Contradicted by evidence:
 | Statement view | Show `minPaymentWithInstallments`, `isEstimated` ("approximate interest") and `isImported`. |
 | Installment detail | Money fields are numbers (they were strings). Paid/billed counts include imported months. |
 | Installment plans | List a card's active plans (`GET /credit-cards/:id/installment-plans`) with the payoff amount; request or cancel an early payoff (`PATCH .../:planId/pay-off`, `.../:planId/cancel-pay-off`). Show the pending request until the next cut and the `(N/N, payoff)` row in the statement. |
+| Installment refunds | "Register refund" action on an active plan (`POST /credit-cards/:id/installment-plans/:planId/refunds`, `{ amount, date?, description? }`), capped at `purchaseAmount − refundedAmount`. Explain that a full refund cancels the plan (billed installments and MSCI interest stay) and a partial one is a credit. Show `refundedAmount`; show CANCELLED plans in the statement detail with 0 remaining. Refund rows (`refundedPlanId`) are not editable; deletion only before the next cut. |
 | Card form | New fields: `cashAdvanceFeeRate`, `annualFee`, `annualFeeMonth` (required when `annualFee > 0`), `lateFee`. |
 | Card registration | Optional **last statement** section (`lastStatement`): cut date, saldo deudor total, PNGI, minimum payment, due date, amount paid, payment date, and the list of running MSI/MSCI plans. Warn the user not to also record the same payment as a separate transaction. |
 | Transactions | Show the cash-advance fee row (read-only, `parentTransactionId`). Handle the over-limit 400 on transfers and payments drawn from a card. |
