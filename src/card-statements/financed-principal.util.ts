@@ -14,6 +14,8 @@ export interface FinancedPlan {
 	totalMonths: number;
 	currentMonth: number;
 	updatedAt: Date;
+	/** Effective cancellation date of a CANCELLED plan (null on plans cancelled before it existed). */
+	cancelledAt?: Date | null;
 	transaction: { amount: Decimal; date: Date };
 	/** FRENCH MSCI plans need type, amortization, interestRate and monthlyAmount; others are linear. */
 	type?: InstallmentPlanType;
@@ -34,7 +36,9 @@ export interface FinancedPrincipal {
  * balance for FRENCH MSCI plans, purchase × (totalMonths - currentMonth) / totalMonths
  * for MSI and LEGACY_FLAT MSCI.
  */
-export function remainingPrincipal(plan: Omit<FinancedPlan, "status" | "updatedAt">): Decimal {
+export function remainingPrincipal(
+	plan: Omit<FinancedPlan, "status" | "updatedAt" | "cancelledAt">,
+): Decimal {
 	return planRemainingPrincipal(
 		{
 			type: plan.type ?? "MSI",
@@ -55,11 +59,14 @@ export function remainingPrincipal(plan: Omit<FinancedPlan, "status" | "updatedA
  * Rule per plan (currentMonth is read BEFORE this cut's billing, so the
  * mensualidad billed at this cut is still financed during the period):
  * - ACTIVE: the remaining principal is financed from the purchase day on.
- * - PAID_OFF / CANCELLED: financed from the purchase day until `updatedAt` (the
- *   moment the status changed; nothing updates these plans afterwards). From that
- *   day the principal is revolving again, so it is released back into the walk.
- *   Their currentMonth is frozen, so periods caught up after the status change may
- *   treat already-due mensualidades as financed (undercharges, never overcharges).
+ * - PAID_OFF: financed from the purchase day until `updatedAt` (the moment the
+ *   status changed; nothing updates these plans afterwards).
+ * - CANCELLED (full refund): financed until `cancelledAt`, the refund date, which is
+ *   the same day the refund credit enters the walk. `updatedAt` is only a fallback
+ *   for plans cancelled before cancelledAt existed.
+ * From the release day the principal is revolving again, so it goes back into the
+ * walk. currentMonth is frozen at the status change, so periods caught up after it
+ * may treat already-due mensualidades as financed (undercharges, never overcharges).
  * - COMPLETED: everything was billed, the remaining principal is 0.
  */
 export function financedPrincipalForPeriod(
@@ -73,7 +80,7 @@ export function financedPrincipalForPeriod(
 	for (const plan of plans) {
 		const remaining = remainingPrincipal(plan);
 		const from = plan.transaction.date;
-		const until = plan.status === "ACTIVE" ? null : plan.updatedAt;
+		const until = releaseDate(plan);
 		if (
 			plan.status === "COMPLETED" ||
 			remaining.lte(0) ||
@@ -94,4 +101,15 @@ export function financedPrincipalForPeriod(
 	}
 
 	return { opening, movements };
+}
+
+/** When the financed principal of a plan stops being financed (null = still financed). */
+function releaseDate(plan: FinancedPlan): Date | null {
+	if (plan.status === "ACTIVE") {
+		return null;
+	}
+	if (plan.status === "CANCELLED") {
+		return plan.cancelledAt ?? plan.updatedAt;
+	}
+	return plan.updatedAt;
 }

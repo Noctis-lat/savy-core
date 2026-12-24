@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Patch } from "@nestjs/common";
+import { Body, Controller, Get, Param, Patch, Post } from "@nestjs/common";
 import { ApiBearerAuth, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { CurrentUser } from "../auth/current-user.decorator";
 import {
@@ -7,7 +7,11 @@ import {
 	ApiSuccessResponse,
 } from "../common/decorators/api-response.decorator";
 import type { Profile } from "../generated/prisma/client";
-import { InstallmentPlanResponseDto } from "./dto/installment-plan.dto";
+import {
+	CreateInstallmentPlanRefundDto,
+	InstallmentPlanRefundResponseDto,
+	InstallmentPlanResponseDto,
+} from "./dto/installment-plan.dto";
 import { InstallmentPlansService } from "./installment-plans.service";
 
 /**
@@ -80,5 +84,31 @@ export class InstallmentPlansController {
 		@CurrentUser() profile: Profile,
 	) {
 		return this.installmentPlansService.cancelPayoff(id, planId, profile.id);
+	}
+
+	@Post(":planId/refunds")
+	@ApiOperation({
+		summary:
+			"Record a refund (devolución) of an installment purchase: partial refunds are credits to the card; reaching the purchase amount cancels the plan",
+	})
+	@ApiSuccessResponse(
+		201,
+		InstallmentPlanRefundResponseDto,
+		"Returns the INCOME recorded on the card and the plan (CANCELLED when fully refunded)",
+	)
+	@ApiErrorResponse(
+		400,
+		"Plan not active, refunds above the purchase amount, date on or before the last cut, in the future or before the purchase, or inactive card",
+	)
+	@ApiErrorResponse(401, "Unauthorized")
+	@ApiErrorResponse(404, "Credit card or installment plan not found")
+	@ApiErrorResponse(500, "Internal server error")
+	async recordRefund(
+		@Param("id") id: string,
+		@Param("planId") planId: string,
+		@Body() dto: CreateInstallmentPlanRefundDto,
+		@CurrentUser() profile: Profile,
+	) {
+		return this.installmentPlansService.recordRefund(id, planId, profile.id, dto);
 	}
 }

@@ -16,7 +16,7 @@ function plan(status: InstallmentPlanStatus, currentMonth: number, date: Date, u
 	};
 }
 
-function run(plans: ReturnType<typeof plan>[]) {
+function run(plans: Array<ReturnType<typeof plan> & { cancelledAt?: Date | null }>) {
 	const { opening, movements } = financedPrincipalForPeriod(plans, START, END);
 	return {
 		opening: opening.toString(),
@@ -42,6 +42,31 @@ describe("financedPrincipalForPeriod", () => {
 		expect(run([plan("PAID_OFF", 1, new Date(2026, 7, 1), payoff)])).toEqual({
 			opening: "2000",
 			movements: [[payoff, "2000"]],
+		});
+	});
+
+	it("releases a CANCELLED plan on cancelledAt, not on its later updatedAt", () => {
+		const cancelledAt = new Date(2026, 9, 1);
+		const cancelled = {
+			...plan("CANCELLED", 1, new Date(2026, 7, 1), new Date(2026, 10, 20)),
+			cancelledAt,
+		};
+		expect(run([cancelled])).toEqual({ opening: "2000", movements: [[cancelledAt, "2000"]] });
+	});
+
+	it("ignores a plan cancelled before the period even if it was updated later", () => {
+		const cancelled = {
+			...plan("CANCELLED", 1, new Date(2026, 7, 1), new Date(2026, 9, 1)),
+			cancelledAt: new Date(2026, 8, 10),
+		};
+		expect(run([cancelled])).toEqual({ opening: "0", movements: [] });
+	});
+
+	it("falls back to updatedAt for a CANCELLED plan without cancelledAt", () => {
+		const updatedAt = new Date(2026, 9, 3);
+		expect(run([plan("CANCELLED", 1, new Date(2026, 7, 1), updatedAt)])).toEqual({
+			opening: "2000",
+			movements: [[updatedAt, "2000"]],
 		});
 	});
 
