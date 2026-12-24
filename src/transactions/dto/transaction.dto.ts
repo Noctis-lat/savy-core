@@ -289,6 +289,15 @@ export class TransactionResponseDto {
 			"16% IVA on installmentInterest, billed on top of the row amount (same rows; null otherwise)",
 	})
 	installmentIva?: number | null;
+
+	@ApiPropertyOptional({
+		example: "plan-uuid",
+		nullable: true,
+		type: String,
+		description:
+			"Installment plan whose purchase this INCOME refunds (recorded through POST /credit-cards/:id/installment-plans/:planId/refunds; it cannot be edited, only deleted before the next cut)",
+	})
+	refundedPlanId?: string | null;
 }
 
 export class TransactionsInfoDto {

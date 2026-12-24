@@ -175,6 +175,9 @@ model Transaction {
   // System-generated fee row (e.g. cash advance commission): the transaction that triggered it
   parentTransactionId String?         @map("parent_transaction_id")
 
+  // INCOME on a credit card recorded as a refund of an installment purchase (see InstallmentPlan.refunds)
+  refundedPlanId      String?         @map("refunded_plan_id")
+
   account            Account   @relation("AccountTransactions", fields: [accountId], references: [id], onDelete: Cascade)
   destinationAccount Account?  @relation("DestinationTransactions", fields: [destinationAccountId], references: [id], onDelete: SetNull)
   category           Category? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
@@ -187,6 +190,8 @@ model Transaction {
   paidOffPlans       InstallmentPlan[] @relation("PlanPayoff")
   parentTransaction  Transaction?      @relation("TransactionFees", fields: [parentTransactionId], references: [id], onDelete: Cascade)
   feeTransactions    Transaction[]     @relation("TransactionFees")
+  // SetNull: if the plan ever goes away the credit stays as an ordinary INCOME, so balances hold
+  refundedPlan       InstallmentPlan?  @relation("PlanRefunds", fields: [refundedPlanId], references: [id], onDelete: SetNull)
 
   @@index([accountId, date])
   @@index([destinationAccountId])
@@ -196,6 +201,7 @@ model Transaction {
   @@index([incomeSourceId])
   @@index([recurringExpenseId])
   @@index([appliedStatementId])
+  @@index([refundedPlanId])
   @@index([parentTransactionId])
   @@map("transactions")
 }
@@ -433,12 +439,16 @@ model InstallmentPlan {
   // Early payoff requested by the user: the next cut bills the remaining principal as the
   // final installment and the plan becomes PAID_OFF. Kept afterwards as the audit trail
   payoffRequestedAt DateTime?           @map("payoff_requested_at")
+  // CANCELLED plans: date of the refund that completed the purchase amount. From then on the
+  // plan bills nothing and its unbilled principal is revolving debt again
+  cancelledAt   DateTime?             @map("cancelled_at")
   createdAt     DateTime              @default(now()) @map("created_at")
   updatedAt     DateTime              @updatedAt @map("updated_at")
 
   transaction  Transaction   @relation("PlanPurchase", fields: [transactionId], references: [id], onDelete: Cascade)
   installments Transaction[] @relation("PlanInstallments")
   paidOffBy    Transaction?  @relation("PlanPayoff", fields: [paidOffByTransactionId], references: [id], onDelete: SetNull)
+  refunds      Transaction[] @relation("PlanRefunds")
 
   @@index([transactionId])
   @@map("installment_plans")

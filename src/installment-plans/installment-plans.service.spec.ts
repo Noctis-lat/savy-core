@@ -7,7 +7,9 @@ import { InstallmentPlansService } from "./installment-plans.service";
 
 const Decimal = Prisma.Decimal;
 
-const CARD = { accountId: "acct-1", isActive: true };
+const NOW = new Date("2026-11-03T12:00:00.000Z");
+
+const CARD = { id: "card-1", accountId: "acct-1", isActive: true };
 
 function makePlan(over: Record<string, unknown> = {}) {
 	return {
@@ -23,6 +25,8 @@ function makePlan(over: Record<string, unknown> = {}) {
 		status: "ACTIVE",
 		paidOffByTransactionId: null,
 		payoffRequestedAt: null,
+		cancelledAt: null,
+		refunds: [],
 		createdAt: new Date("2026-10-05T00:00:00.000Z"),
 		updatedAt: new Date("2026-10-05T00:00:00.000Z"),
 		transaction: {
@@ -40,6 +44,9 @@ describe("InstallmentPlansService", () => {
 	let tx: {
 		creditCard: { findFirst: jest.Mock };
 		installmentPlan: { findMany: jest.Mock; findFirst: jest.Mock; update: jest.Mock };
+		cardStatement: { findFirst: jest.Mock };
+		transaction: { create: jest.Mock };
+		account: { update: jest.Mock };
 	};
 	let generation: { generateForAccount: jest.Mock };
 	const calls: string[] = [];
@@ -59,6 +66,18 @@ describe("InstallmentPlansService", () => {
 				}),
 				update: jest.fn().mockImplementation(async ({ data }) => makePlan(data)),
 			},
+			cardStatement: {
+				findFirst: jest.fn().mockResolvedValue({ periodEnd: new Date("2026-10-15T23:59:59.999Z") }),
+			},
+			transaction: {
+				create: jest.fn().mockImplementation(async ({ data }) => ({
+					id: "refund-1",
+					statementId: null,
+					createdAt: NOW,
+					...data,
+				})),
+			},
+			account: { update: jest.fn() },
 		};
 		generation = {
 			generateForAccount: jest.fn().mockImplementation(async () => {
@@ -108,8 +127,24 @@ describe("InstallmentPlansService", () => {
 					interestRate: null,
 					remainingPrincipal: 9000,
 					payoffRequestedAt: null,
+					refundedAmount: 0,
+					cancelledAt: null,
 				},
 			]);
+		});
+
+		it("reports the refunds recorded against each plan", async () => {
+			tx.installmentPlan.findMany.mockResolvedValue([
+				makePlan({ refunds: [{ amount: new Decimal("250.50"), date: NOW }] }),
+			]);
+
+			const [plan] = await service.findActive("card-1", "profile-1");
+
+			expect(tx.installmentPlan.findMany.mock.calls[0][0].include).toEqual({
+				transaction: true,
+				refunds: { select: { amount: true, date: true } },
+			});
+			expect(plan.refundedAmount).toBe(250.5);
 		});
 
 		it("returns the French schedule balance as the remaining principal of FRENCH MSCI", async () => {
@@ -248,6 +283,172 @@ describe("InstallmentPlansService", () => {
 			await expect(service.cancelPayoff("card-1", "plan-1", "profile-2")).rejects.toThrow(
 				NotFoundException,
 			);
+		});
+	});
+
+	describe("recordRefund", () => {
+		beforeEach(() => {
+			jest.spyOn(Date, "now").mockReturnValue(NOW.getTime());
+		});
+		afterEach(() => {
+			jest.restoreAllMocks();
+		});
+
+		it("cancels the plan when the purchase is fully refunded", async () => {
+			const result = await service.recordRefund("card-1", "plan-1", "profile-1", {
+				amount: 12000,
+			});
+
+			expect(calls).toEqual(["generate", "read"]);
+			expect(tx.cardStatement.findFirst.mock.calls[0][0].where).toEqual({
+				creditCardId: "card-1",
+				isActive: true,
+			});
+			expect(tx.transaction.create.mock.calls[0][0].data).toEqual({
+				accountId: "acct-1",
+				type: "INCOME",
+				amount: new Decimal(12000),
+				description: "Laptop (refund)",
+				date: NOW,
+				categoryId: null,
+				refundedPlanId: "plan-1",
+			});
+			expect(tx.installmentPlan.update.mock.calls[0][0]).toMatchObject({
+				where: { id: "plan-1" },
+				data: { status: "CANCELLED", cancelledAt: NOW, payoffRequestedAt: null },
+			});
+			expect(result.plan).toMatchObject({ status: "CANCELLED", cancelledAt: NOW });
+			expect(result.refund).toEqual({
+				id: "refund-1",
+				accountId: "acct-1",
+				type: "INCOME",
+				amount: 12000,
+				description: "Laptop (refund)",
+				date: NOW,
+				refundedPlanId: "plan-1",
+				statementId: null,
+				createdAt: NOW,
+			});
+		});
+
+		it("applies the credit to the card balance once, like an INCOME into a card", async () => {
+			await service.recordRefund("card-1", "plan-1", "profile-1", { amount: 1500.25 });
+
+			expect(tx.account.update).toHaveBeenCalledTimes(1);
+			expect(tx.account.update).toHaveBeenCalledWith({
+				where: { id: "acct-1" },
+				data: { balance: { decrement: 1500.25 } },
+			});
+		});
+
+		it("keeps the plan ACTIVE on a partial refund and reports the refunded amount", async () => {
+			const result = await service.recordRefund("card-1", "plan-1", "profile-1", {
+				amount: 4000,
+				description: "Returned the charger",
+			});
+
+			expect(tx.installmentPlan.update).not.toHaveBeenCalled();
+			expect(tx.transaction.create.mock.calls[0][0].data.description).toBe("Returned the charger");
+			expect(result.plan).toMatchObject({
+				status: "ACTIVE",
+				cancelledAt: null,
+				refundedAmount: 4000,
+				remainingInstallments: 9,
+				remainingPrincipal: 9000,
+			});
+		});
+
+		it("cancels at the second of two partial refunds that sum to the purchase", async () => {
+			const first = new Date("2026-10-20T12:00:00.000Z");
+			tx.installmentPlan.findFirst.mockResolvedValue(
+				makePlan({ refunds: [{ amount: new Decimal(5000), date: first }] }),
+			);
+			const date = "2026-11-01T12:00:00.000Z";
+
+			await service.recordRefund("card-1", "plan-1", "profile-1", { amount: 7000, date });
+
+			expect(tx.installmentPlan.update.mock.calls[0][0].data).toEqual({
+				status: "CANCELLED",
+				cancelledAt: new Date(date),
+				payoffRequestedAt: null,
+			});
+		});
+
+		it("cancels at the latest refund date when an earlier-dated refund completes it", async () => {
+			const later = new Date("2026-11-02T12:00:00.000Z");
+			tx.installmentPlan.findFirst.mockResolvedValue(
+				makePlan({ refunds: [{ amount: new Decimal(5000), date: later }] }),
+			);
+
+			await service.recordRefund("card-1", "plan-1", "profile-1", {
+				amount: 7000,
+				date: "2026-10-20T12:00:00.000Z",
+			});
+
+			expect(tx.installmentPlan.update.mock.calls[0][0].data.cancelledAt).toEqual(later);
+		});
+
+		it("rejects refunds above the purchase amount", async () => {
+			tx.installmentPlan.findFirst.mockResolvedValue(
+				makePlan({ refunds: [{ amount: new Decimal(11000), date: NOW }] }),
+			);
+
+			await expect(
+				service.recordRefund("card-1", "plan-1", "profile-1", { amount: 1000.01 }),
+			).rejects.toThrow("at most 1000.00 can still be refunded");
+			expect(tx.transaction.create).not.toHaveBeenCalled();
+			expect(tx.account.update).not.toHaveBeenCalled();
+		});
+
+		it.each(["COMPLETED", "CANCELLED", "PAID_OFF"])("rejects a %s plan", async (status) => {
+			tx.installmentPlan.findFirst.mockResolvedValue(makePlan({ status }));
+
+			await expect(
+				service.recordRefund("card-1", "plan-1", "profile-1", { amount: 100 }),
+			).rejects.toThrow("ordinary INCOME on the card through /transactions");
+			expect(tx.transaction.create).not.toHaveBeenCalled();
+		});
+
+		it("throws NotFoundException for a plan of another card or profile", async () => {
+			tx.installmentPlan.findFirst.mockResolvedValue(null);
+			await expect(
+				service.recordRefund("card-1", "plan-x", "profile-1", { amount: 100 }),
+			).rejects.toThrow(NotFoundException);
+
+			tx.creditCard.findFirst.mockResolvedValue(null);
+			await expect(
+				service.recordRefund("card-1", "plan-1", "profile-2", { amount: 100 }),
+			).rejects.toThrow(NotFoundException);
+			expect(tx.transaction.create).not.toHaveBeenCalled();
+		});
+
+		it("rejects refunds on an inactive card", async () => {
+			tx.creditCard.findFirst.mockResolvedValue({ ...CARD, isActive: false });
+
+			await expect(
+				service.recordRefund("card-1", "plan-1", "profile-1", { amount: 100 }),
+			).rejects.toThrow(BadRequestException);
+			expect(tx.transaction.create).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			["in the future", "2026-11-03T12:00:00.001Z", "cannot be in the future"],
+			["before the purchase", "2026-10-05T17:59:59.999Z", "before the purchase date"],
+			["on the last cut", "2026-10-15T23:59:59.999Z", "after the last statement cut"],
+		])("rejects a date %s", async (_label, date, message) => {
+			await expect(
+				service.recordRefund("card-1", "plan-1", "profile-1", { amount: 100, date }),
+			).rejects.toThrow(message);
+			expect(tx.transaction.create).not.toHaveBeenCalled();
+		});
+
+		it("accepts a refund dated right after the last cut", async () => {
+			await service.recordRefund("card-1", "plan-1", "profile-1", {
+				amount: 100,
+				date: "2026-10-16T00:00:00.000Z",
+			});
+
+			expect(tx.transaction.create).toHaveBeenCalledTimes(1);
 		});
 	});
 });
