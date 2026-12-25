@@ -9,6 +9,7 @@ import type {
 import { importOpeningStatement } from "../credit-cards/opening-statement";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import type { CreateTransactionDto } from "../transactions/dto/transaction.dto";
 import { TransactionsService } from "../transactions/transactions.service";
 import { netCardDebtDelta } from "./card-debt-delta.util";
 import { StatementBackfillService } from "./statement-backfill.service";
@@ -115,7 +116,9 @@ class FakeDb {
 			row[key] =
 				isObj(v) && "increment" in v
 					? new Decimal(row[key] as Decimal).add(v.increment as number)
-					: v;
+					: isObj(v) && "decrement" in v
+						? new Decimal(row[key] as Decimal).sub(v.decrement as number)
+						: v;
 		}
 	}
 
@@ -890,6 +893,245 @@ describe("StatementBackfillService (integration)", () => {
 
 		expect(summary.failures).toEqual([{ cardId: card.id, error: "boom" }]);
 		expect(summary.cards.map((c) => c.cardId)).toEqual([other.id]);
+	});
+});
+
+// ─── Plans billed by their status at the cut ────────────────────────────
+
+describe("Installment plans billed by their status at a late-generated cut (integration)", () => {
+	const PROFILE_ID = "profile-1";
+	const DEBIT_ID = "acc-debit";
+	const msi = { type: "MSI", monthlyAmount: new Decimal(400), interestRate: null };
+	const french = {
+		type: "MSCI",
+		amortization: "FRENCH",
+		monthlyAmount: new Decimal("416.11"), // 1,200 at 24% annual (2% monthly) over 3
+		interestRate: new Decimal("0.24"),
+	};
+
+	let db: FakeDb;
+	let h: Harness;
+	let card: { id: string; accountId: string };
+
+	/** Empty database with the card and the debit account that pays it. */
+	async function reset(): Promise<void> {
+		db = new FakeDb();
+		card = seedCard(db, "card-a");
+		db.tables.account.push({
+			id: DEBIT_ID,
+			profileId: PROFILE_ID,
+			type: "DEBIT",
+			balance: new Decimal(100000),
+		});
+		h = await buildHarness(db);
+	}
+
+	beforeEach(reset);
+
+	/** Runs `fn` with the clock pinned to `now`, like a request served that day. */
+	async function at<T>(now: Date, fn: () => Promise<T>): Promise<T> {
+		const realNow = Date.now;
+		Date.now = jest.fn(() => now.getTime());
+		try {
+			return await fn();
+		} finally {
+			Date.now = realNow;
+		}
+	}
+
+	/** POST /transactions of a PAYMENT from the debit account to the card, served on `now`. */
+	function payCard(amount: number, date: Date, now: Date) {
+		const dto = {
+			type: "PAYMENT",
+			accountId: DEBIT_ID,
+			destinationAccountId: card.accountId,
+			amount,
+			date: date.toISOString(),
+		} as CreateTransactionDto;
+		return at(now, () => h.transactions.create(PROFILE_ID, dto));
+	}
+
+	/**
+	 * Purchase of 1,200 in 3 installments on Sep 20 plus 300 of revolving debt on Oct 1.
+	 * A 1,600 PAYMENT dated Oct 20 clears the card, so the automatic payoff settles the
+	 * plan. `late`: the payment is recorded on Oct 10, before the Oct 15 cut can be
+	 * generated (cuts are lazy and only exist once their day is over); otherwise it is
+	 * recorded on Oct 16, after that cut. Then 200 of revolving debt on Nov 1 and the
+	 * Nov 15 cut.
+	 */
+	async function scenario(terms: Obj, late: boolean) {
+		await generateAt(db, h, card.accountId, new Date(2026, 8, 16));
+		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
+		const plan = db.insert("installmentPlan", {
+			transactionId: purchase.id,
+			totalMonths: 3,
+			currentMonth: 0,
+			status: "ACTIVE",
+			updatedAt: new Date(0),
+			payoffRequestedAt: null,
+			paidOffAt: null,
+			cancelledAt: null,
+			missedInstallments: 0,
+			...terms,
+		});
+		db.expense(card.accountId, 300, new Date(2026, 9, 1));
+		const payDate = new Date(2026, 9, 20);
+		if (late) {
+			await payCard(1600, payDate, new Date(2026, 9, 10));
+			expect(plan).toMatchObject({ status: "PAID_OFF", paidOffAt: payDate });
+			await generateAt(db, h, card.accountId, new Date(2026, 9, 16));
+		} else {
+			await payCard(1600, payDate, new Date(2026, 9, 16));
+		}
+		db.expense(card.accountId, 200, new Date(2026, 10, 1));
+		await generateAt(db, h, card.accountId, new Date(2026, 10, 16));
+		return plan;
+	}
+
+	/** Frozen figures and billed rows: what must not depend on when the cut was generated. */
+	function outcome(plan: Row) {
+		const figures = db.tables.cardStatement.map((s) => ({
+			periodEnd: (s.periodEnd as Date).getTime(),
+			balance: new Decimal(s.balance as Decimal).toFixed(2),
+			minPayment: new Decimal(s.minPayment as Decimal).toFixed(2),
+			noInterestPayment: new Decimal(s.noInterestPayment as Decimal).toFixed(2),
+			interestAmount: new Decimal(s.interestAmount as Decimal).toFixed(2),
+		}));
+		const rows = db.tables.transaction
+			.filter((t) => t.type === "INSTALLMENT")
+			.map((t) => ({
+				number: t.installmentNumber,
+				amount: new Decimal(t.amount as Decimal).toFixed(2),
+				interest: t.installmentInterest ?? null,
+				iva: t.installmentIva ?? null,
+				cut: db.tables.cardStatement.findIndex((s) => s.id === t.statementId),
+			}));
+		return {
+			figures,
+			rows: JSON.parse(JSON.stringify(rows)),
+			balance: db.balance(card.accountId),
+			plan: {
+				status: plan.status,
+				currentMonth: plan.currentMonth,
+				paidOffAt: (plan.paidOffAt as Date | null)?.getTime() ?? null,
+				stamped: plan.paidOffByTransactionId !== null && plan.paidOffByTransactionId !== undefined,
+			},
+		};
+	}
+
+	it.each([
+		["MSI", msi],
+		["FRENCH MSCI", french],
+	])(
+		"%s: a cut generated after a future-dated payoff bills the plan like an on-time cut",
+		async (_label, terms) => {
+			const latePlan = await scenario(terms, true);
+			const late = outcome(latePlan);
+			await reset();
+			const onTime = outcome(await scenario(terms, false));
+
+			// Oct 15 bills 1/3: PNGI = 300 revolving + the mensualidad (+ MSCI IVA), the 800
+			// still unbilled stays financed out of the revolving principal
+			expect(late.rows).toHaveLength(1);
+			expect(late.rows[0]).toMatchObject({ number: 1, cut: 1 });
+			expect(late).toEqual(onTime);
+			// The plan stays PAID_OFF at the payment date, one installment billed
+			expect(late.plan).toEqual({
+				status: "PAID_OFF",
+				currentMonth: 1,
+				paidOffAt: new Date(2026, 9, 20).getTime(),
+				stamped: true,
+			});
+		},
+	);
+
+	it("the backfill recomputes the late-generated statements with the same figures", async () => {
+		await scenario(french, true);
+		const figures = () =>
+			db.tables.cardStatement.map((s) =>
+				[s.balance, s.minPayment, s.noInterestPayment, s.interestAmount].map(String),
+			);
+		const before = figures();
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.interestDelta.toFixed(2)).toBe("0.00");
+		expect(figures()).toEqual(before);
+		// Known gap, out of scope here: a PAYMENT recorded before the cut it settles was
+		// generated is never applied to it; the backfill re-applies it (payment fields only)
+		const changedKeys = new Set(
+			summary.cards.flatMap((c) => c.changed.flatMap((s) => Object.keys(s.changes))),
+		);
+		expect([...changedKeys].sort()).toEqual(["isPaid", "paidAmount", "remainingBalance"]);
+	});
+
+	it("the backfill keeps a statement that did not bill a plan paid off after its cut", async () => {
+		// Generated before plans were billed by their status at the cut: the plan was
+		// already PAID_OFF (legacy row, no paidOffAt) and the Oct 15 cut skipped it
+		await generateAt(db, h, card.accountId, new Date(2026, 8, 16));
+		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
+		const plan = db.insert("installmentPlan", {
+			transactionId: purchase.id,
+			totalMonths: 3,
+			currentMonth: 0,
+			status: "PAID_OFF",
+			updatedAt: new Date(2026, 9, 20),
+			paidOffAt: null,
+			...msi,
+		});
+		db.expense(card.accountId, 300, new Date(2026, 9, 1));
+		await generateAt(db, h, card.accountId, new Date(2026, 9, 16));
+		expect(db.tables.transaction.filter((t) => t.type === "INSTALLMENT")).toHaveLength(0);
+		// The migration later stamps the payoff date, which is after the cut
+		plan.paidOffAt = new Date(2026, 9, 20);
+		const generated = view(db);
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(generated);
+	});
+
+	it("the backfill leaves a cut that billed a plan cancelled after it untouched", async () => {
+		await generateAt(db, h, card.accountId, new Date(2026, 8, 16));
+		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
+		const plan = db.insert("installmentPlan", {
+			transactionId: purchase.id,
+			totalMonths: 3,
+			currentMonth: 0,
+			status: "ACTIVE",
+			updatedAt: new Date(0),
+			cancelledAt: null,
+			...french,
+		});
+		db.expense(card.accountId, 300, new Date(2026, 9, 1));
+		// A full refund dated after the Oct 15 cut, already on the plan when the cut runs
+		const refundDate = new Date(2026, 9, 20);
+		db.addBalance(card.accountId, -1200);
+		db.insert("transaction", {
+			accountId: card.accountId,
+			type: "INCOME",
+			amount: new Decimal(1200),
+			date: refundDate,
+			categoryId: null,
+			refundedPlanId: plan.id,
+		});
+		Object.assign(plan, { status: "CANCELLED", cancelledAt: refundDate });
+		await generateAt(db, h, card.accountId, new Date(2026, 9, 16));
+		db.expense(card.accountId, 200, new Date(2026, 10, 1));
+		await generateAt(db, h, card.accountId, new Date(2026, 10, 16));
+		const rows = db.tables.transaction.filter((t) => t.type === "INSTALLMENT");
+		expect(rows.map((r) => r.installmentNumber)).toEqual([1]);
+		expect(plan).toMatchObject({ status: "CANCELLED", currentMonth: 1 });
+		const generated = view(db);
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(generated);
 	});
 });
 

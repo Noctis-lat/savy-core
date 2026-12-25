@@ -79,6 +79,7 @@ interface FakePlan {
 	payoffRequestedAt?: Date | null;
 	cancelledAt?: Date | null;
 	paidOffAt?: Date | null;
+	paidOffByTransactionId?: string | null;
 	missedInstallments?: number;
 }
 
@@ -1383,6 +1384,150 @@ describe("Plan reopened after an automatic payoff catches up (integration)", () 
 			["TV (6/6, payoff)", "5000.00"],
 		]);
 		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 6, missedInstallments: 0 });
+	});
+});
+
+describe("Plans billed by their status at the cut (integration)", () => {
+	const french = {
+		type: "MSCI" as const,
+		amortization: "FRENCH" as const,
+		monthlyAmount: new Decimal("2142.31"),
+		interestRate: new Decimal("0.24"),
+	};
+	const NOV_6 = new Date(2026, 10, 6);
+
+	/** Closes the plan on Nov 6 (after the Nov 4 due date of the Oct 15 cut). */
+	const closers = {
+		/** What payOffInstallmentPlans leaves after a payment that clears the card. */
+		PAID_OFF: (store: FakeStore, plan: FakePlan) => {
+			const payment = store.addPayment(20000, NOV_6);
+			Object.assign(plan, {
+				status: "PAID_OFF",
+				paidOffAt: NOV_6,
+				paidOffByTransactionId: payment.id,
+			});
+		},
+		/** What recordRefund leaves after a full refund. */
+		CANCELLED: (store: FakeStore, plan: FakePlan) => {
+			store.addMovement("INCOME", CARD_ACCOUNT_ID, null, 12000, NOV_6, -12000);
+			Object.assign(plan, { status: "CANCELLED", cancelledAt: NOV_6 });
+		},
+	};
+
+	/**
+	 * FRENCH MSCI purchase of 12,000 in 6 on Oct 5 plus 1,000 of revolving debt on Oct 6;
+	 * the Oct 15 PNGI is not paid on time, so the Nov 15 cut charges ADB interest. The
+	 * plan is closed on Nov 6. `late`: both cuts are generated on Nov 16, after the plan
+	 * was closed; otherwise the Oct 15 cut is generated on Oct 16, while it was ACTIVE.
+	 */
+	async function run(close: (store: FakeStore, plan: FakePlan) => void, late: boolean) {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, { ...french, totalMonths: 6 });
+		store.addExpense(1000, new Date(2026, 9, 6));
+		const { service } = await buildHarness(store);
+		// Sep 15 cut, so the next run catches up from there
+		await generateAt(service, new Date(2026, 9, 1));
+		if (!late) {
+			await generateAt(service, new Date(2026, 9, 16));
+		}
+		close(store, plan);
+		store.addExpense(500, new Date(2026, 10, 10));
+		await generateAt(service, new Date(2026, 10, 16));
+		return { store, plan };
+	}
+
+	const outcome = ({ store, plan }: { store: FakeStore; plan: FakePlan }) => ({
+		statements: store.statements.map((s) =>
+			[s.periodEnd.getTime(), s.balance, s.minPayment, s.noInterestPayment, s.interestAmount].map(
+				String,
+			),
+		),
+		rows: installmentRows(store).map((r) =>
+			[
+				r.installmentNumber,
+				r.amount,
+				r.installmentInterest,
+				r.installmentIva,
+				store.statements.findIndex((s) => s.id === r.statementId),
+			].map(String),
+		),
+		balance: store.accountBalance.toFixed(2),
+		plan: { status: plan.status, currentMonth: plan.currentMonth },
+	});
+
+	it.each(["PAID_OFF", "CANCELLED"] as const)(
+		"a plan %s after the cut bills that cut exactly like an ACTIVE one",
+		async (status) => {
+			const late = await run(closers[status], true);
+			const onTime = await run(closers[status], false);
+
+			expect(outcome(late)).toEqual(outcome(onTime));
+			// Billed 1/6 at Oct 15 and nothing at Nov 15; the status is kept
+			expect(installmentRows(late.store).map((r) => r.installmentNumber)).toEqual([1]);
+			expect(late.plan).toMatchObject({ status, currentMonth: 1 });
+			// The Nov 15 interest depends on the principal released on Nov 6: the one left
+			// after billing 1/6, not the whole purchase
+			expect(late.store.statements[2].interestAmount.gt(0)).toBe(true);
+		},
+	);
+
+	it.each([
+		["paidOffAt is null (legacy row)", null],
+		["paidOffAt is on or before the cut", new Date(2026, 9, 10)],
+	])("does not bill a PAID_OFF plan whose %s", async (_label, paidOffAt) => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, { ...french, totalMonths: 6 });
+		Object.assign(plan, { status: "PAID_OFF", paidOffAt });
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		expect(installmentRows(store)).toHaveLength(0);
+		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 0, paidOffAt });
+	});
+
+	it("does not bill a CANCELLED plan without cancelledAt (legacy row)", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, { ...french, totalMonths: 6 });
+		Object.assign(plan, { status: "CANCELLED", cancelledAt: null });
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		expect(installmentRows(store)).toHaveLength(0);
+	});
+
+	it("a due payoff request of a plan paid off after the cut closes it at the cut, like on time", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(6000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, {
+			type: "MSI",
+			totalMonths: 6,
+			monthlyAmount: new Decimal(1000),
+			interestRate: null,
+		});
+		Object.assign(plan, {
+			payoffRequestedAt: new Date(2026, 9, 10),
+			status: "PAID_OFF",
+			paidOffAt: new Date(2026, 9, 20),
+			paidOffByTransactionId: "tx-payment",
+		});
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		expect(installmentRows(store).map((r) => r.description)).toEqual(["TV (6/6, payoff)"]);
+		// On time the cut closes it as PAID_OFF at periodEnd with no payment stamp, so
+		// undoing the later payment does not reopen it
+		expect(plan).toMatchObject({
+			status: "PAID_OFF",
+			currentMonth: 6,
+			paidOffAt: store.statements[0].periodEnd,
+			paidOffByTransactionId: null,
+		});
 	});
 });
 
