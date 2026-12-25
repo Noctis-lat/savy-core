@@ -1201,6 +1201,99 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 			},
 		});
 	});
+
+	describe("card payments dated after today", () => {
+		// Nov 9, 23:00 in Mexico City (UTC-6): today ends at 2026-11-10T05:59:59.999Z
+		const NOW = new Date("2026-11-10T05:00:00.000Z");
+		const LATE_TODAY = "2026-11-10T05:30:00.000Z";
+		const TOMORROW = "2026-11-10T06:00:00.000Z";
+		const realNow = Date.now;
+
+		beforeEach(() => {
+			Date.now = jest.fn(() => NOW.getTime());
+			tx.profile = {
+				findFirst: jest.fn().mockResolvedValue({ timezone: "America/Mexico_City" }),
+			};
+		});
+		afterEach(() => {
+			Date.now = realNow;
+		});
+
+		const create = (over: Record<string, unknown>) =>
+			service.create("p1", {
+				accountId: "acc-debit",
+				destinationAccountId: "acc-credit",
+				type: "PAYMENT" as TxType,
+				amount: 600,
+				...over,
+			} as unknown as CreateTransactionDto);
+
+		it("accepts a payment dated later today in the profile timezone", async () => {
+			await create({ date: LATE_TODAY });
+
+			expect(tx.profile.findFirst).toHaveBeenCalledWith({
+				where: { id: "p1" },
+				select: { timezone: true },
+			});
+			expect(tx.transaction.create).toHaveBeenCalled();
+		});
+
+		it("rejects a payment dated tomorrow with 400, before anything is written", async () => {
+			await expect(create({ date: TOMORROW })).rejects.toThrow(
+				new BadRequestException(
+					"A credit card payment cannot be dated after today. Record it on the day it is made",
+				),
+			);
+			expect(generation.generateForAccount).not.toHaveBeenCalled();
+			expect(tx.transaction.create).not.toHaveBeenCalled();
+			expect(tx.account.update).not.toHaveBeenCalled();
+		});
+
+		it("rejects an edit that moves a card payment to tomorrow", async () => {
+			prisma.transaction.findFirst.mockResolvedValue({
+				...appliedPayment("tx-pay", 600),
+				date: new Date("2026-11-01T12:00:00.000Z"),
+			});
+
+			await expect(service.update("tx-pay", "p1", { date: TOMORROW })).rejects.toThrow(
+				BadRequestException,
+			);
+			// Rejected before any balance or statement effect is reversed
+			expect(generation.generateForAccount).not.toHaveBeenCalled();
+			expect(tx.account.update).not.toHaveBeenCalled();
+			expect(tx.transaction.update).not.toHaveBeenCalled();
+		});
+
+		it("does not check edits that keep the date and the card", async () => {
+			prisma.transaction.findFirst.mockResolvedValue({
+				...appliedPayment("tx-pay", 600),
+				date: new Date("2026-11-01T12:00:00.000Z"),
+			});
+
+			await service.update("tx-pay", "p1", { amount: 700 });
+
+			expect(tx.profile.findFirst).not.toHaveBeenCalled();
+		});
+
+		it("does not restrict a payment into a LOAN", async () => {
+			const loan = { id: "acc-loan", type: "LOAN", balance: new Decimal(5000), profileId: "p1" };
+			tx.account.findFirst.mockImplementation(({ where }) =>
+				where.id === "acc-debit" ? source : loan,
+			);
+
+			await create({ destinationAccountId: "acc-loan", date: TOMORROW });
+
+			expect(tx.transaction.create).toHaveBeenCalled();
+			expect(tx.profile.findFirst).not.toHaveBeenCalled();
+		});
+
+		it.each(["INCOME", "EXPENSE"])("does not restrict a future-dated %s", async (type) => {
+			await create({ type, destinationAccountId: undefined, date: TOMORROW });
+
+			expect(tx.transaction.create).toHaveBeenCalled();
+			expect(tx.profile.findFirst).not.toHaveBeenCalled();
+		});
+	});
 });
 
 // ─── Sign Convention: CREDIT balance = positive debt (bug fix) ──────────

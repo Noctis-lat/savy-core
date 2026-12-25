@@ -8,6 +8,7 @@ import { drawnFromCreditLine, isCashAdvance } from "../card-statements/card-debt
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
+import { endOfLocalDay, resolveTimeZone, toLocalDate } from "../common/utils/timezone.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import type {
 	Account,
@@ -229,6 +230,7 @@ export class TransactionsService {
 			// Statements must exist before the payment is stored and its balance effect
 			// applied: generation rebuilds each cut by rolling back the current balance.
 			if (dto.type === "PAYMENT" && destinationAccount?.type === "CREDIT") {
+				await this.assertCardPaymentNotFuture(tx, profileId, date);
 				await this.statementGeneration.generateForAccount(tx, destinationAccount.id);
 			}
 
@@ -323,8 +325,25 @@ export class TransactionsService {
 				dto.destinationAccountId !== undefined
 					? dto.destinationAccountId
 					: existing.destinationAccountId;
-			if ((dto.type ?? existing.type) === "PAYMENT" && nextDestinationId) {
-				await this.validateAccountOwnership(tx, nextDestinationId, profileId);
+			const nextType = dto.type ?? existing.type;
+			if (nextType === "PAYMENT" && nextDestinationId) {
+				const nextDestination = await this.validateAccountOwnership(
+					tx,
+					nextDestinationId,
+					profileId,
+				);
+				// A card payment moved to a later date, or turned into one (see create)
+				const dateChanged =
+					dto.date !== undefined && new Date(dto.date).getTime() !== existing.date.getTime();
+				const becomesCardPayment =
+					nextType !== existing.type || nextDestinationId !== existing.destinationAccountId;
+				if (nextDestination.type === "CREDIT" && (dateChanged || becomesCardPayment)) {
+					await this.assertCardPaymentNotFuture(
+						tx,
+						profileId,
+						dto.date ? new Date(dto.date) : existing.date,
+					);
+				}
 				cardAccountIds.add(nextDestinationId);
 			}
 			for (const accountId of cardAccountIds) {
@@ -812,6 +831,36 @@ export class TransactionsService {
 					`PAYMENT destination must be CREDIT or LOAN, got ${destType}`,
 				);
 			}
+		}
+	}
+
+	/**
+	 * A PAYMENT into a CREDIT card cannot be dated after today in the profile's timezone.
+	 * Cuts are generated lazily, once their day is over, so a future-dated payment could
+	 * pay the card's plans off before a cut that is not generated yet, and be counted
+	 * against debt that did not exist on its date. Any time of today is valid: the limit
+	 * is the end of the local day, not the current instant.
+	 */
+	private async assertCardPaymentNotFuture(
+		tx: Prisma.TransactionClient,
+		profileId: string,
+		date: Date,
+	): Promise<void> {
+		const now = new Date(Date.now());
+		// Never after the end of today in any timezone: skip the profile lookup
+		if (date.getTime() <= now.getTime()) {
+			return;
+		}
+		const profile = await tx.profile.findFirst({
+			where: { id: profileId },
+			select: { timezone: true },
+		});
+		const timeZone = resolveTimeZone(profile?.timezone);
+		const endOfToday = endOfLocalDay(toLocalDate(now, timeZone), timeZone);
+		if (date.getTime() > endOfToday.getTime()) {
+			throw new BadRequestException(
+				"A credit card payment cannot be dated after today. Record it on the day it is made",
+			);
 		}
 	}
 
