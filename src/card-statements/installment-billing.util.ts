@@ -228,7 +228,8 @@ export interface InstallmentRowAmounts {
 
 /**
  * Describes one installment row for the statement detail. Money values are
- * numbers rounded to 2 decimals.
+ * numbers rounded to 2 decimals. A cut that caught up on missed installments has
+ * several rows of the same plan; each one is described on its own.
  *
  * The split comes from the row's stored installmentInterest/installmentIva when
  * present; otherwise it is recomputed from the plan (installmentCharge).

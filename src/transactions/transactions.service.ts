@@ -1297,10 +1297,7 @@ export class TransactionsService {
 					select: { id: true, date: true },
 				});
 		if (!latestPayment) {
-			await tx.installmentPlan.updateMany({
-				where,
-				data: { status: "ACTIVE", paidOffByTransactionId: null, paidOffAt: null },
-			});
+			await this.reopenPaidOffPlans(tx, where, cardAccountId);
 			return;
 		}
 		// The new stamp is the payment the payoff now rests on, so it also dates it
@@ -1308,6 +1305,54 @@ export class TransactionsService {
 			where,
 			data: { paidOffByTransactionId: latestPayment.id, paidOffAt: latestPayment.date },
 		});
+	}
+
+	/**
+	 * Reopens plans paid off automatically (ACTIVE, stamp and paidOffAt cleared) and
+	 * records the installments they skipped, so the next cut bills them together with its
+	 * own and the plan ends on its original schedule.
+	 *
+	 * missedInstallments is recomputed from the statements, not accumulated: the card's
+	 * active, non-imported statements that should have billed the plan but have no
+	 * INSTALLMENT row of it. "Should have" = cut on or after the purchase date and
+	 * generated after the plan existed (a plan recorded after a cut was never billed
+	 * there, even while ACTIVE). Counting rows rather than cuts after paidOffAt keeps it
+	 * right across several payoff/reopen rounds and backdated payments. Capped at
+	 * totalMonths − currentMonth − 1 so the next cut's own installment still fits.
+	 */
+	private async reopenPaidOffPlans(
+		tx: Prisma.TransactionClient,
+		where: Prisma.InstallmentPlanWhereInput,
+		cardAccountId: string,
+	): Promise<void> {
+		const plans = await tx.installmentPlan.findMany({
+			where,
+			include: { transaction: { select: { date: true } } },
+		});
+		for (const plan of plans) {
+			const skipped = await tx.cardStatement.count({
+				where: {
+					creditCard: { accountId: cardAccountId },
+					isActive: true,
+					isImported: false,
+					periodEnd: { gte: plan.transaction.date },
+					createdAt: { gt: plan.createdAt },
+					transactions: { none: { installmentPlanId: plan.id } },
+				},
+			});
+			await tx.installmentPlan.update({
+				where: { id: plan.id },
+				data: {
+					status: "ACTIVE",
+					paidOffByTransactionId: null,
+					paidOffAt: null,
+					missedInstallments: Math.min(
+						skipped,
+						Math.max(plan.totalMonths - plan.currentMonth - 1, 0),
+					),
+				},
+			});
+		}
 	}
 
 	/**

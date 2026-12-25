@@ -1260,6 +1260,132 @@ describe("Early payoff of a single plan billed at the next cut (integration)", (
 	});
 });
 
+describe("Plan reopened after an automatic payoff catches up (integration)", () => {
+	const msi = { type: "MSI" as const, monthlyAmount: new Decimal(1000), interestRate: null };
+	const french = {
+		type: "MSCI" as const,
+		amortization: "FRENCH" as const,
+		monthlyAmount: new Decimal("2142.31"),
+		interestRate: new Decimal("0.24"),
+	};
+
+	/**
+	 * Purchase on Oct 5 billed 1/6 at the Oct 15 cut. With `payOff`, a payment clears the
+	 * card on Oct 20 (plan PAID_OFF), the Nov 15 and Dec 15 cuts pass, and the payment is
+	 * undone on Dec 20: what reassignPaidOffPlans leaves behind (2 cuts skipped). Then the
+	 * Jan 15 – Apr 15 cuts are generated.
+	 */
+	async function lifecycle(
+		terms: typeof msi | typeof french,
+		amount: number,
+		payOff: boolean,
+	): Promise<{ store: FakeStore; plan: FakePlan; cuts: FakeStatement[] }> {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(amount, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, { ...terms, totalMonths: 6 });
+		const { service } = await buildHarness(store);
+		await generateAt(service, new Date(2026, 9, 16));
+
+		if (payOff) {
+			const debt = store.accountBalance.toNumber();
+			const payment = store.addPayment(debt, new Date(2026, 9, 20));
+			Object.assign(plan, { status: "PAID_OFF", paidOffAt: payment.date });
+			await generateAt(service, new Date(2026, 10, 16));
+			await generateAt(service, new Date(2026, 11, 16));
+			expect(installmentRows(store)).toHaveLength(1);
+			store.transactions = store.transactions.filter((t) => t.id !== payment.id);
+			store.accountBalance = store.accountBalance.add(debt);
+			Object.assign(plan, { status: "ACTIVE", paidOffAt: null, missedInstallments: 2 });
+		}
+
+		for (const month of [0, 1, 2, 3]) {
+			await generateAt(service, new Date(2027, month, 16));
+		}
+		return { store, plan, cuts: store.statements };
+	}
+
+	const rowsOf = (store: FakeStore) =>
+		installmentRows(store).map((r) => ({
+			number: r.installmentNumber,
+			description: r.description,
+			amount: r.amount.toFixed(2),
+			interest: r.installmentInterest?.toFixed(2) ?? null,
+			iva: r.installmentIva?.toFixed(2) ?? null,
+		}));
+
+	it("MSI: the next cut bills the 2 missed installments plus its own; the plan ends on schedule", async () => {
+		const { store, plan, cuts } = await lifecycle(msi, 6000, true);
+
+		const jan = cuts.find((c) => c.periodEnd.getMonth() === 0);
+		const janRows = installmentRows(store).filter((r) => r.statementId === jan?.id);
+		expect(janRows.map((r) => [r.installmentNumber, r.amount.toFixed(2), r.description])).toEqual([
+			[2, "1000.00", "TV (2/6)"],
+			[3, "1000.00", "TV (3/6)"],
+			[4, "1000.00", "TV (4/6)"],
+		]);
+		// PNGI = 1,000 unpaid 1/6 (revolving again) + the 3 installments billed now
+		expect(jan?.noInterestPayment.toFixed(2)).toBe("4000.00");
+		// The original last cut (Mar 15) bills 6/6; nothing is billed afterwards
+		const last = installmentRows(store).at(-1);
+		expect(last?.description).toBe("TV (6/6)");
+		expect(cuts.find((c) => c.id === last?.statementId)?.periodEnd.getMonth()).toBe(2);
+		expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 6, missedInstallments: 0 });
+	});
+
+	it("FRENCH MSCI: bills the same rows (number, interest, IVA) as a plan never paid off", async () => {
+		const reopened = await lifecycle(french, 12000, true);
+		const control = await lifecycle(french, 12000, false);
+
+		expect(rowsOf(reopened.store)).toEqual(rowsOf(control.store));
+		const jan = reopened.cuts.find((c) => c.periodEnd.getMonth() === 0);
+		const janRows = installmentRows(reopened.store).filter((r) => r.statementId === jan?.id);
+		expect(janRows.map((r) => r.installmentNumber)).toEqual([2, 3, 4]);
+		// Each row adds its own interest + IVA to the debt
+		const added = janRows.reduce(
+			(sum, r) => sum.add(r.installmentInterest ?? 0).add(r.installmentIva ?? 0),
+			new Decimal(0),
+		);
+		expect(added.gt(0)).toBe(true);
+		expect(reopened.plan).toMatchObject({ status: "COMPLETED", currentMonth: 6 });
+		// Ends at the same cut as the uninterrupted plan (Mar 15)
+		const lastOf = ({ store, cuts }: { store: FakeStore; cuts: FakeStatement[] }) =>
+			cuts.find((c) => c.id === installmentRows(store).at(-1)?.statementId)?.periodEnd.getTime();
+		expect(lastOf(reopened)).toBe(lastOf(control));
+	});
+
+	it("never bills past totalMonths: an oversized catch-up stops at the last installment", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(6000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, { ...msi, totalMonths: 6 });
+		Object.assign(plan, { currentMonth: 1, missedInstallments: 10 });
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		expect(installmentRows(store).map((r) => r.installmentNumber)).toEqual([2, 3, 4, 5, 6]);
+		expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 6, missedInstallments: 0 });
+	});
+
+	it("a due payoff request settles the missed installments in its single final row", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(6000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, { ...msi, totalMonths: 6 });
+		Object.assign(plan, {
+			currentMonth: 1,
+			missedInstallments: 2,
+			payoffRequestedAt: new Date(2026, 9, 10),
+		});
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		expect(installmentRows(store).map((r) => [r.description, r.amount.toFixed(2)])).toEqual([
+			["TV (6/6, payoff)", "5000.00"],
+		]);
+		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 6, missedInstallments: 0 });
+	});
+});
+
 describe("Plan cancelled by a full refund (integration)", () => {
 	/** What InstallmentPlansService.recordRefund leaves behind for a full refund. */
 	function refundInFull(store: FakeStore, plan: FakePlan, amount: number, date: Date): void {

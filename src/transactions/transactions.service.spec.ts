@@ -653,10 +653,37 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 	/** Unapplied payments returned for a statement window re-application. */
 	let unapplied: object[];
 	let cardBalance: Prisma.Decimal;
+	/** Plan stamped by the payment being undone, and the cuts that skipped it. */
+	const stampedPlan = {
+		id: "plan-1",
+		totalMonths: 6,
+		currentMonth: 1,
+		createdAt: new Date("2026-10-01T12:00:00.000Z"),
+		transaction: { date: new Date("2026-10-01T12:00:00.000Z") },
+	};
+	let skippedCuts: number;
+
+	/** Asserts the stamped plan reopened with `missed` installments to catch up on. */
+	const expectReopened = (paymentId: string, missed: number) => {
+		expect(tx.installmentPlan.findMany).toHaveBeenCalledWith({
+			where: { paidOffByTransactionId: paymentId, status: "PAID_OFF" },
+			include: { transaction: { select: { date: true } } },
+		});
+		expect(tx.installmentPlan.update).toHaveBeenCalledWith({
+			where: { id: "plan-1" },
+			data: {
+				status: "ACTIVE",
+				paidOffByTransactionId: null,
+				paidOffAt: null,
+				missedInstallments: missed,
+			},
+		});
+	};
 
 	beforeEach(async () => {
 		unapplied = [];
 		cardBalance = card.balance;
+		skippedCuts = 0;
 		generation.generateForAccount.mockReset();
 		tx = {
 			account: {
@@ -684,8 +711,13 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 			cardStatement: {
 				findFirst: statements(statement),
 				update: jest.fn().mockResolvedValue({}),
+				count: jest.fn().mockImplementation(async () => skippedCuts),
 			},
-			installmentPlan: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+			installmentPlan: {
+				updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+				findMany: jest.fn().mockResolvedValue([stampedPlan]),
+				update: jest.fn().mockResolvedValue({}),
+			},
 		};
 		prisma = {
 			transaction: { findFirst: jest.fn() },
@@ -851,10 +883,7 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		expect(update.data.paidAmount.toNumber()).toBe(4400);
 		expect(update.data.remainingBalance.toNumber()).toBe(600);
 		expect(update.data.isPaid).toBe(false);
-		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
-			where: { paidOffByTransactionId: "tx-pay", status: "PAID_OFF" },
-			data: { status: "ACTIVE", paidOffByTransactionId: null, paidOffAt: null },
-		});
+		expectReopened("tx-pay", 0);
 		expect(tx.transaction.delete).toHaveBeenCalledWith({ where: { id: "tx-pay" } });
 	});
 
@@ -990,10 +1019,7 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 
 		await service.remove("tx-A", "p1");
 
-		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
-			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
-			data: { status: "ACTIVE", paidOffByTransactionId: null, paidOffAt: null },
-		});
+		expectReopened("tx-A", 0);
 		expect(tx.installmentPlan.updateMany).not.toHaveBeenCalledWith(
 			expect.objectContaining({
 				data: expect.objectContaining({ paidOffByTransactionId: "tx-refund" }),
@@ -1010,10 +1036,39 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		expect(tx.transaction.findFirst).not.toHaveBeenCalledWith(
 			expect.objectContaining({ select: { id: true, date: true } }),
 		);
-		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
-			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
-			data: { status: "ACTIVE", paidOffByTransactionId: null, paidOffAt: null },
+		expectReopened("tx-A", 0);
+	});
+
+	it("counts the cuts that skipped a reopened plan as installments to catch up on", async () => {
+		cardBalance = new Decimal(500);
+		skippedCuts = 2;
+		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
+
+		await service.remove("tx-A", "p1");
+
+		// Active generated cuts, since the purchase and after the plan existed, with no row of it
+		expect(tx.cardStatement.count).toHaveBeenCalledWith({
+			where: {
+				creditCard: { accountId: "acc-credit" },
+				isActive: true,
+				isImported: false,
+				periodEnd: { gte: stampedPlan.transaction.date },
+				createdAt: { gt: stampedPlan.createdAt },
+				transactions: { none: { installmentPlanId: "plan-1" } },
+			},
 		});
+		expectReopened("tx-A", 2);
+	});
+
+	it("caps the installments to catch up on so the next cut's own installment still fits", async () => {
+		cardBalance = new Decimal(500);
+		// 6 months, 1 billed: at most 4 missed + the next cut's own = the 5 left
+		skippedCuts = 7;
+		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
+
+		await service.remove("tx-A", "p1");
+
+		expectReopened("tx-A", 4);
 	});
 });
 
