@@ -28,7 +28,13 @@ type Decimal = Prisma.Decimal;
  * stored them, then backfilled. Unlike the generation fake, `$transaction` rolls back.
  */
 
-type Model = "account" | "creditCard" | "cardStatement" | "transaction" | "installmentPlan";
+type Model =
+	| "account"
+	| "creditCard"
+	| "cardStatement"
+	| "transaction"
+	| "installmentPlan"
+	| "profile";
 type Row = Record<string, unknown> & { id: string };
 type Obj = Record<string, unknown>;
 
@@ -70,6 +76,7 @@ class FakeDb {
 		cardStatement: [],
 		transaction: [],
 		installmentPlan: [],
+		profile: [],
 	};
 	private seq = 0;
 
@@ -952,11 +959,42 @@ describe("Installment plans billed by their status at a late-generated cut (inte
 	}
 
 	/**
+	 * A future-dated card PAYMENT stored before the API started rejecting them
+	 * (assertCardPaymentNotFuture): existing rows like it rely on billing by the status at
+	 * the cut and the backfill.
+	 */
+	async function payCardBeforeValidation(amount: number, date: Date, now: Date) {
+		const guard = jest
+			.spyOn(
+				TransactionsService.prototype as unknown as {
+					assertCardPaymentNotFuture: () => Promise<void>;
+				},
+				"assertCardPaymentNotFuture",
+			)
+			.mockResolvedValue(undefined);
+		try {
+			return await payCard(amount, date, now);
+		} finally {
+			guard.mockRestore();
+		}
+	}
+
+	it("the API rejects a card payment dated after today", async () => {
+		db.tables.profile.push({ id: PROFILE_ID, timezone: PROCESS_TZ });
+
+		await expect(payCard(1600, new Date(2026, 9, 20), new Date(2026, 9, 10))).rejects.toThrow(
+			"A credit card payment cannot be dated after today",
+		);
+		expect(db.tables.transaction.filter((t) => t.type === "PAYMENT")).toHaveLength(0);
+	});
+
+	/**
 	 * Purchase of 1,200 in 3 installments on Sep 20 plus 300 of revolving debt on Oct 1.
 	 * A 1,600 PAYMENT dated Oct 20 clears the card, so the automatic payoff settles the
-	 * plan. `late`: the payment is recorded on Oct 10, before the Oct 15 cut can be
+	 * plan. `late`: the payment is recorded on Oct 10 (before the API rejected future
+	 * dates, see payCardBeforeValidation), before the Oct 15 cut can be
 	 * generated (cuts are lazy and only exist once their day is over); otherwise it is
-	 * recorded on Oct 16, after that cut. Then 200 of revolving debt on Nov 1 and the
+	 * recorded on its own date, Oct 20, after that cut. Then 200 of revolving debt on Nov 1 and the
 	 * Nov 15 cut.
 	 */
 	async function scenario(terms: Obj, late: boolean) {
@@ -977,11 +1015,11 @@ describe("Installment plans billed by their status at a late-generated cut (inte
 		db.expense(card.accountId, 300, new Date(2026, 9, 1));
 		const payDate = new Date(2026, 9, 20);
 		if (late) {
-			await payCard(1600, payDate, new Date(2026, 9, 10));
+			await payCardBeforeValidation(1600, payDate, new Date(2026, 9, 10));
 			expect(plan).toMatchObject({ status: "PAID_OFF", paidOffAt: payDate });
 			await generateAt(db, h, card.accountId, new Date(2026, 9, 16));
 		} else {
-			await payCard(1600, payDate, new Date(2026, 9, 16));
+			await payCard(1600, payDate, payDate);
 		}
 		db.expense(card.accountId, 200, new Date(2026, 10, 1));
 		await generateAt(db, h, card.accountId, new Date(2026, 10, 16));
