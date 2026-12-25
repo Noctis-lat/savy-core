@@ -33,6 +33,7 @@ function makeCard(over: Record<string, unknown> = {}) {
 		annualFeeMonth: null,
 		lateFee: new Decimal(0),
 		autoPayOffPlans: true,
+		partialPngiInterestMode: "WHOLE_BALANCE",
 		paymentDay: null,
 		createdAt: new Date("2026-01-01T00:00:00.000Z"),
 		updatedAt: new Date("2026-01-01T00:00:00.000Z"),
@@ -659,6 +660,48 @@ describe("CreditCardsService — create and update", () => {
 			[{ autoPayOffPlans: true }, true],
 			[{ autoPayOffPlans: null }, false],
 			[{ autoPayOffPlans: "false" }, false],
+		] as const) {
+			const update = await validate(plainToInstance(UpdateCreditCardDto, dto));
+			expect(update.length === 0).toBe(valid);
+			const create = await validate(
+				plainToInstance(CreateCreditCardDto, { ...base, interestRate: 0.36, ...dto }),
+			);
+			expect(create.length === 0).toBe(valid);
+		}
+	});
+
+	it("stores partialPngiInterestMode on create and update and returns it", async () => {
+		const base = { accountId: "acct-1", creditLimit: 50000, cutDay: 5, paymentDay: 25 };
+		const created = await service.create("p1", {
+			...base,
+			interestRate: 0.36,
+			partialPngiInterestMode: "UNPAID_PORTION" as CreateCreditCardDto["partialPngiInterestMode"],
+		});
+		expect(prisma.creditCard.create.mock.calls[0][0].data.partialPngiInterestMode).toBe(
+			"UNPAID_PORTION",
+		);
+		expect(created.partialPngiInterestMode).toBe("UNPAID_PORTION");
+
+		// Omitted on create: the column default (WHOLE_BALANCE) applies
+		await service.create("p1", { ...base, interestRate: 0.36 });
+		expect(prisma.creditCard.create.mock.calls[1][0].data).not.toHaveProperty(
+			"partialPngiInterestMode",
+		);
+
+		const updated = await service.update("card-1", "p1", {
+			partialPngiInterestMode: "WHOLE_BALANCE" as UpdateCreditCardDto["partialPngiInterestMode"],
+		});
+		expect(prisma.creditCard.update.mock.calls[0][0].data).toEqual({
+			partialPngiInterestMode: "WHOLE_BALANCE",
+		});
+		expect(updated.partialPngiInterestMode).toBe("WHOLE_BALANCE");
+
+		for (const [dto, valid] of [
+			[{ partialPngiInterestMode: "WHOLE_BALANCE" }, true],
+			[{ partialPngiInterestMode: "UNPAID_PORTION" }, true],
+			[{ partialPngiInterestMode: null }, false],
+			[{ partialPngiInterestMode: "unpaid_portion" }, false],
+			[{ partialPngiInterestMode: "ADB" }, false],
 		] as const) {
 			const update = await validate(plainToInstance(UpdateCreditCardDto, dto));
 			expect(update.length === 0).toBe(valid);
