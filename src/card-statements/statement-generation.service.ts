@@ -364,9 +364,9 @@ export class StatementGenerationService {
 		}
 
 		// Bill one installment per active plan, then advance it (currentMonth++, COMPLETED at
-		// the end). An early payoff bills the rest at once and closes the plan as PAID_OFF;
-		// payoffRequestedAt stays as its audit trail and paidOffByTransactionId stays null,
-		// so undoing a payment never reopens it.
+		// the end). An early payoff bills the rest at once and closes the plan as PAID_OFF
+		// effective at this cut (paidOffAt = periodEnd); payoffRequestedAt stays as its audit
+		// trail and paidOffByTransactionId stays null, so undoing a payment never reopens it.
 		for (const plan of activePlans) {
 			// Defensive: a plan that owes nothing more (e.g. a mensualidad that amortized it
 			// early) never bills an empty installment; it closes at this cut instead.
@@ -374,7 +374,9 @@ export class StatementGenerationService {
 			if (charge.amount.lte(0)) {
 				await tx.installmentPlan.update({
 					where: { id: plan.id },
-					data: { currentMonth: plan.totalMonths, status: payoff ? "PAID_OFF" : "COMPLETED" },
+					data: payoff
+						? { currentMonth: plan.totalMonths, status: "PAID_OFF", paidOffAt: period.periodEnd }
+						: { currentMonth: plan.totalMonths, status: "COMPLETED" },
 				});
 				continue;
 			}
@@ -391,7 +393,7 @@ export class StatementGenerationService {
 			if (billed.payoff) {
 				await tx.installmentPlan.update({
 					where: { id: plan.id },
-					data: { currentMonth: plan.totalMonths, status: "PAID_OFF" },
+					data: { currentMonth: plan.totalMonths, status: "PAID_OFF", paidOffAt: period.periodEnd },
 				});
 			} else if (nextMonth >= plan.totalMonths) {
 				await tx.installmentPlan.update({

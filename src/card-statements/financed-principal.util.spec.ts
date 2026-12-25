@@ -16,7 +16,9 @@ function plan(status: InstallmentPlanStatus, currentMonth: number, date: Date, u
 	};
 }
 
-function run(plans: Array<ReturnType<typeof plan> & { cancelledAt?: Date | null }>) {
+function run(
+	plans: Array<ReturnType<typeof plan> & { cancelledAt?: Date | null; paidOffAt?: Date | null }>,
+) {
 	const { opening, movements } = financedPrincipalForPeriod(plans, START, END);
 	return {
 		opening: opening.toString(),
@@ -37,7 +39,25 @@ describe("financedPrincipalForPeriod", () => {
 		expect(run([plan("ACTIVE", 0, day)])).toEqual({ opening: "0", movements: [[day, "-3000"]] });
 	});
 
-	it("releases a PAID_OFF plan on the payoff day", () => {
+	it("releases a PAID_OFF plan on paidOffAt, not on its later updatedAt", () => {
+		// Regression: a re-stamp or any other later write moves updatedAt past the period
+		const paidOffAt = new Date(2026, 9, 1);
+		const paidOff = {
+			...plan("PAID_OFF", 1, new Date(2026, 7, 1), new Date(2026, 10, 20)),
+			paidOffAt,
+		};
+		expect(run([paidOff])).toEqual({ opening: "2000", movements: [[paidOffAt, "2000"]] });
+	});
+
+	it("ignores a plan paid off before the period even if it was updated later", () => {
+		const paidOff = {
+			...plan("PAID_OFF", 1, new Date(2026, 7, 1), new Date(2026, 9, 1)),
+			paidOffAt: new Date(2026, 8, 10),
+		};
+		expect(run([paidOff])).toEqual({ opening: "0", movements: [] });
+	});
+
+	it("falls back to updatedAt for a PAID_OFF plan without paidOffAt", () => {
 		const payoff = new Date(2026, 9, 1);
 		expect(run([plan("PAID_OFF", 1, new Date(2026, 7, 1), payoff)])).toEqual({
 			opening: "2000",

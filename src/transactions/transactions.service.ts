@@ -1271,7 +1271,8 @@ export class TransactionsService {
 	 * Plans paid off by a payment being undone reopen when the card owes money
 	 * again. Otherwise the card is still cleared, so they stay PAID_OFF and are
 	 * re-stamped to the most recent remaining PAYMENT into the card instead of losing
-	 * the stamp to SetNull. Only a PAYMENT triggers the automatic payoff, so an INCOME
+	 * the stamp to SetNull (paidOffAt follows the new stamp's date; a reopen clears it).
+	 * Only a PAYMENT triggers the automatic payoff, so an INCOME
 	 * (a refund included) is never the stamp: with no PAYMENT left, nothing that pays
 	 * plans off remains and they reopen like in the balance > 0 branch.
 	 */
@@ -1293,18 +1294,19 @@ export class TransactionsService {
 			: await tx.transaction.findFirst({
 					where: { id: { not: paymentId }, type: "PAYMENT", destinationAccountId: cardAccountId },
 					orderBy: [{ date: "desc" }, { createdAt: "desc" }],
-					select: { id: true },
+					select: { id: true, date: true },
 				});
 		if (!latestPayment) {
 			await tx.installmentPlan.updateMany({
 				where,
-				data: { status: "ACTIVE", paidOffByTransactionId: null },
+				data: { status: "ACTIVE", paidOffByTransactionId: null, paidOffAt: null },
 			});
 			return;
 		}
+		// The new stamp is the payment the payoff now rests on, so it also dates it
 		await tx.installmentPlan.updateMany({
 			where,
-			data: { paidOffByTransactionId: latestPayment.id },
+			data: { paidOffByTransactionId: latestPayment.id, paidOffAt: latestPayment.date },
 		});
 	}
 
@@ -1312,6 +1314,7 @@ export class TransactionsService {
 	 * Early payoff: when a PAYMENT leaves the CREDIT card balance at <= 0 (debt fully
 	 * paid, or saldo a favor), every ACTIVE installment plan of that card is settled
 	 * as PAID_OFF and stamped with the payment, so undoing the payment can reopen it.
+	 * paidOffAt is the payment date: the financed principal is released from then on.
 	 * PAID_OFF plans stop billing installments and are excluded from PNGI.
 	 *
 	 * Per-card setting: a card with autoPayOffPlans = false never pays its plans off
@@ -1341,7 +1344,7 @@ export class TransactionsService {
 
 		await tx.installmentPlan.updateMany({
 			where: { status: "ACTIVE", transaction: { accountId: payment.destinationAccountId } },
-			data: { status: "PAID_OFF", paidOffByTransactionId: payment.id },
+			data: { status: "PAID_OFF", paidOffByTransactionId: payment.id, paidOffAt: payment.date },
 		});
 	}
 }

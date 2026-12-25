@@ -853,7 +853,7 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		expect(update.data.isPaid).toBe(false);
 		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
 			where: { paidOffByTransactionId: "tx-pay", status: "PAID_OFF" },
-			data: { status: "ACTIVE", paidOffByTransactionId: null },
+			data: { status: "ACTIVE", paidOffByTransactionId: null, paidOffAt: null },
 		});
 		expect(tx.transaction.delete).toHaveBeenCalledWith({ where: { id: "tx-pay" } });
 	});
@@ -960,7 +960,8 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 	it("re-stamps PAID_OFF plans to the latest remaining PAYMENT when the card stays cleared", async () => {
 		cardBalance = new Decimal(-100);
 		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
-		tx.transaction.findFirst.mockResolvedValue({ id: "tx-older" });
+		const olderDate = new Date("2026-11-05T12:00:00.000Z");
+		tx.transaction.findFirst.mockResolvedValue({ id: "tx-older", date: olderDate });
 
 		await service.remove("tx-A", "p1");
 
@@ -969,11 +970,12 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		expect(tx.transaction.findFirst).toHaveBeenCalledWith({
 			where: { id: { not: "tx-A" }, type: "PAYMENT", destinationAccountId: "acc-credit" },
 			orderBy: [{ date: "desc" }, { createdAt: "desc" }],
-			select: { id: true },
+			select: { id: true, date: true },
 		});
+		// The payoff date follows the new stamp
 		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
 			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
-			data: { paidOffByTransactionId: "tx-older" },
+			data: { paidOffByTransactionId: "tx-older", paidOffAt: olderDate },
 		});
 	});
 
@@ -990,10 +992,12 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 
 		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
 			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
-			data: { status: "ACTIVE", paidOffByTransactionId: null },
+			data: { status: "ACTIVE", paidOffByTransactionId: null, paidOffAt: null },
 		});
 		expect(tx.installmentPlan.updateMany).not.toHaveBeenCalledWith(
-			expect.objectContaining({ data: { paidOffByTransactionId: "tx-refund" } }),
+			expect.objectContaining({
+				data: expect.objectContaining({ paidOffByTransactionId: "tx-refund" }),
+			}),
 		);
 	});
 
@@ -1004,11 +1008,11 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		await service.remove("tx-A", "p1");
 
 		expect(tx.transaction.findFirst).not.toHaveBeenCalledWith(
-			expect.objectContaining({ select: { id: true } }),
+			expect.objectContaining({ select: { id: true, date: true } }),
 		);
 		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
 			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
-			data: { status: "ACTIVE", paidOffByTransactionId: null },
+			data: { status: "ACTIVE", paidOffByTransactionId: null, paidOffAt: null },
 		});
 	});
 });
@@ -1356,6 +1360,7 @@ describe("TransactionsService — early payoff marks installment plans PAID_OFF 
 			destinationAccountId: "acc-dest",
 			type: "PAYMENT" as TxType,
 			amount,
+			date: "2026-11-10T12:00:00.000Z",
 		} as unknown as CreateTransactionDto;
 	}
 
@@ -1370,7 +1375,11 @@ describe("TransactionsService — early payoff marks installment plans PAID_OFF 
 		});
 		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
 			where: { status: "ACTIVE", transaction: { accountId: "acc-dest" } },
-			data: { status: "PAID_OFF", paidOffByTransactionId: "tx-payment" },
+			data: {
+				status: "PAID_OFF",
+				paidOffByTransactionId: "tx-payment",
+				paidOffAt: new Date("2026-11-10T12:00:00.000Z"),
+			},
 		});
 	});
 

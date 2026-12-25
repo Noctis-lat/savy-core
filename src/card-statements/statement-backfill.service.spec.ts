@@ -785,6 +785,57 @@ describe("StatementBackfillService (integration)", () => {
 		expect(principal(after)).toBe(principalBefore);
 	});
 
+	it("releases an automatic payoff at paidOffAt even after updatedAt moved: no diffs", async () => {
+		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
+		const plan = db.insert("installmentPlan", {
+			transactionId: purchase.id,
+			type: "MSI",
+			totalMonths: 3,
+			currentMonth: 0,
+			monthlyAmount: new Decimal(400),
+			interestRate: null,
+			status: "ACTIVE",
+			updatedAt: new Date(0),
+			paidOffAt: null,
+		});
+		db.expense(card.accountId, 1000, new Date(2026, 9, 1));
+		await generateAt(db, h, card.accountId, new Date(2026, 9, 16));
+		// Late payment (after the Nov 4 due date) that clears the card on Nov 10
+		const payment = db.payment(card.accountId, 2200, new Date(2026, 10, 10));
+		await inTx(db, (tx) =>
+			h.transactions.applyPaymentToStatement(tx, {
+				id: payment.id,
+				date: payment.date as Date,
+				amount: 2200,
+				destinationAccountId: card.accountId,
+			}),
+		);
+		// What payOffInstallmentPlans writes
+		Object.assign(plan, {
+			status: "PAID_OFF",
+			paidOffByTransactionId: payment.id,
+			paidOffAt: payment.date,
+		});
+		// New revolving debt after the payoff: it accrues interest only once released
+		db.expense(card.accountId, 500, new Date(2026, 10, 12));
+		await generateAt(db, h, card.accountId, new Date(2026, 10, 16));
+		expect(new Decimal(db.tables.cardStatement[1].interestAmount as Decimal).gt(0)).toBe(true);
+		// A later write (e.g. a re-stamp to the same date) moves updatedAt past the period
+		plan.updatedAt = new Date(2026, 11, 1);
+		const generated = view(db);
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(generated);
+
+		// Without the stored date the release would follow updatedAt and change the interest
+		plan.paidOffAt = null;
+		const dry = await h.backfill.run({ apply: false });
+		expect(dry.statementsChanged).toBe(1);
+	});
+
 	it("logs a failing card and keeps processing the others", async () => {
 		const other = seedCard(db, "card-b");
 		await oldStyleInterest();

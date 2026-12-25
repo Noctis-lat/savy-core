@@ -368,7 +368,8 @@ export class StatementBackfillService {
 	 * payoffRequestedAt is kept, so the cut that billed a payoff recomputes it as one.
 	 * - Billed here: ACTIVE at the cut.
 	 * - Created after this statement: generation never saw it, excluded.
-	 * - Currently PAID_OFF: kept with that status and updatedAt.
+	 * - Currently PAID_OFF: kept with that status and paidOffAt (updatedAt only when a
+	 *   legacy row has none), so its principal is released when generation released it.
 	 * - Currently CANCELLED (full refund) and cancelled on or before this cut: kept, so
 	 *   its principal is released at cancelledAt like generation did. Cancelled after
 	 *   this cut, it was ACTIVE here: billed here (above) unless it had been paid off and
@@ -376,8 +377,9 @@ export class StatementBackfillService {
 	 * - Otherwise (ACTIVE or COMPLETED now, not billed here, installments left): it
 	 *   was not billable at the cut, so it was paid off then and reopened later. It
 	 *   stays out of PNGI (not ACTIVE) and is financed until its current updatedAt,
-	 *   which is after the cut: the payoff moment is lost on reopen, so the whole
-	 *   period is treated as financed (undercharges, never overcharges).
+	 *   which is after the cut: paidOffAt is cleared on reopen, so the whole period is
+	 *   treated as financed (undercharges, never overcharges). A paidOffAt of a later
+	 *   payoff is ignored here too: it dates that payoff, not this earlier one.
 	 * - No installments left: COMPLETED before this cut, excluded.
 	 */
 	private async plansAsOfCut(
@@ -415,7 +417,9 @@ export class StatementBackfillService {
 			if (billedHere.has(plan.id)) return [{ ...asOfCut, status: "ACTIVE" }];
 			if (plan.createdAt > statement.createdAt) return [];
 			if (plan.status === "PAID_OFF" || cancelledBy(plan, statement.periodEnd)) return [asOfCut];
-			return asOfCut.currentMonth < plan.totalMonths ? [{ ...asOfCut, status: "PAID_OFF" }] : [];
+			return asOfCut.currentMonth < plan.totalMonths
+				? [{ ...asOfCut, status: "PAID_OFF", paidOffAt: null }]
+				: [];
 		});
 	}
 

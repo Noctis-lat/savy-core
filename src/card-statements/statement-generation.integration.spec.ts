@@ -78,6 +78,8 @@ interface FakePlan {
 	updatedAt: Date;
 	payoffRequestedAt?: Date | null;
 	cancelledAt?: Date | null;
+	paidOffAt?: Date | null;
+	missedInstallments?: number;
 }
 
 interface DateFilter {
@@ -1120,6 +1122,8 @@ describe("Early payoff of a single plan billed at the next cut (integration)", (
 		expect(s2.noInterestPayment.toFixed(2)).toBe("11300.00");
 		expect(s2.interestAmount.toFixed(2)).toBe("0.00");
 		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 12 });
+		// The payoff takes effect at the cut that billed it
+		expect(plan.paidOffAt).toEqual(s2.periodEnd);
 		expect(plan.payoffRequestedAt).toEqual(new Date(2026, 9, 25));
 		expect(other).toMatchObject({ status: "ACTIVE", currentMonth: 2 });
 
@@ -1164,7 +1168,7 @@ describe("Early payoff of a single plan billed at the next cut (integration)", (
 		expect(store.accountBalance.toFixed(2)).toBe("10097.69");
 		expect(s2.balance.toFixed(2)).toBe("10097.69");
 		expect(s2.noInterestPayment.toFixed(2)).toBe("10097.69");
-		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 6 });
+		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 6, paidOffAt: s2.periodEnd });
 	});
 
 	it("LEGACY_FLAT MSCI: bills the linear remaining principal without the flat interest", async () => {
