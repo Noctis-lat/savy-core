@@ -1157,8 +1157,10 @@ export class TransactionsService {
 	/**
 	 * Plans paid off by a payment being undone reopen when the card owes money
 	 * again. Otherwise the card is still cleared, so they stay PAID_OFF and are
-	 * re-stamped to the most recent remaining credit into the card (unstamped if
-	 * there is none) instead of losing the stamp to SetNull.
+	 * re-stamped to the most recent remaining PAYMENT into the card instead of losing
+	 * the stamp to SetNull. Only a PAYMENT triggers the automatic payoff, so an INCOME
+	 * (a refund included) is never the stamp: with no PAYMENT left, nothing that pays
+	 * plans off remains and they reopen like in the balance > 0 branch.
 	 */
 	private async reassignPaidOffPlans(
 		tx: Prisma.TransactionClient,
@@ -1173,27 +1175,23 @@ export class TransactionsService {
 			return;
 		}
 		const where = { paidOffByTransactionId: paymentId, status: "PAID_OFF" as const };
-		if (new Decimal(card.balance).gt(0)) {
+		const latestPayment = new Decimal(card.balance).gt(0)
+			? null
+			: await tx.transaction.findFirst({
+					where: { id: { not: paymentId }, type: "PAYMENT", destinationAccountId: cardAccountId },
+					orderBy: [{ date: "desc" }, { createdAt: "desc" }],
+					select: { id: true },
+				});
+		if (!latestPayment) {
 			await tx.installmentPlan.updateMany({
 				where,
 				data: { status: "ACTIVE", paidOffByTransactionId: null },
 			});
 			return;
 		}
-		const latestCredit = await tx.transaction.findFirst({
-			where: {
-				id: { not: paymentId },
-				OR: [
-					{ type: "PAYMENT", destinationAccountId: cardAccountId },
-					{ type: "INCOME", accountId: cardAccountId },
-				],
-			},
-			orderBy: [{ date: "desc" }, { createdAt: "desc" }],
-			select: { id: true },
-		});
 		await tx.installmentPlan.updateMany({
 			where,
-			data: { paidOffByTransactionId: latestCredit?.id ?? null },
+			data: { paidOffByTransactionId: latestPayment.id },
 		});
 	}
 
