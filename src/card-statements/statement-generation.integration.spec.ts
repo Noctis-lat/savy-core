@@ -4,6 +4,7 @@ import { periodDayCounter } from "../common/utils/timezone.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { remainingPrincipal } from "./financed-principal.util";
 import { StatementGenerationService } from "./statement-generation.service";
 
 const Decimal = Prisma.Decimal;
@@ -981,6 +982,67 @@ describe("Installment transactions billed at each cut (integration)", () => {
 		const row2 = installmentRows(store)[1];
 		expect(row2.installmentInterest?.toFixed(2)).toBe("201.95");
 		expect(row2.installmentIva?.toFixed(2)).toBe("32.31");
+	});
+
+	it("FRENCH MSCI full lifecycle: 6 cuts paid on time, the plan closes at 0", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, {
+			type: "MSCI",
+			amortization: "FRENCH",
+			totalMonths: 6,
+			monthlyAmount: new Decimal("2142.31"), // 12,000 at 24% annual, French
+			interestRate: new Decimal("0.24"),
+		});
+		const { service } = await buildHarness(store);
+		// Banamex method: interest on the French balance, 16% IVA on top
+		const expected = [
+			{ interest: "240.00", iva: "38.40", due: "2180.71" },
+			{ interest: "201.95", iva: "32.31", due: "2174.62" },
+			{ interest: "163.15", iva: "26.10", due: "2168.41" },
+			{ interest: "123.56", iva: "19.77", due: "2162.08" },
+			{ interest: "83.19", iva: "13.31", due: "2155.62" },
+			{ interest: "42.01", iva: "6.72", due: "2149.03" },
+		];
+
+		let cutCharges = new Decimal(0);
+		let paid = new Decimal(0);
+		for (const [i, cut] of expected.entries()) {
+			const before = store.accountBalance;
+			await generateAt(service, new Date(2026, 9 + i, 16));
+			const statement = latest(store);
+			const row = installmentRows(store)[i];
+
+			expect(row.installmentNumber).toBe(i + 1);
+			expect(row.description).toBe(`TV (${i + 1}/6)`);
+			expect(row.statementId).toBe(statement.id);
+			// The mensualidad (principal + interest) is fixed; the last one closes the balance
+			expect(row.amount.toFixed(2)).toBe("2142.31");
+			expect(row.installmentInterest?.toFixed(2)).toBe(cut.interest);
+			expect(row.installmentIva?.toFixed(2)).toBe(cut.iva);
+			expect(statement.noInterestPayment.toFixed(2)).toBe(cut.due);
+			expect(statement.interestAmount.toFixed(2)).toBe("0.00");
+			// Only interest + IVA are new debt at the cut
+			const charged = store.accountBalance.sub(before);
+			expect(charged.toFixed(2)).toBe(new Decimal(cut.interest).add(cut.iva).toFixed(2));
+			cutCharges = cutCharges.add(charged);
+
+			// The PNGI is paid in full on time
+			store.addPayment(Number(cut.due), new Date(2026, 9 + i, 20));
+			statement.paidAmount = new Decimal(cut.due);
+			paid = paid.add(cut.due);
+		}
+
+		expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 6 });
+		expect(remainingPrincipal({ ...plan, transaction: purchase }).toFixed(2)).toBe("0.00");
+		expect(cutCharges.toFixed(2)).toBe("990.47"); // Σ interest 853.86 + Σ IVA 136.61
+		expect(paid.toFixed(2)).toBe("12990.47"); // purchase + Σ(interest + IVA)
+		expect(store.accountBalance.toFixed(2)).toBe("0.00");
+
+		// Nothing more is billed after the plan completes
+		await generateAt(service, new Date(2027, 3, 16));
+		expect(installmentRows(store)).toHaveLength(6);
+		expect(latest(store).noInterestPayment.toFixed(2)).toBe("0.00");
 	});
 
 	it("never bills an empty installment: a plan amortized early completes instead", async () => {

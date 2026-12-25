@@ -790,6 +790,36 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		expect(breakdownOf()).toEqual([100, 300, 4038.4, 561.6]);
 	});
 
+	it("sums amount + IVA (null IVA as 0) when LEGACY_FLAT and FRENCH MSCI rows share a statement", async () => {
+		// PNGI 5000 = 100 commission + 300 interest + 1919.29 revolving
+		//   + 300 LEGACY_FLAT MSCI (no IVA) + 2142.31 FRENCH MSCI + 38.40 IVA + 200 MSI
+		const mixed = [
+			...linked.filter((row) => row.billedPlan?.type !== "MSCI"),
+			{ ...linked[3], installmentIva: null },
+			{
+				type: "INSTALLMENT",
+				amount: new Decimal("2142.31"),
+				installmentIva: new Decimal("38.40"),
+				commissionType: null,
+				billedPlan: { type: "MSCI" },
+			},
+		];
+		tx.transaction.findMany.mockImplementation(({ where }) =>
+			where.statementId ? mixed : unapplied,
+		);
+		const waterfall = jest.spyOn(CreditCalculationService.prototype, "applyPaymentWaterfall");
+
+		await pay(7000);
+
+		const input = waterfall.mock.calls[0][0];
+		expect(new Decimal(input.msciMensualidadTotal).toFixed(2)).toBe("2480.71");
+		expect(new Decimal(input.msiMensualidadTotal).toFixed(2)).toBe("200.00");
+		expect(new Decimal(input.revolvingPrincipal).toFixed(2)).toBe("1919.29");
+		// installments 2,480.71 MSCI + 200 MSI
+		expect(breakdownOf()).toEqual([100, 300, 1919.29, 2680.71]);
+		waterfall.mockRestore();
+	});
+
 	it("does not touch a statement that is already paid", async () => {
 		tx.cardStatement.findFirst.mockResolvedValue({ ...statement, isPaid: true });
 
