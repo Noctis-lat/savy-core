@@ -205,7 +205,7 @@ export interface PeriodInputs {
 	/** account.balance without any cut charge posted at or after this period's cut. */
 	currentBalance: Decimal | number;
 	/** Non-installment card movements dated inside the period. */
-	periodTransactions: Array<CardMovement & { date: Date }>;
+	periodTransactions: Array<CardMovement & { date: Date; refundedPlanId?: string | null }>;
 	/** Non-installment card movements dated after the cut (rolled back). */
 	laterTransactions: CardMovement[];
 	/** Plans purchased on or before the cut: ACTIVE, PAID_OFF or CANCELLED. */
@@ -356,7 +356,10 @@ export class StatementGenerationService {
 
 		const involvesCard = this.involvesCard(card);
 
-		// Unlinked transactions inside the period
+		// Unlinked transactions inside the period. UNPAID_PORTION shifts on-time credits from
+		// this set while the trigger (onTimeCredits) sums them without a statementId filter:
+		// keep `statementId: null` matching that set, or a credit counted by the trigger
+		// would never be shifted.
 		const periodTransactions = await tx.transaction.findMany({
 			where: {
 				OR: involvesCard,
@@ -528,6 +531,7 @@ export class StatementGenerationService {
 		const cardMovements = periodTransactions.map((t) => ({
 			date: t.date,
 			delta: cardDebtDelta(t, card.accountId),
+			refundedPlanId: t.refundedPlanId,
 		}));
 		// UNPAID_PORTION: on-time credits toward the previous PNGI count from day 0, so
 		// only the unpaid portion (plus new charges) accrues. Without interest it is moot.

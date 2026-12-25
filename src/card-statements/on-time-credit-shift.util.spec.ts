@@ -43,6 +43,16 @@ describe("shiftOnTimeCredits", () => {
 		expect(run(movements, 3500)).toEqual(movements.map((m) => [m.date, m.delta.toString()]));
 	});
 
+	it("keeps installment plan refunds on their date and shifts ordinary refunds", () => {
+		const refundDate = new Date(2026, 9, 25);
+		const planRefund = { ...move(refundDate, -1200), refundedPlanId: "plan-1" };
+		const ordinaryRefund = move(new Date(2026, 9, 26), -300);
+		expect(run([planRefund, ordinaryRefund], 3500)).toEqual([
+			[refundDate, "-1200"],
+			[PERIOD_START, "-300"],
+		]);
+	});
+
 	it("ignores credits dated before the period start", () => {
 		// Legacy boundaries: a credit between the previous cut and a later period start
 		const start = new Date(2026, 9, 17);

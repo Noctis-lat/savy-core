@@ -46,6 +46,7 @@ interface FakeTransaction {
 	installmentNumber?: number | null;
 	installmentInterest?: Decimal | null;
 	installmentIva?: Decimal | null;
+	refundedPlanId?: string | null;
 }
 
 interface FakeStatement {
@@ -1961,6 +1962,74 @@ describe("Partial PNGI interest mode UNPAID_PORTION (integration)", () => {
 		// (9 × 3000 + 21 × 2500) × 0.001 = 79.50 + IVA = 92.22
 		// (no cap: 30 × 2500 → 87.00; WHOLE_BALANCE: 9 × 4000 + 21 × 2500 → 102.66)
 		expect(latest(store).interestAmount.toFixed(2)).toBe("92.22");
+	});
+
+	/**
+	 * Statement 1 (Sep 16 – Oct 15): MSI plan 1200 / 12 (1/12 billed) + 5000 revolving,
+	 * PNGI 5100 due Wed Nov 4. Then a full refund of the plan on Oct 25 (on time), as
+	 * InstallmentPlansService.recordRefund leaves it.
+	 */
+	async function refundedPlanPeriod(mode: "WHOLE_BALANCE" | "UNPAID_PORTION", payment = 0) {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(1200, new Date(2026, 9, 5), null, "Headphones");
+		const plan = store.addPlan(purchase.id, {
+			type: "MSI",
+			totalMonths: 12,
+			monthlyAmount: new Decimal(100),
+			interestRate: null,
+		});
+		store.addExpense(5000, new Date(2026, 9, 6));
+		const { service } = await harness(store, mode);
+		await generateAt(service, new Date(2026, 9, 16));
+		expect(latest(store).noInterestPayment.toFixed(2)).toBe("5100.00");
+
+		const refundDate = new Date(2026, 9, 25);
+		const refund = store.addMovement("INCOME", CARD_ACCOUNT_ID, null, 1200, refundDate, -1200);
+		refund.refundedPlanId = plan.id;
+		Object.assign(plan, { status: "CANCELLED", cancelledAt: refundDate });
+		if (payment > 0) {
+			store.addPayment(payment, refundDate);
+		}
+		await generateAt(service, new Date(2026, 10, 16));
+		return latest(store).interestAmount.toFixed(2);
+	}
+
+	it("keeps an on-time plan refund on its date, like WHOLE_BALANCE", async () => {
+		// The refund (−1200) and the release of the 1100 still financed both land on Oct 25:
+		// (9 × 5100 + 22 × 5000) × 0.001 = 155.90 + IVA = 180.84 in both modes
+		// (shifting the refund alone: 9 × 3900 + 22 × 5000 → 168.32)
+		expect(await refundedPlanPeriod("WHOLE_BALANCE")).toBe("180.84");
+		expect(await refundedPlanPeriod("UNPAID_PORTION")).toBe("180.84");
+	});
+
+	it("still shifts a payment made on time alongside a plan refund", async () => {
+		// WHOLE_BALANCE: (9 × 5100 + 22 × 4000) × 0.001 = 133.90 + IVA = 155.32
+		// UNPAID_PORTION: only the 1000 payment moves to day 0:
+		// (9 × 4100 + 22 × 4000) × 0.001 = 124.90 + IVA = 144.88
+		expect(await refundedPlanPeriod("WHOLE_BALANCE", 1000)).toBe("155.32");
+		expect(await refundedPlanPeriod("UNPAID_PORTION", 1000)).toBe("144.88");
+	});
+
+	it("does not shift on-time credits dated after the cut when the due day falls after it", async () => {
+		// Statement 1: Sep 16 – Oct 15, PNGI 3000, due Thu Nov 19 (35 days), after the Nov 15 cut
+		const store = new FakeStore(new Decimal(0));
+		store.addExpense(3000, new Date(2026, 9, 5));
+		const { service } = await buildHarness(store, 15, "0.36", 20000, "12", PROCESS_TZ, {
+			...UNPAID_PORTION,
+			paymentDueDays: 35,
+		});
+		await generateAt(service, new Date(2026, 9, 16));
+		store.addPayment(1000, new Date(2026, 9, 25)); // on time, inside the period
+		store.addPayment(1000, new Date(2026, 10, 18)); // on time, after the next cut
+
+		await generateAt(service, new Date(2026, 10, 20));
+
+		const s2 = latest(store);
+		expect(s2.periodEnd.getTime()).toBeLessThan(new Date(2026, 10, 18).getTime());
+		// 2000 on time < 3000 fires the trigger; only the Oct 25 payment moves to day 0:
+		// 31 × 2000 × 0.001 = 62.00 + IVA = 71.92 (shifting both: 31 × 1000 → 35.96;
+		// WHOLE_BALANCE: 9 × 3000 + 22 × 2000 → 82.36)
+		expect(s2.interestAmount.toFixed(2)).toBe("71.92");
 	});
 });
 
