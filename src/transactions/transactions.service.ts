@@ -595,6 +595,9 @@ export class TransactionsService {
 	 * - The purchase stays an EXPENSE: another type would leave the plan on a credit.
 	 * - Once the plan billed an installment (a row, or currentMonth past the imported
 	 *   ones), has a payoff request or is no longer ACTIVE, its schedule is fixed: 400.
+	 * - A LEGACY_FLAT plan cannot change its amount (it would become FRENCH): 400.
+	 * - The resulting (account, date) must fall after the resulting card's last generated
+	 *   cut, or the purchase would land in an already closed period: 400.
 	 * - Otherwise the edit is allowed; the caller recomputes the plan terms. Returns it.
 	 */
 	private async assertPlanTermsEditable(
@@ -621,6 +624,29 @@ export class TransactionsService {
 					"or is no longer active, so its amount, date, account and type can no longer change. " +
 					"Only non-financial fields (description, category, note) can be edited",
 			);
+		}
+		const amountChanged =
+			dto.amount !== undefined && !new Decimal(dto.amount).eq(transaction.amount);
+		if (amountChanged && plan.amortization === "LEGACY_FLAT") {
+			throw new BadRequestException(
+				"Legacy installment plans cannot change their amount; delete and recreate the purchase",
+			);
+		}
+		const accountId = dto.accountId ?? transaction.accountId;
+		const date = dto.date !== undefined ? new Date(dto.date) : transaction.date;
+		if (accountId !== transaction.accountId || date.getTime() !== transaction.date.getTime()) {
+			// Same rule as refunds: a cut on or after the date already closed that period
+			const lastCut = await tx.cardStatement.findFirst({
+				where: { creditCard: { accountId }, isActive: true },
+				orderBy: { periodEnd: "desc" },
+				select: { periodEnd: true },
+			});
+			if (lastCut && lastCut.periodEnd >= date) {
+				throw new BadRequestException(
+					"The new date of this installment purchase falls in a period whose statement was " +
+						"already generated on that card. Pick a date after the last statement cut",
+				);
+			}
 		}
 		const { _count, ...unbilled } = plan;
 		return unbilled;

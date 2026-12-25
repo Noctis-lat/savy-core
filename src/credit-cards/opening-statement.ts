@@ -297,10 +297,8 @@ interface PreparedPlan {
 }
 
 /**
- * True when a user-provided mensualidad is so high that the plan owes nothing before
- * its last installment, so later cuts would bill empty installments:
- * - MSCI (FRENCH): the schedule balance after totalMonths − 1 installments is 0;
- * - MSI: the installments left except the last one already cover the pending principal.
+ * True when a user-provided MSCI mensualidad is so high that the FRENCH schedule owes
+ * nothing before its last installment, so later cuts would bill empty installments.
  */
 function paysOffBeforeLastInstallment(
 	plan: OpeningInstallmentPlanInput,
@@ -308,21 +306,29 @@ function paysOffBeforeLastInstallment(
 	monthly: Prisma.Decimal,
 	interestRate: Prisma.Decimal | null,
 ): boolean {
-	if (plan.type === "MSCI") {
-		const beforeLast = frenchRemainingPrincipal(
-			{
-				principal: amount,
-				annualRate: interestRate,
-				totalMonths: plan.totalMonths,
-				monthlyAmount: monthly,
-			},
-			plan.totalMonths - 1,
-		);
-		return beforeLast.lte(0);
-	}
-	const monthsLeft = plan.totalMonths - plan.billedMonths;
-	const pending = amount.mul(monthsLeft).div(plan.totalMonths).toDecimalPlaces(2);
-	return monthly.mul(monthsLeft - 1).gte(pending);
+	const beforeLast = frenchRemainingPrincipal(
+		{
+			principal: amount,
+			annualRate: interestRate,
+			totalMonths: plan.totalMonths,
+			monthlyAmount: monthly,
+		},
+		plan.totalMonths - 1,
+	);
+	return beforeLast.lte(0);
+}
+
+/**
+ * MSI bills the stored mensualidad every month, so monthly × totalMonths must match the
+ * purchase amount. Tolerates one cent of rounding per installment; anything beyond that
+ * would over- or under-bill the purchase.
+ */
+function msiMonthlyMismatch(
+	totalMonths: number,
+	amount: Prisma.Decimal,
+	monthly: Prisma.Decimal,
+): boolean {
+	return monthly.mul(totalMonths).sub(amount).abs().gt(new Decimal("0.01").mul(totalMonths));
 }
 
 /** Validates the imported plans and resolves their defaults (same math as purchases). */
@@ -364,7 +370,13 @@ function preparePlans(
 					: amount.div(plan.totalMonths)
 		).toDecimalPlaces(2);
 		const interestRate = rate?.toDecimalPlaces(4) ?? null;
-		if (paysOffBeforeLastInstallment(plan, amount, monthly, interestRate)) {
+		if (plan.type === "MSI" && msiMonthlyMismatch(plan.totalMonths, amount, monthly)) {
+			throw new BadRequestException(
+				`lastStatement.${field}.monthlyAmount × totalMonths must match originalAmount ` +
+					"(up to 0.01 of rounding per installment)",
+			);
+		}
+		if (plan.type === "MSCI" && paysOffBeforeLastInstallment(plan, amount, monthly, interestRate)) {
 			throw new BadRequestException(
 				`lastStatement.${field}.monthlyAmount pays the plan off before its last installment`,
 			);
