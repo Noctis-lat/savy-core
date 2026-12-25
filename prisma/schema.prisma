@@ -375,6 +375,9 @@ model CreditCard {
   // false: plans keep billing and the overpayment stays as saldo a favor (issuers differ)
   autoPayOffPlans    Boolean  @default(true) @map("auto_pay_off_plans")
 
+  // Interest when the previous PNGI was only partly paid by its due date (see the enum)
+  partialPngiInterestMode PartialPngiInterestMode @default(WHOLE_BALANCE) @map("partial_pngi_interest_mode")
+
   // Soft delete
   isActive           Boolean  @default(true) @map("is_active")
 
@@ -490,6 +493,15 @@ enum CommissionType {
   LATE_PAYMENT
   CASH_ADVANCE
   INTEREST_CHARGE
+}
+
+// Interest of a period whose previous PNGI was not fully paid by its due date.
+// WHOLE_BALANCE: interest accrues on every daily balance of the period.
+// UNPAID_PORTION: on-time payments toward that PNGI count from the first day of the period,
+// so interest accrues only on the unpaid portion plus new charges (inferred, see roadmap PR9)
+enum PartialPngiInterestMode {
+  WHOLE_BALANCE
+  UNPAID_PORTION
 }
 
 // Installment plan types: MSI (sin intereses), MSCI (con intereses)

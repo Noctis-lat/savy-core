@@ -25,6 +25,8 @@ const ANNUAL_FEE_MONTH_DESCRIPTION =
 	"Month (1-12) whose cut charges the annual fee, as set in the card agreement";
 const AUTO_PAY_OFF_PLANS_DESCRIPTION =
 	"When true (default), a PAYMENT that clears the whole card balance (balance <= 0) pays off every ACTIVE installment plan of the card: they stop billing installments. When false, plans keep billing their installments and the overpayment stays as saldo a favor. Issuers differ; match the card agreement. Changing it does not reopen plans already paid off";
+const PARTIAL_PNGI_INTEREST_MODE_DESCRIPTION =
+	"How interest is computed when the previous statement's PNGI (pago para no generar intereses) was not fully paid by its due date. WHOLE_BALANCE (default): interest accrues on every daily balance of the period. UNPAID_PORTION: payments made on time toward the previous PNGI count as if made on the first day of the period, so interest accrues only on the unpaid portion plus new charges from their posting date. UNPAID_PORTION is an inference (no Mexican primary source documents the exact formula); it equals WHOLE_BALANCE when nothing is paid on time, and no interest is charged in either mode when the PNGI is fully paid on time. Changing it affects statements generated afterwards only";
 const LATE_FEE_DESCRIPTION =
 	"Late payment fee before IVA, charged at most once per period when the minimum payment is not covered by the due date. By law (Banxico C-22/2010) it is capped at the unpaid portion of the minimum payment, plus 16% IVA";
 
@@ -36,6 +38,12 @@ enum CreditCardSortBy {
 enum SortOrder {
 	asc = "asc",
 	desc = "desc",
+}
+
+/** Mirrors the Prisma PartialPngiInterestMode enum. */
+enum PartialPngiInterestMode {
+	WHOLE_BALANCE = "WHOLE_BALANCE",
+	UNPAID_PORTION = "UNPAID_PORTION",
 }
 
 const LOCAL_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -263,6 +271,17 @@ export class CreateCreditCardDto {
 	autoPayOffPlans?: boolean;
 
 	@ApiPropertyOptional({
+		enum: PartialPngiInterestMode,
+		example: "WHOLE_BALANCE",
+		default: "WHOLE_BALANCE",
+		description: PARTIAL_PNGI_INTEREST_MODE_DESCRIPTION,
+	})
+	// null is rejected: the column is NOT NULL
+	@ValidateIf((_, value) => value !== undefined)
+	@IsEnum(PartialPngiInterestMode)
+	partialPngiInterestMode?: PartialPngiInterestMode;
+
+	@ApiPropertyOptional({
 		example: "account-uuid",
 		description: "Default payment account ID (DEBIT/CASH account to pay this card)",
 	})
@@ -373,6 +392,17 @@ export class UpdateCreditCardDto {
 	autoPayOffPlans?: boolean;
 
 	@ApiPropertyOptional({
+		enum: PartialPngiInterestMode,
+		example: "WHOLE_BALANCE",
+		default: "WHOLE_BALANCE",
+		description: PARTIAL_PNGI_INTEREST_MODE_DESCRIPTION,
+	})
+	// null is rejected: the column is NOT NULL
+	@ValidateIf((_, value) => value !== undefined)
+	@IsEnum(PartialPngiInterestMode)
+	partialPngiInterestMode?: PartialPngiInterestMode;
+
+	@ApiPropertyOptional({
 		example: "Visa Oro",
 		description: "Card name (synced to the linked account)",
 	})
@@ -465,6 +495,13 @@ export class CreditCardResponseDto {
 
 	@ApiProperty({ example: true, description: AUTO_PAY_OFF_PLANS_DESCRIPTION })
 	autoPayOffPlans!: boolean;
+
+	@ApiProperty({
+		enum: PartialPngiInterestMode,
+		example: "WHOLE_BALANCE",
+		description: PARTIAL_PNGI_INTEREST_MODE_DESCRIPTION,
+	})
+	partialPngiInterestMode!: PartialPngiInterestMode;
 
 	@ApiProperty({
 		example: 7000.0,
