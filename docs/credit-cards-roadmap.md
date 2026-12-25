@@ -113,6 +113,7 @@ Contradicted by evidence:
 - **Follow-up fixes — shipped on branch `fix/installment-plan-followups` (no migration).**
   - Imported plans (`lastStatement.installmentPlans`): a `monthlyAmount` that pays the plan off before its last installment returns 400. FRENCH MSCI: the schedule balance after `totalMonths − 1` installments is 0. MSI: `monthlyAmount × (installments left − 1)` already covers the pending principal (`purchase × installments left / totalMonths`).
   - Billing guard: generation never creates an `INSTALLMENT` row of 0. A plan that owes nothing at a cut (legacy data) closes instead: `COMPLETED` (`PAID_OFF` for a due payoff) with `currentMonth = totalMonths`.
+  - `msiRate` bounds (`0`–`9.9999`, 4 decimals) apply only when `msiType = MSCI`; for MSI it is ignored (never validated, never stored: `interestRate` stays null). A missing or 0 MSCI rate is still a 400 from the service.
 
 ### PR9 — Bank fidelity corrections
 
