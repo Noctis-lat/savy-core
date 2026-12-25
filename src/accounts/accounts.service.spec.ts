@@ -161,7 +161,7 @@ describe("QueryAccountsDto validation", () => {
 	});
 
 	it("rejects an invalid type value", async () => {
-		const instance = plainToInstance(QueryAccountsDto, { type: "SAVINGS" });
+		const instance = plainToInstance(QueryAccountsDto, { type: "BOGUS" });
 		const errors = await validate(instance, { whitelist: true, forbidNonWhitelisted: true });
 		expect(errors.some((e) => e.property === "type")).toBe(true);
 	});
