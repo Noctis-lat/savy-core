@@ -492,6 +492,26 @@ describe("TransactionsService — installment plan creation (create)", () => {
 		expect(planData.status).toBe("ACTIVE");
 	});
 
+	it("(1b) MSI with an msiRate sent anyway → the rate is ignored, interestRate null", async () => {
+		const tx = setupCreateMocksForPlan({ amount: 6000 });
+
+		const dto = {
+			accountId: "acc-credit",
+			type: "EXPENSE" as TxType,
+			amount: 6000,
+			msiMonths: 12,
+			msiType: "MSI" as const,
+			msiRate: 12,
+		} as unknown as CreateTransactionDto;
+
+		await service.create("p1", dto);
+
+		const planData = tx.installmentPlan.create.mock.calls[0][0].data;
+		expect(planData.interestRate).toBeNull();
+		expect(new Decimal(planData.monthlyAmount).toString()).toBe("500");
+		expect(calcService.calculateMsciMonthlyAmount).not.toHaveBeenCalled();
+	});
+
 	it("(2) MSCI 12 months on 6000 at 0.12 → monthlyAmount via calc service, interestRate stored", async () => {
 		const tx = setupCreateMocksForPlan({ amount: 6000 });
 
@@ -1659,6 +1679,44 @@ describe("Create/UpdateTransactionDto — INSTALLMENT is not user-creatable", ()
 	it("QueryTransactionsDto allows filtering by INSTALLMENT", async () => {
 		const dto = plainToInstance(QueryTransactionsDto, { type: "INSTALLMENT" });
 		expect(await validate(dto)).toHaveLength(0);
+	});
+});
+
+describe("CreateTransactionDto — msiRate bounds apply only to MSCI", () => {
+	const purchase = { accountId: "acc-1", amount: 6000, type: "EXPENSE", msiMonths: 12 };
+	const errorsOf = async (body: Record<string, unknown>) =>
+		(await validate(plainToInstance(CreateTransactionDto, body), { whitelist: true })).map(
+			(e) => e.property,
+		);
+
+	it.each([
+		["above the maximum", 12],
+		["negative", -1],
+		["with more than 4 decimals", 0.123456],
+	])("accepts an MSI purchase with an msiRate %s (it is ignored)", async (_label, msiRate) => {
+		expect(await errorsOf({ ...purchase, msiType: "MSI", msiRate })).toEqual([]);
+	});
+
+	it.each([
+		["above the maximum", 12],
+		["negative", -1],
+		["with more than 4 decimals", 0.123456],
+	])("rejects an MSCI purchase with an msiRate %s", async (_label, msiRate) => {
+		expect(await errorsOf({ ...purchase, msiType: "MSCI", msiRate })).toEqual(["msiRate"]);
+	});
+
+	it("accepts a valid MSCI rate", async () => {
+		expect(await errorsOf({ ...purchase, msiType: "MSCI", msiRate: 0.24 })).toEqual([]);
+	});
+
+	it("leaves a missing MSCI rate to the service (clearer 400)", async () => {
+		expect(await errorsOf({ ...purchase, msiType: "MSCI" })).toEqual([]);
+	});
+
+	it("ignores an msiRate sent without msiType (no plan is created)", async () => {
+		expect(
+			await errorsOf({ accountId: "acc-1", amount: 10, type: "EXPENSE", msiRate: 50 }),
+		).toEqual([]);
 	});
 });
 

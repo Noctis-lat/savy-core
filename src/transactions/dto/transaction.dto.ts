@@ -12,6 +12,7 @@ import {
 	Max,
 	MaxLength,
 	Min,
+	ValidateIf,
 } from "class-validator";
 import { PERIODS } from "../../common/utils/period.util";
 
@@ -141,7 +142,12 @@ export class CreateTransactionDto {
 			"Required and greater than 0 for MSCI; ignored for MSI. The plan is amortized with the French " +
 			"method and 16% IVA on each period's interest is billed on top of the fixed installment",
 	})
-	@IsOptional()
+	// Bounds apply only to MSCI: an MSI purchase never stores a rate, so whatever is sent
+	// is ignored. A missing MSCI rate is rejected by the service with a clearer message.
+	@ValidateIf(
+		(o: CreateTransactionDto) =>
+			o.msiType === InstallmentPlanType.MSCI && o.msiRate !== undefined && o.msiRate !== null,
+	)
 	@Type(() => Number)
 	@IsNumber({ maxDecimalPlaces: 4 })
 	@Min(0)
