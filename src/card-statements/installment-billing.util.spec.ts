@@ -278,6 +278,44 @@ describe("buildInstallmentDetail", () => {
 		});
 	});
 
+	it("describes each row of a catch-up cut that billed several installments of one plan", () => {
+		// 1/6 paid; 2/6, 3/6 and 4/6 billed together on one unpaid statement after a reopen
+		const unpaid = { statement: { isPaid: false } };
+		const caughtUp = plan({
+			totalMonths: 6,
+			transaction: { ...purchase, amount: new Decimal(6000) },
+			installments: [
+				{ statement: { isPaid: true }, installmentNumber: 1 },
+				{ ...unpaid, installmentNumber: 2 },
+				{ ...unpaid, installmentNumber: 3 },
+				{ ...unpaid, installmentNumber: 4 },
+			],
+		});
+
+		const details = [2, 3, 4].map((n) => buildInstallmentDetail(n, caughtUp));
+
+		expect(details.map((d) => d.number)).toEqual([2, 3, 4]);
+		for (const d of details) {
+			expect(d).toMatchObject({
+				billedInstallments: 4,
+				paidInstallments: 1,
+				remainingInstallments: 5,
+				monthlyAmount: 1000,
+				remainingAmount: 5000,
+			});
+		}
+		// Once that statement is paid, every row it billed counts as paid
+		const paid = plan({
+			...caughtUp,
+			installments: caughtUp.installments.map((i) => ({ ...i, statement: { isPaid: true } })),
+		});
+		expect(buildInstallmentDetail(4, paid)).toMatchObject({
+			paidInstallments: 4,
+			remainingInstallments: 2,
+			remainingAmount: 2000,
+		});
+	});
+
 	it("splits LEGACY_FLAT MSCI installments into principal and interest, no IVA", () => {
 		const detail = buildInstallmentDetail(
 			1,

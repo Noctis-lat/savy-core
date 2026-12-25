@@ -26,7 +26,7 @@ import {
 } from "./card-debt-delta.util";
 import type { FinancedPlan } from "./financed-principal.util";
 import { financedPrincipalForPeriod, remainingPrincipal } from "./financed-principal.util";
-import type { InstallmentChargeInput } from "./installment-billing.util";
+import type { InstallmentCharge, InstallmentChargeInput } from "./installment-billing.util";
 import {
 	formatInstallmentDescription,
 	installmentCharge,
@@ -90,6 +90,8 @@ export interface Period {
  * Installment plan as it stood at the cut (ACTIVE plans are the ones billed there).
  * amortization/interestRate come from the plan row; absent amortization bills as
  * LEGACY_FLAT. payoffRequestedAt on or before the cut bills the early payoff.
+ * missedInstallments (absent = 0) are installments skipped while the plan was paid
+ * off; they are billed at this cut together with its own installment.
  */
 export type PeriodPlan = FinancedPlan & {
 	type: InstallmentPlanType;
@@ -97,22 +99,47 @@ export type PeriodPlan = FinancedPlan & {
 	amortization?: InstallmentAmortization;
 	interestRate?: Decimal | null;
 	payoffRequestedAt?: Date | null;
+	missedInstallments?: number;
 };
+
+/** One INSTALLMENT row a plan bills at a cut. */
+interface PeriodCharge {
+	payoff: boolean;
+	installmentNumber: number;
+	charge: InstallmentCharge;
+}
 
 /**
  * What a plan bills at the cut ending `periodEnd` (currentMonth read before billing):
- * the next installment, or the whole remaining principal as the final installment
- * when its early payoff is due.
+ * - its early payoff when due: the whole remaining principal as one final row (it also
+ *   settles any missed installment);
+ * - otherwise the next installment plus the installments it missed while it was paid
+ *   off (1 + missedInstallments rows, numbered currentMonth + 1 onwards, never past
+ *   totalMonths), so a reopened plan still ends on its original schedule. Each row is
+ *   charged by its own number (FRENCH MSCI interest and IVA per installment).
  */
-function periodCharge(plan: PeriodPlan, periodEnd: Date) {
-	const payoff = isPayoffDue(plan, periodEnd);
-	return {
-		payoff,
-		installmentNumber: payoff ? plan.totalMonths : plan.currentMonth + 1,
-		charge: payoff
-			? payoffCharge(chargeInput(plan), plan.currentMonth)
-			: installmentCharge(chargeInput(plan), plan.currentMonth + 1),
-	};
+function periodCharges(plan: PeriodPlan, periodEnd: Date): PeriodCharge[] {
+	if (isPayoffDue(plan, periodEnd)) {
+		return [
+			{
+				payoff: true,
+				installmentNumber: plan.totalMonths,
+				charge: payoffCharge(chargeInput(plan), plan.currentMonth),
+			},
+		];
+	}
+	const rows = Math.max(
+		Math.min(1 + (plan.missedInstallments ?? 0), plan.totalMonths - plan.currentMonth),
+		1,
+	);
+	return Array.from({ length: rows }, (_, i) => {
+		const installmentNumber = plan.currentMonth + 1 + i;
+		return {
+			payoff: false,
+			installmentNumber,
+			charge: installmentCharge(chargeInput(plan), installmentNumber),
+		};
+	});
 }
 
 /** Charge input of a plan (see installmentCharge). */
@@ -363,49 +390,40 @@ export class StatementGenerationService {
 			});
 		}
 
-		// Bill one installment per active plan, then advance it (currentMonth++, COMPLETED at
-		// the end). An early payoff bills the rest at once and closes the plan as PAID_OFF
-		// effective at this cut (paidOffAt = periodEnd); payoffRequestedAt stays as its audit
-		// trail and paidOffByTransactionId stays null, so undoing a payment never reopens it.
+		// Bill each active plan's rows (see periodCharges), then advance it: currentMonth to
+		// the last number billed, COMPLETED at the end, missedInstallments back to 0. An
+		// early payoff bills the rest at once and closes the plan as PAID_OFF effective at
+		// this cut (paidOffAt = periodEnd); payoffRequestedAt stays as its audit trail and
+		// paidOffByTransactionId stays null, so undoing a payment never reopens it.
 		for (const plan of activePlans) {
-			// Defensive: a plan that owes nothing more (e.g. a mensualidad that amortized it
-			// early) never bills an empty installment; it closes at this cut instead.
-			const { payoff, charge } = periodCharge(plan, period.periodEnd);
-			if (charge.amount.lte(0)) {
-				await tx.installmentPlan.update({
-					where: { id: plan.id },
-					data: payoff
-						? { currentMonth: plan.totalMonths, status: "PAID_OFF", paidOffAt: period.periodEnd }
-						: { currentMonth: plan.totalMonths, status: "COMPLETED" },
-				});
-				continue;
+			let billedMonth = plan.currentMonth;
+			let closedAs: "PAID_OFF" | "COMPLETED" | null = null;
+			for (const row of periodCharges(plan, period.periodEnd)) {
+				// Defensive: a plan that owes nothing more (e.g. a mensualidad that amortized it
+				// early) never bills an empty installment; it closes at this cut instead.
+				if (row.charge.amount.lte(0)) {
+					billedMonth = plan.totalMonths;
+					closedAs = row.payoff ? "PAID_OFF" : "COMPLETED";
+					break;
+				}
+				await this.billInstallment(tx, card.accountId, statement.id, period.periodEnd, plan, row);
+				billedMonth = row.payoff ? plan.totalMonths : row.installmentNumber;
+				if (row.payoff) {
+					closedAs = "PAID_OFF";
+				} else if (billedMonth >= plan.totalMonths) {
+					closedAs = "COMPLETED";
+				}
 			}
 
-			const billed = await this.billInstallment(
-				tx,
-				card.accountId,
-				statement.id,
-				period.periodEnd,
-				plan,
-			);
-
-			const nextMonth = plan.currentMonth + 1;
-			if (billed.payoff) {
-				await tx.installmentPlan.update({
-					where: { id: plan.id },
-					data: { currentMonth: plan.totalMonths, status: "PAID_OFF", paidOffAt: period.periodEnd },
-				});
-			} else if (nextMonth >= plan.totalMonths) {
-				await tx.installmentPlan.update({
-					where: { id: plan.id },
-					data: { currentMonth: nextMonth, status: "COMPLETED" },
-				});
-			} else {
-				await tx.installmentPlan.update({
-					where: { id: plan.id },
-					data: { currentMonth: nextMonth },
-				});
-			}
+			await tx.installmentPlan.update({
+				where: { id: plan.id },
+				data: {
+					currentMonth: billedMonth,
+					...(closedAs ? { status: closedAs } : {}),
+					...(closedAs === "PAID_OFF" ? { paidOffAt: period.periodEnd } : {}),
+					...((plan.missedInstallments ?? 0) > 0 ? { missedInstallments: 0 } : {}),
+				},
+			});
 		}
 
 		return statement;
@@ -466,16 +484,23 @@ export class StatementGenerationService {
 					.total.toDecimalPlaces(2)
 			: this.cashAdvanceInterest(card, periodTransactions, days, startingBalance);
 
-		// Installment billed at this cut per active plan (currentMonth is read before billing).
-		// An early payoff bills the remaining principal, so PNGI counts it exactly once:
-		// out of revolving (remainingBalance) and back in as the mensualidad.
-		const charges = activePlans.map((p) => periodCharge(p, period.periodEnd).charge);
+		// Installments billed at this cut per active plan (currentMonth is read before
+		// billing): usually one, more when a reopened plan catches up on missed ones. An
+		// early payoff bills the remaining principal, so PNGI counts it exactly once: out
+		// of revolving (remainingBalance, the principal not billed before this cut) and back
+		// in as the mensualidad. Catch-up rows work the same way, each row once.
+		const charges = activePlans.map((p) =>
+			periodCharges(p, period.periodEnd).map((row) => row.charge),
+		);
 		const planInputs = activePlans.map((p, i) => ({
 			type: p.type,
 			// Remaining principal; monthlyAmount would wrongly include MSCI interest
 			remainingBalance: remainingPrincipal(p),
-			// Mensualidad billed at this cut plus the IVA on its interest (FRENCH MSCI)
-			currentMensualidad: charges[i].amount.add(charges[i].iva),
+			// Mensualidades billed at this cut plus the IVA on their interest (FRENCH MSCI)
+			currentMensualidad: charges[i].reduce(
+				(sum, c) => sum.add(c.amount).add(c.iva),
+				new Decimal(0),
+			),
 			status: p.status,
 		}));
 
@@ -500,7 +525,9 @@ export class StatementGenerationService {
 		// Cut-time charges are part of this statement's balance: period interest (posted
 		// below as INTEREST_CHARGE) and the MSCI interest share (+ IVA for FRENCH plans)
 		// billed in billInstallment.
-		const msciInterest = charges.reduce((sum, c) => sum.add(c.interest).add(c.iva), new Decimal(0));
+		const msciInterest = charges
+			.flat()
+			.reduce((sum, c) => sum.add(c.interest).add(c.iva), new Decimal(0));
 
 		const paymentDueDate = this.calculationService.calculatePaymentDueDate(
 			period.periodEnd,
@@ -694,9 +721,9 @@ export class StatementGenerationService {
 	}
 
 	/**
-	 * Creates the INSTALLMENT row for the plan's current installment, dated on the
-	 * cut and linked to the statement, so the statement detail lists every
-	 * parcialidad. The first installment (1/N) lands in the statement whose period
+	 * Creates the INSTALLMENT row of one charge of the plan (see periodCharges), dated on
+	 * the cut and linked to the statement, so the statement detail lists every
+	 * parcialidad (a catch-up cut lists one row per installment). The first installment (1/N) lands in the statement whose period
 	 * contains the purchase.
 	 *
 	 * Balance effect: MSI rows are informational (the full purchase already hit
@@ -721,8 +748,9 @@ export class StatementGenerationService {
 		statementId: string,
 		cutDate: Date,
 		plan: PeriodPlan & { id: string; transaction: { description: string | null } },
-	): Promise<{ payoff: boolean }> {
-		const { payoff, installmentNumber, charge } = periodCharge(plan, cutDate);
+		row: PeriodCharge,
+	): Promise<void> {
+		const { payoff, installmentNumber, charge } = row;
 		const storeSplit = payoff || isFrenchMsci(plan);
 		await tx.transaction.create({
 			data: {
@@ -753,7 +781,6 @@ export class StatementGenerationService {
 				data: { balance: { increment: newDebt.toNumber() } },
 			});
 		}
-		return { payoff };
 	}
 
 	/**

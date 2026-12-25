@@ -366,7 +366,8 @@ export class StatementBackfillService {
 	 * dated before it (billing is the only thing that advances it), or totalMonths
 	 * once the final row (numbered totalMonths, e.g. an early payoff) was billed.
 	 * payoffRequestedAt is kept, so the cut that billed a payoff recomputes it as one.
-	 * - Billed here: ACTIVE at the cut.
+	 * - Billed here: ACTIVE at the cut, with missedInstallments = its rows here − 1 (a cut
+	 *   that caught up on installments skipped while the plan was paid off bills several).
 	 * - Created after this statement: generation never saw it, excluded.
 	 * - Currently PAID_OFF: kept with that status and paidOffAt (updatedAt only when a
 	 *   legacy row has none), so its principal is released when generation released it.
@@ -388,9 +389,14 @@ export class StatementBackfillService {
 		statement: CardStatement,
 		billedFromCut: Array<{ statementId: string | null; installmentPlanId: string | null }>,
 	): Promise<PeriodPlan[]> {
-		const billedHere = new Set(
-			billedFromCut.filter((r) => r.statementId === statement.id).map((r) => r.installmentPlanId),
-		);
+		// Rows each plan billed at this cut: more than one when a reopened plan caught up on
+		// the installments it missed while paid off (missedInstallments = rows - 1)
+		const rowsHere = new Map<string | null, number>();
+		for (const row of billedFromCut) {
+			if (row.statementId === statement.id) {
+				rowsHere.set(row.installmentPlanId, (rowsHere.get(row.installmentPlanId) ?? 0) + 1);
+			}
+		}
 		const billedBefore = new Map<string, number>();
 		// Highest installment number billed before the cut, to spot the final row
 		const lastNumberBefore = new Map<string, number>();
@@ -413,8 +419,9 @@ export class StatementBackfillService {
 				(lastNumberBefore.get(plan.id) ?? 0) >= plan.totalMonths
 					? plan.totalMonths
 					: plan.importedMonths + (billedBefore.get(plan.id) ?? 0);
-			const asOfCut = { ...plan, currentMonth: billed };
-			if (billedHere.has(plan.id)) return [{ ...asOfCut, status: "ACTIVE" }];
+			const here = rowsHere.get(plan.id) ?? 0;
+			const asOfCut = { ...plan, currentMonth: billed, missedInstallments: Math.max(here - 1, 0) };
+			if (here > 0) return [{ ...asOfCut, status: "ACTIVE" }];
 			if (plan.createdAt > statement.createdAt) return [];
 			if (plan.status === "PAID_OFF" || cancelledBy(plan, statement.periodEnd)) return [asOfCut];
 			return asOfCut.currentMonth < plan.totalMonths

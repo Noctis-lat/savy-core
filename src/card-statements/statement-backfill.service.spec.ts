@@ -602,6 +602,43 @@ describe("StatementBackfillService (integration)", () => {
 		expect(view(db)).toEqual(generated);
 	});
 
+	it("leaves a cut that billed several rows of one plan (catch-up after a reopen) untouched", async () => {
+		// A reopened FRENCH MSCI plan with 1 missed installment: the Oct 15 cut bills 1/3
+		// and 2/3, the Nov 15 cut (with ADB interest) bills 3/3
+		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
+		db.insert("installmentPlan", {
+			transactionId: purchase.id,
+			type: "MSCI",
+			amortization: "FRENCH",
+			totalMonths: 3,
+			currentMonth: 0,
+			missedInstallments: 1,
+			monthlyAmount: new Decimal("416.11"),
+			interestRate: new Decimal("0.24"),
+			status: "ACTIVE",
+			updatedAt: new Date(0),
+		});
+		const { s1, s2 } = await scenario(db, h, card.accountId, 1000);
+		const rows = db.tables.transaction.filter((t) => t.type === "INSTALLMENT");
+		expect(rows.map((r) => [r.installmentNumber, r.statementId])).toEqual([
+			[1, s1.id],
+			[2, s1.id],
+			[3, s2.id],
+		]);
+		expect(db.tables.installmentPlan[0]).toMatchObject({
+			status: "COMPLETED",
+			missedInstallments: 0,
+		});
+		expect(new Decimal(s2.interestAmount as Decimal).gt(0)).toBe(true);
+		const generated = view(db);
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(generated);
+	});
+
 	it.each([
 		["MSI", { type: "MSI", monthlyAmount: new Decimal(400), interestRate: null }],
 		[
