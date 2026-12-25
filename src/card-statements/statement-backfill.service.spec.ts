@@ -39,7 +39,12 @@ type Row = Record<string, unknown> & { id: string };
 type Obj = Record<string, unknown>;
 
 const RELATIONS: Partial<Record<Model, Record<string, [Model, string]>>> = {
-	transaction: { billedPlan: ["installmentPlan", "installmentPlanId"] },
+	transaction: {
+		billedPlan: ["installmentPlan", "installmentPlanId"],
+		// Ownership filters of TransactionsService.findOne
+		account: ["account", "accountId"],
+		destinationAccount: ["account", "destinationAccountId"],
+	},
 	installmentPlan: { transaction: ["transaction", "transactionId"] },
 	cardStatement: { creditCard: ["creditCard", "creditCardId"] },
 	creditCard: { account: ["account", "accountId"] },
@@ -1080,6 +1085,92 @@ describe("Installment plans billed by their status at a late-generated cut (inte
 				paidOffAt: new Date(2026, 9, 20).getTime(),
 				stamped: true,
 			});
+		},
+	);
+
+	it.each([
+		["MSI", { type: "MSI", monthlyAmount: new Decimal(1000), interestRate: null }],
+		[
+			"FRENCH MSCI",
+			{
+				type: "MSCI",
+				amortization: "FRENCH",
+				monthlyAmount: new Decimal("1071.16"), // 6,000 at 24% annual (2% monthly) over 6
+				interestRate: new Decimal("0.24"),
+			},
+		],
+	])(
+		"%s: deleting the payment that paid off a plan completed at a late cut keeps it COMPLETED",
+		async (_label, terms) => {
+			// 6,000 in 6 installments on Apr 20; the May..Sep cuts bill 1/6..5/6
+			await generateAt(db, h, card.accountId, new Date(2026, 3, 16));
+			const purchase = db.expense(card.accountId, 6000, new Date(2026, 3, 20));
+			const plan = db.insert("installmentPlan", {
+				transactionId: purchase.id,
+				totalMonths: 6,
+				currentMonth: 0,
+				status: "ACTIVE",
+				updatedAt: new Date(0),
+				payoffRequestedAt: null,
+				paidOffAt: null,
+				cancelledAt: null,
+				missedInstallments: 0,
+				...terms,
+			});
+			for (let month = 4; month <= 8; month++) {
+				await generateAt(db, h, card.accountId, new Date(2026, month, 16));
+			}
+			const installments = () =>
+				db.tables.transaction.filter(
+					(t) => t.type === "INSTALLMENT" && t.installmentPlanId === plan.id,
+				);
+			expect(plan).toMatchObject({ status: "ACTIVE", currentMonth: 5 });
+			expect(installments().map((r) => r.installmentNumber)).toEqual([1, 2, 3, 4, 5]);
+
+			// A PAYMENT dated Oct 20 (after the Oct 15 cut) clearing the card, recorded on
+			// Oct 10 before future dates were rejected: the plan is paid off and stamped
+			const amount = Number(db.balance(card.accountId));
+			const payDate = new Date(2026, 9, 20);
+			const payment = await payCardBeforeValidation(amount, payDate, new Date(2026, 9, 10));
+			expect(db.balance(card.accountId)).toBe("0.00");
+			expect(plan).toMatchObject({ status: "PAID_OFF", paidOffByTransactionId: payment.id });
+
+			// The late Oct 15 cut bills 6/6 and completes the plan
+			await generateAt(db, h, card.accountId, new Date(2026, 9, 21));
+			expect(installments().map((r) => r.installmentNumber)).toEqual([1, 2, 3, 4, 5, 6]);
+			expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 6 });
+
+			const figures = () =>
+				db.tables.cardStatement.map((s) => ({
+					id: s.id,
+					periodEnd: (s.periodEnd as Date).getTime(),
+					balance: new Decimal(s.balance as Decimal).toFixed(2),
+					minPayment: new Decimal(s.minPayment as Decimal).toFixed(2),
+					noInterestPayment: new Decimal(s.noInterestPayment as Decimal).toFixed(2),
+					interestAmount: new Decimal(s.interestAmount as Decimal).toFixed(2),
+				}));
+			const before = figures();
+			const cardBalance = new Decimal(db.balance(card.accountId));
+			const debitBalance = new Decimal(db.balance(DEBIT_ID));
+
+			await at(new Date(2026, 9, 22), () => h.transactions.remove(payment.id, PROFILE_ID));
+
+			expect(db.tables.transaction.some((t) => t.id === payment.id)).toBe(false);
+			// Nothing left to bill: the plan is not reopened
+			expect(plan).toMatchObject({
+				status: "COMPLETED",
+				currentMonth: 6,
+				missedInstallments: 0,
+			});
+			expect(db.balance(card.accountId)).toBe(cardBalance.add(amount).toFixed(2));
+			expect(db.balance(DEBIT_ID)).toBe(debitBalance.add(amount).toFixed(2));
+			expect(figures()).toEqual(before);
+
+			// The Nov 15 cut bills no installment of the plan
+			await generateAt(db, h, card.accountId, new Date(2026, 10, 16));
+			expect(db.tables.cardStatement).toHaveLength(before.length + 1);
+			expect(installments().map((r) => r.installmentNumber)).toEqual([1, 2, 3, 4, 5, 6]);
+			expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 6 });
 		},
 	);
 
