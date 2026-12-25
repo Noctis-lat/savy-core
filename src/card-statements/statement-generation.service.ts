@@ -87,11 +87,13 @@ export interface Period {
 }
 
 /**
- * Installment plan as it stood at the cut (ACTIVE plans are the ones billed there).
+ * Installment plan as it stood at the cut (see isBillableAtCut for the ones billed there).
  * amortization/interestRate come from the plan row; absent amortization bills as
  * LEGACY_FLAT. payoffRequestedAt on or before the cut bills the early payoff.
  * missedInstallments (absent = 0) are installments skipped while the plan was paid
  * off; they are billed at this cut together with its own installment.
+ * billedAtCut (backfill only) states whether the stored cut actually billed the plan,
+ * overriding isBillableAtCut.
  */
 export type PeriodPlan = FinancedPlan & {
 	type: InstallmentPlanType;
@@ -100,7 +102,36 @@ export type PeriodPlan = FinancedPlan & {
 	interestRate?: Decimal | null;
 	payoffRequestedAt?: Date | null;
 	missedInstallments?: number;
+	billedAtCut?: boolean;
 };
+
+/**
+ * Whether a plan bills at the cut ending `periodEnd`, by the status it had AT the cut,
+ * not its current one. Cuts are generated lazily (only once their day is over), so a
+ * PAYMENT dated after a cut that does not exist yet can pay the plan off before that
+ * cut is generated. A plan PAID_OFF after the cut (paidOffAt > periodEnd) or CANCELLED
+ * after it (cancelledAt > periodEnd) was still ACTIVE there and bills like one. Rows
+ * without paidOffAt/cancelledAt (closed before those dates were stored) keep the
+ * previous rule: only ACTIVE plans bill.
+ */
+export function isBillableAtCut(
+	plan: Pick<PeriodPlan, "status" | "paidOffAt" | "cancelledAt" | "billedAtCut">,
+	periodEnd: Date,
+): boolean {
+	if (plan.billedAtCut !== undefined) {
+		return plan.billedAtCut;
+	}
+	if (plan.status === "ACTIVE") {
+		return true;
+	}
+	const closedAt =
+		plan.status === "PAID_OFF"
+			? plan.paidOffAt
+			: plan.status === "CANCELLED"
+				? plan.cancelledAt
+				: null;
+	return !!closedAt && closedAt.getTime() > periodEnd.getTime();
+}
 
 /** One INSTALLMENT row a plan bills at a cut. */
 interface PeriodCharge {
@@ -119,7 +150,9 @@ interface PeriodCharge {
  *   charged by its own number (FRENCH MSCI interest and IVA per installment).
  */
 function periodCharges(plan: PeriodPlan, periodEnd: Date): PeriodCharge[] {
-	if (isPayoffDue(plan, periodEnd)) {
+	// Only called for plans billable at the cut (isBillableAtCut): ACTIVE there, even when
+	// paid off or cancelled after it
+	if (isPayoffDue({ status: "ACTIVE", payoffRequestedAt: plan.payoffRequestedAt }, periodEnd)) {
 		return [
 			{
 				payoff: true,
@@ -331,9 +364,10 @@ export class StatementGenerationService {
 			where: { OR: involvesCard, type: EXCLUDE_INSTALLMENTS, date: { gt: period.periodEnd } },
 		});
 
-		// Plans purchased on or before the cut. ACTIVE ones feed PNGI and billing; the
-		// others only matter for the financed principal of this period's ADB (a plan
-		// CANCELLED by a full refund is released at its cancelledAt and never billed again).
+		// Plans purchased on or before the cut. The ones billable at the cut (see
+		// isBillableAtCut) feed PNGI and billing; the others only matter for the financed
+		// principal of this period's ADB (a plan CANCELLED by a full refund is released at
+		// its cancelledAt and never billed again).
 		const plans = await tx.installmentPlan.findMany({
 			where: {
 				transaction: { accountId: card.accountId, date: { lte: period.periodEnd } },
@@ -341,7 +375,7 @@ export class StatementGenerationService {
 			},
 			include: { transaction: true },
 		});
-		const activePlans = plans.filter((p) => p.status === "ACTIVE");
+		const billablePlans = plans.filter((p) => isBillableAtCut(p, period.periodEnd));
 
 		const figures = await this.computePeriodFigures(tx, card, period, previous, {
 			currentBalance: account?.balance ?? 0,
@@ -390,12 +424,20 @@ export class StatementGenerationService {
 			});
 		}
 
-		// Bill each active plan's rows (see periodCharges), then advance it: currentMonth to
-		// the last number billed, COMPLETED at the end, missedInstallments back to 0. An
+		// Bill each billable plan's rows (see periodCharges), then advance it: currentMonth
+		// to the last number billed, COMPLETED at the end, missedInstallments back to 0. An
 		// early payoff bills the rest at once and closes the plan as PAID_OFF effective at
 		// this cut (paidOffAt = periodEnd); payoffRequestedAt stays as its audit trail and
 		// paidOffByTransactionId stays null, so undoing a payment never reopens it.
-		for (const plan of activePlans) {
+		// A plan closed after the cut (see isBillableAtCut) is billed and advanced the same
+		// way but keeps its status, even when its last installment is billed: PAID_OFF or
+		// CANCELLED records the payment or refund that closed it (undoing it can still
+		// reopen the plan), and with nothing left to bill it has no financial effect. Its
+		// paidOffAt/cancelledAt stay too, so the principal left after this billing is
+		// released then. Only a due payoff request of a PAID_OFF plan is written as on
+		// time: paidOffAt = periodEnd and no payment stamp.
+		for (const plan of billablePlans) {
+			const closedAfterCut = plan.status !== "ACTIVE";
 			let billedMonth = plan.currentMonth;
 			let closedAs: "PAID_OFF" | "COMPLETED" | null = null;
 			for (const row of periodCharges(plan, period.periodEnd)) {
@@ -415,12 +457,14 @@ export class StatementGenerationService {
 				}
 			}
 
+			const paidOffHere = closedAs === "PAID_OFF" && plan.status !== "CANCELLED";
 			await tx.installmentPlan.update({
 				where: { id: plan.id },
 				data: {
 					currentMonth: billedMonth,
-					...(closedAs ? { status: closedAs } : {}),
-					...(closedAs === "PAID_OFF" ? { paidOffAt: period.periodEnd } : {}),
+					...(closedAs && !closedAfterCut ? { status: closedAs } : {}),
+					...(paidOffHere ? { paidOffAt: period.periodEnd } : {}),
+					...(paidOffHere && closedAfterCut ? { paidOffByTransactionId: null } : {}),
 					...((plan.missedInstallments ?? 0) > 0 ? { missedInstallments: 0 } : {}),
 				},
 			});
@@ -451,7 +495,8 @@ export class StatementGenerationService {
 		const startingBalance = statementBalance.sub(
 			netCardDebtDelta(periodTransactions, card.accountId),
 		);
-		const activePlans = plans.filter((p) => p.status === "ACTIVE");
+		// Plans billed at this cut, by their status at the cut (see isBillableAtCut)
+		const billablePlans = plans.filter((p) => isBillableAtCut(p, period.periodEnd));
 
 		// Financed installment principal does not accrue ordinary interest: remove it
 		// from the walk so the ADB only covers revolving debt.
@@ -484,15 +529,17 @@ export class StatementGenerationService {
 					.total.toDecimalPlaces(2)
 			: this.cashAdvanceInterest(card, periodTransactions, days, startingBalance);
 
-		// Installments billed at this cut per active plan (currentMonth is read before
+		// Installments billed at this cut per billable plan (currentMonth is read before
 		// billing): usually one, more when a reopened plan catches up on missed ones. An
 		// early payoff bills the remaining principal, so PNGI counts it exactly once: out
 		// of revolving (remainingBalance, the principal not billed before this cut) and back
-		// in as the mensualidad. Catch-up rows work the same way, each row once.
-		const charges = activePlans.map((p) =>
+		// in as the mensualidad. Catch-up rows work the same way, each row once. A plan
+		// closed after the cut counts as ACTIVE here: it was at the cut, and its principal
+		// is still financed through this whole period (released at its later close date).
+		const charges = billablePlans.map((p) =>
 			periodCharges(p, period.periodEnd).map((row) => row.charge),
 		);
-		const planInputs = activePlans.map((p, i) => ({
+		const planInputs = billablePlans.map((p, i) => ({
 			type: p.type,
 			// Remaining principal; monthlyAmount would wrongly include MSCI interest
 			remainingBalance: remainingPrincipal(p),
@@ -501,7 +548,7 @@ export class StatementGenerationService {
 				(sum, c) => sum.add(c.amount).add(c.iva),
 				new Decimal(0),
 			),
-			status: p.status,
+			status: "ACTIVE" as const,
 		}));
 
 		// PNGI = revolving principal + interest + mensualidades, floored at 0. The MSCI

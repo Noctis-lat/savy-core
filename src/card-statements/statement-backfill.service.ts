@@ -368,6 +368,10 @@ export class StatementBackfillService {
 	 * payoffRequestedAt is kept, so the cut that billed a payoff recomputes it as one.
 	 * - Billed here: ACTIVE at the cut, with missedInstallments = its rows here − 1 (a cut
 	 *   that caught up on installments skipped while the plan was paid off bills several).
+	 *   That includes a plan PAID_OFF or CANCELLED after the cut (see isBillableAtCut).
+	 * - Not billed here: billedAtCut = false, so it is never billed in the recompute even
+	 *   when it closed after the cut (statements generated before plans were billed by
+	 *   their status at the cut skipped it; their figures are kept as generated).
 	 * - Created after this statement: generation never saw it, excluded.
 	 * - Currently PAID_OFF: kept with that status and paidOffAt (updatedAt only when a
 	 *   legacy row has none), so its principal is released when generation released it.
@@ -423,9 +427,11 @@ export class StatementBackfillService {
 			const asOfCut = { ...plan, currentMonth: billed, missedInstallments: Math.max(here - 1, 0) };
 			if (here > 0) return [{ ...asOfCut, status: "ACTIVE" }];
 			if (plan.createdAt > statement.createdAt) return [];
-			if (plan.status === "PAID_OFF" || cancelledBy(plan, statement.periodEnd)) return [asOfCut];
+			// Not billed here: generation did not bill it, even if it closed after the cut
+			const unbilled = { ...asOfCut, billedAtCut: false };
+			if (plan.status === "PAID_OFF" || cancelledBy(plan, statement.periodEnd)) return [unbilled];
 			return asOfCut.currentMonth < plan.totalMonths
-				? [{ ...asOfCut, status: "PAID_OFF", paidOffAt: null }]
+				? [{ ...unbilled, status: "PAID_OFF", paidOffAt: null }]
 				: [];
 		});
 	}
