@@ -957,19 +957,58 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		expect(lastUpdate.data.paidAmount.toNumber()).toBe(1000);
 	});
 
-	it("re-stamps PAID_OFF plans to the latest remaining credit when the card stays cleared", async () => {
+	it("re-stamps PAID_OFF plans to the latest remaining PAYMENT when the card stays cleared", async () => {
 		cardBalance = new Decimal(-100);
 		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
 		tx.transaction.findFirst.mockResolvedValue({ id: "tx-older" });
 
 		await service.remove("tx-A", "p1");
 
-		expect(tx.transaction.findFirst).toHaveBeenCalledWith(
-			expect.objectContaining({ where: expect.objectContaining({ id: { not: "tx-A" } }) }),
-		);
+		// Only PAYMENTs into the card trigger the automatic payoff: an INCOME (refunds
+		// included) is never a candidate
+		expect(tx.transaction.findFirst).toHaveBeenCalledWith({
+			where: { id: { not: "tx-A" }, type: "PAYMENT", destinationAccountId: "acc-credit" },
+			orderBy: [{ date: "desc" }, { createdAt: "desc" }],
+			select: { id: true },
+		});
 		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
 			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
 			data: { paidOffByTransactionId: "tx-older" },
+		});
+	});
+
+	it("reopens PAID_OFF plans when the card stays cleared but no PAYMENT remains", async () => {
+		// Cleared only by an INCOME refund: it never pays plans off, so they reopen
+		cardBalance = new Decimal(-100);
+		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
+		const refund = { id: "tx-refund", type: "INCOME", accountId: "acc-credit" };
+		tx.transaction.findFirst.mockImplementation(({ where }) =>
+			where.type === "PAYMENT" ? null : refund,
+		);
+
+		await service.remove("tx-A", "p1");
+
+		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
+			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
+			data: { status: "ACTIVE", paidOffByTransactionId: null },
+		});
+		expect(tx.installmentPlan.updateMany).not.toHaveBeenCalledWith(
+			expect.objectContaining({ data: { paidOffByTransactionId: "tx-refund" } }),
+		);
+	});
+
+	it("reopens PAID_OFF plans without looking for a stamp when the card owes money again", async () => {
+		cardBalance = new Decimal(500);
+		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
+
+		await service.remove("tx-A", "p1");
+
+		expect(tx.transaction.findFirst).not.toHaveBeenCalledWith(
+			expect.objectContaining({ select: { id: true } }),
+		);
+		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
+			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
+			data: { status: "ACTIVE", paidOffByTransactionId: null },
 		});
 	});
 });
