@@ -7,6 +7,11 @@ const Decimal = Prisma.Decimal;
 export interface WalkMovement {
 	date: Date;
 	delta: Decimal;
+	/**
+	 * Set when the movement is the refund of an installment plan: it never moves (see
+	 * shiftOnTimeCredits).
+	 */
+	refundedPlanId?: string | null;
 }
 
 export interface OnTimeCreditShift {
@@ -32,6 +37,13 @@ export interface OnTimeCreditShift {
  * revolving balance: credits are taken oldest first and the one crossing the cap is
  * split, its remainder kept on its own date. Everything else is returned unchanged.
  * The order of the result does not matter: the walk buckets movements by local day.
+ *
+ * Installment plan refunds (`refundedPlanId` set) are never shifted: the release of the
+ * plan's financed principal stays on the refund date, so moving the credit alone would
+ * lower the revolving balance without any revolving payment. They keep their own date
+ * (the interest trigger still counts them as on time). Ordinary refunds (an INCOME to the
+ * card without `refundedPlanId`) are paid back to revolving debt and are shifted like any
+ * payment.
  */
 export function shiftOnTimeCredits(
 	movements: WalkMovement[],
@@ -39,6 +51,7 @@ export function shiftOnTimeCredits(
 ): WalkMovement[] {
 	const isOnTimeCredit = (m: WalkMovement) =>
 		m.delta.lt(0) &&
+		!m.refundedPlanId &&
 		m.date.getTime() > shift.after.getTime() &&
 		m.date.getTime() <= shift.until.getTime() &&
 		m.date.getTime() >= shift.periodStart.getTime();
