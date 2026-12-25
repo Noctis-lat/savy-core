@@ -661,7 +661,52 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		createdAt: new Date("2026-10-01T12:00:00.000Z"),
 		transaction: { date: new Date("2026-10-01T12:00:00.000Z") },
 	};
-	let skippedCuts: number;
+	/**
+	 * In-memory statements and INSTALLMENT rows: cardStatement.count and
+	 * transaction.count evaluate the reopen filters against them, so the missed count
+	 * comes from real data instead of a single mocked number.
+	 */
+	type FakeCut = {
+		id: string;
+		accountId: string;
+		isActive: boolean;
+		isImported: boolean;
+		periodEnd: Date;
+		createdAt: Date;
+	};
+	type FakeRow = { installmentPlanId: string; type: string; statementId: string };
+	type CutWhere = {
+		creditCard: { accountId: string };
+		isActive: boolean;
+		isImported: boolean;
+		periodEnd: { gte: Date };
+		createdAt: { gt: Date };
+	};
+	let cuts: FakeCut[];
+	let rows: FakeRow[];
+	const matchesCut = (cut: FakeCut, where: CutWhere) =>
+		cut.accountId === where.creditCard.accountId &&
+		cut.isActive === where.isActive &&
+		cut.isImported === where.isImported &&
+		cut.periodEnd.getTime() >= where.periodEnd.gte.getTime() &&
+		cut.createdAt.getTime() > where.createdAt.gt.getTime();
+	/** A generated cut of the card, created at its periodEnd. */
+	const cut = (id: string, periodEnd: string, extra: Partial<FakeCut> = {}): FakeCut => ({
+		id,
+		accountId: "acc-credit",
+		isActive: true,
+		isImported: false,
+		periodEnd: new Date(periodEnd),
+		createdAt: new Date(periodEnd),
+		...extra,
+	});
+	/** `count` INSTALLMENT rows of plan-1 billed on `statementId`. */
+	const billedOn = (statementId: string, count = 1): FakeRow[] =>
+		Array.from({ length: count }, () => ({
+			installmentPlanId: "plan-1",
+			type: "INSTALLMENT",
+			statementId,
+		}));
 
 	/** Asserts the stamped plan reopened with `missed` installments to catch up on. */
 	const expectReopened = (paymentId: string, missed: number) => {
@@ -669,7 +714,7 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 			where: { paidOffByTransactionId: paymentId, status: "PAID_OFF" },
 			include: { transaction: { select: { date: true } } },
 		});
-		expect(tx.installmentPlan.update).toHaveBeenCalledWith({
+		expect(tx.installmentPlan.update).toHaveBeenLastCalledWith({
 			where: { id: "plan-1" },
 			data: {
 				status: "ACTIVE",
@@ -683,7 +728,8 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 	beforeEach(async () => {
 		unapplied = [];
 		cardBalance = card.balance;
-		skippedCuts = 0;
+		cuts = [];
+		rows = [];
 		generation.generateForAccount.mockReset();
 		tx = {
 			account: {
@@ -703,6 +749,21 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 					.mockImplementation(({ where }) => (where.statementId ? linked : unapplied)),
 				findFirst: jest.fn().mockResolvedValue(null),
 				aggregate: jest.fn().mockResolvedValue({ _sum: {} }),
+				count: jest
+					.fn()
+					.mockImplementation(
+						async ({
+							where,
+						}: {
+							where: { installmentPlanId: string; type: string; statement: CutWhere };
+						}) =>
+							rows.filter(
+								(r) =>
+									r.installmentPlanId === where.installmentPlanId &&
+									r.type === where.type &&
+									cuts.some((c) => c.id === r.statementId && matchesCut(c, where.statement)),
+							).length,
+					),
 			},
 			category: { findFirst: jest.fn() },
 			creditCard: {
@@ -711,7 +772,12 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 			cardStatement: {
 				findFirst: statements(statement),
 				update: jest.fn().mockResolvedValue({}),
-				count: jest.fn().mockImplementation(async () => skippedCuts),
+				count: jest
+					.fn()
+					.mockImplementation(
+						async ({ where }: { where: CutWhere }) =>
+							cuts.filter((c) => matchesCut(c, where)).length,
+					),
 			},
 			installmentPlan: {
 				updateMany: jest.fn().mockResolvedValue({ count: 0 }),
@@ -999,13 +1065,17 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		expect(tx.transaction.findFirst).toHaveBeenCalledWith({
 			where: { id: { not: "tx-A" }, type: "PAYMENT", destinationAccountId: "acc-credit" },
 			orderBy: [{ date: "desc" }, { createdAt: "desc" }],
-			select: { id: true, date: true },
+			select: { id: true },
 		});
-		// The payoff date follows the new stamp
+		// Only the stamp moves: the existing paidOffAt is kept, not the other payment's date
 		expect(tx.installmentPlan.updateMany).toHaveBeenCalledWith({
 			where: { paidOffByTransactionId: "tx-A", status: "PAID_OFF" },
-			data: { paidOffByTransactionId: "tx-older", paidOffAt: olderDate },
+			data: { paidOffByTransactionId: "tx-older" },
 		});
+		expect(tx.installmentPlan.updateMany).not.toHaveBeenCalledWith(
+			expect.objectContaining({ data: expect.objectContaining({ paidOffAt: expect.anything() }) }),
+		);
+		expect(tx.installmentPlan.update).not.toHaveBeenCalled();
 	});
 
 	it("reopens PAID_OFF plans when the card stays cleared but no PAYMENT remains", async () => {
@@ -1034,36 +1104,79 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 		await service.remove("tx-A", "p1");
 
 		expect(tx.transaction.findFirst).not.toHaveBeenCalledWith(
-			expect.objectContaining({ select: { id: true, date: true } }),
+			expect.objectContaining({ select: { id: true } }),
 		);
 		expectReopened("tx-A", 0);
 	});
 
-	it("counts the cuts that skipped a reopened plan as installments to catch up on", async () => {
+	it("counts the eligible cuts minus the rows billed there as installments to catch up on", async () => {
 		cardBalance = new Decimal(500);
-		skippedCuts = 2;
+		cuts = [
+			cut("before-purchase", "2026-09-20T12:00:00.000Z"),
+			cut("imported", "2026-10-15T12:00:00.000Z", { isImported: true }),
+			cut("inactive", "2026-10-25T12:00:00.000Z", { isActive: false }),
+			cut("S1", "2026-10-20T12:00:00.000Z"),
+			cut("S2", "2026-11-20T12:00:00.000Z"),
+			cut("S3", "2026-12-20T12:00:00.000Z"),
+		];
+		rows = billedOn("S1");
 		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
 
 		await service.remove("tx-A", "p1");
 
-		// Active generated cuts, since the purchase and after the plan existed, with no row of it
-		expect(tx.cardStatement.count).toHaveBeenCalledWith({
-			where: {
-				creditCard: { accountId: "acc-credit" },
-				isActive: true,
-				isImported: false,
-				periodEnd: { gte: stampedPlan.transaction.date },
-				createdAt: { gt: stampedPlan.createdAt },
-				transactions: { none: { installmentPlanId: "plan-1" } },
-			},
+		// Active generated cuts since the purchase, created after the plan existed
+		const eligible = {
+			creditCard: { accountId: "acc-credit" },
+			isActive: true,
+			isImported: false,
+			periodEnd: { gte: stampedPlan.transaction.date },
+			createdAt: { gt: stampedPlan.createdAt },
+		};
+		expect(tx.cardStatement.count).toHaveBeenCalledWith({ where: eligible });
+		expect(tx.transaction.count).toHaveBeenCalledWith({
+			where: { installmentPlanId: "plan-1", type: "INSTALLMENT", statement: eligible },
 		});
+		// S1, S2, S3 eligible − 1 row on S1
 		expectReopened("tx-A", 2);
+	});
+
+	it("does not count again skipped cuts already caught up across two payoff/reopen cycles", async () => {
+		// 12-month MSI: S1 bills 1; payoff; S2, S3 skipped; reopen
+		cardBalance = new Decimal(500);
+		const plan = { ...stampedPlan, totalMonths: 12, currentMonth: 1 };
+		tx.installmentPlan.findMany.mockResolvedValue([plan]);
+		cuts = [
+			cut("S1", "2026-10-20T12:00:00.000Z"),
+			cut("S2", "2026-11-20T12:00:00.000Z"),
+			cut("S3", "2026-12-20T12:00:00.000Z"),
+		];
+		rows = billedOn("S1");
+		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
+
+		await service.remove("tx-A", "p1");
+
+		expectReopened("tx-A", 2);
+
+		// S4 bills 2, 3, 4 (catch-up rows live on S4; S2 and S3 stay empty); payoff;
+		// S5 skipped; reopen
+		Object.assign(plan, { currentMonth: 4 });
+		cuts.push(cut("S4", "2027-01-20T12:00:00.000Z"), cut("S5", "2027-02-20T12:00:00.000Z"));
+		rows.push(...billedOn("S4", 3));
+		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-B", 600));
+
+		await service.remove("tx-B", "p1");
+
+		// 5 eligible − 4 billed = 1 (only S5), not S2 + S3 + S5 = 3
+		expectReopened("tx-B", 1);
 	});
 
 	it("caps the installments to catch up on so the next cut's own installment still fits", async () => {
 		cardBalance = new Decimal(500);
 		// 6 months, 1 billed: at most 4 missed + the next cut's own = the 5 left
-		skippedCuts = 7;
+		cuts = Array.from({ length: 8 }, (_, i) =>
+			cut(`S${i + 1}`, new Date(Date.UTC(2026, 9 + i, 20, 12)).toISOString()),
+		);
+		rows = billedOn("S1");
 		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
 
 		await service.remove("tx-A", "p1");
@@ -1434,8 +1547,18 @@ describe("TransactionsService — early payoff marks installment plans PAID_OFF 
 				status: "PAID_OFF",
 				paidOffByTransactionId: "tx-payment",
 				paidOffAt: new Date("2026-11-10T12:00:00.000Z"),
+				missedInstallments: 0,
 			},
 		});
+	});
+
+	it("(6) paying plans off clears a pending catch-up (missedInstallments back to 0)", async () => {
+		const tx = setup("CREDIT", new Decimal(0));
+
+		await service.create("p1", paymentDto(3000));
+
+		const { data } = tx.installmentPlan.updateMany.mock.calls[0][0];
+		expect(data).toMatchObject({ status: "PAID_OFF", missedInstallments: 0 });
 	});
 
 	it("(2) overpayment leaving a saldo a favor also pays plans off", async () => {
