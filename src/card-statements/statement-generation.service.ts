@@ -368,6 +368,17 @@ export class StatementGenerationService {
 		// payoffRequestedAt stays as its audit trail and paidOffByTransactionId stays null,
 		// so undoing a payment never reopens it.
 		for (const plan of activePlans) {
+			// Defensive: a plan that owes nothing more (e.g. a mensualidad that amortized it
+			// early) never bills an empty installment; it closes at this cut instead.
+			const { payoff, charge } = periodCharge(plan, period.periodEnd);
+			if (charge.amount.lte(0)) {
+				await tx.installmentPlan.update({
+					where: { id: plan.id },
+					data: { currentMonth: plan.totalMonths, status: payoff ? "PAID_OFF" : "COMPLETED" },
+				});
+				continue;
+			}
+
 			const billed = await this.billInstallment(
 				tx,
 				card.accountId,

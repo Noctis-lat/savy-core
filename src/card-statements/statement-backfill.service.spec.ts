@@ -922,6 +922,18 @@ describe("Opening statement import (integration)", () => {
 		[{ installmentPlans: [laptop({ billedMonths: 12 })] }, "lower than totalMonths"],
 		[{ installmentPlans: [laptop({ type: "MSCI" })] }, "required for MSCI"],
 		[{ installmentPlans: [laptop({ purchaseDate: "2026-12-06" })] }, "on or before the cut"],
+		[
+			// 2,000 instead of the French 1,134.72: 12,000 at 24% is paid off by the 7th
+			{
+				installmentPlans: [laptop({ type: "MSCI", interestRate: 0.24, monthlyAmount: 2000 })],
+			},
+			"pays the plan off before its last installment",
+		],
+		[
+			// 8 × 1,200 already covers the 9,000 pending: the 12th installment would be empty
+			{ installmentPlans: [laptop({ monthlyAmount: 1200 })] },
+			"pays the plan off before its last installment",
+		],
 	])("rejects %j", async (input, message) => {
 		await expect(importStatement(input)).rejects.toThrow(message);
 		expect(db.tables.cardStatement).toHaveLength(0);

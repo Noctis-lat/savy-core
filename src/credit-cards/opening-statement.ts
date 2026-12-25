@@ -15,6 +15,7 @@ import {
 import type { CardStatement } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import type { CreditCalculationService } from "./calculations/credit-calculation.service";
+import { frenchRemainingPrincipal } from "./calculations/msci-amortization.util";
 
 const Decimal = Prisma.Decimal;
 
@@ -295,6 +296,35 @@ interface PreparedPlan {
 	remaining: Prisma.Decimal;
 }
 
+/**
+ * True when a user-provided mensualidad is so high that the plan owes nothing before
+ * its last installment, so later cuts would bill empty installments:
+ * - MSCI (FRENCH): the schedule balance after totalMonths − 1 installments is 0;
+ * - MSI: the installments left except the last one already cover the pending principal.
+ */
+function paysOffBeforeLastInstallment(
+	plan: OpeningInstallmentPlanInput,
+	amount: Prisma.Decimal,
+	monthly: Prisma.Decimal,
+	interestRate: Prisma.Decimal | null,
+): boolean {
+	if (plan.type === "MSCI") {
+		const beforeLast = frenchRemainingPrincipal(
+			{
+				principal: amount,
+				annualRate: interestRate,
+				totalMonths: plan.totalMonths,
+				monthlyAmount: monthly,
+			},
+			plan.totalMonths - 1,
+		);
+		return beforeLast.lte(0);
+	}
+	const monthsLeft = plan.totalMonths - plan.billedMonths;
+	const pending = amount.mul(monthsLeft).div(plan.totalMonths).toDecimalPlaces(2);
+	return monthly.mul(monthsLeft - 1).gte(pending);
+}
+
 /** Validates the imported plans and resolves their defaults (same math as purchases). */
 function preparePlans(
 	plans: OpeningInstallmentPlanInput[],
@@ -334,6 +364,11 @@ function preparePlans(
 					: amount.div(plan.totalMonths)
 		).toDecimalPlaces(2);
 		const interestRate = rate?.toDecimalPlaces(4) ?? null;
+		if (paysOffBeforeLastInstallment(plan, amount, monthly, interestRate)) {
+			throw new BadRequestException(
+				`lastStatement.${field}.monthlyAmount pays the plan off before its last installment`,
+			);
+		}
 		return {
 			description: plan.description,
 			type: plan.type,
