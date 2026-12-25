@@ -672,9 +672,12 @@ export class TransactionsService {
 		}
 		const refunded = plan.refunds.reduce((sum, r) => sum.add(r.amount), new Decimal(0));
 		if (refunded.lt(plan.transaction.amount)) {
+			// Defensive: a plan whose last installment was already billed has nothing left to
+			// bill, so it completes instead of reopening
+			const status = plan.currentMonth >= plan.totalMonths ? "COMPLETED" : "ACTIVE";
 			await tx.installmentPlan.update({
 				where: { id: plan.id },
-				data: { status: "ACTIVE", cancelledAt: null },
+				data: { status, cancelledAt: null },
 			});
 		}
 	}
@@ -1324,6 +1327,7 @@ export class TransactionsService {
 	 * skipped statements stay empty; counting them would bill them again on every later
 	 * reopen. It stays right across several payoff/reopen rounds and backdated payments.
 	 * Capped at totalMonths − currentMonth − 1 so the next cut's own installment still fits.
+	 * A plan whose last installment was already billed is written COMPLETED instead.
 	 */
 	private async reopenPaidOffPlans(
 		tx: Prisma.TransactionClient,
@@ -1350,7 +1354,8 @@ export class TransactionsService {
 			await tx.installmentPlan.update({
 				where: { id: plan.id },
 				data: {
-					status: "ACTIVE",
+					// Defensive: with its last installment billed there is nothing to reopen
+					status: plan.currentMonth >= plan.totalMonths ? "COMPLETED" : "ACTIVE",
 					paidOffByTransactionId: null,
 					paidOffAt: null,
 					missedInstallments: Math.min(
@@ -1368,8 +1373,10 @@ export class TransactionsService {
 	 * as PAID_OFF and stamped with the payment, so undoing the payment can reopen it.
 	 * paidOffAt is the payment date: the financed principal is released from then on.
 	 * PAID_OFF plans stop billing installments and are excluded from PNGI.
-	 * missedInstallments resets to 0: a plan paid off owes no catch-up; a later reopen
-	 * recomputes it from the statements.
+	 * missedInstallments is kept: a payment dated after a cut that is not generated yet
+	 * leaves the plan billable at that cut (see isBillableAtCut), which must still bill
+	 * the catch-up of a reopened plan. Generation resets it after billing and a later
+	 * reopen recomputes it from the statements; nothing else reads it on a PAID_OFF plan.
 	 *
 	 * Per-card setting: a card with autoPayOffPlans = false never pays its plans off
 	 * here; they keep billing and the overpayment stays as saldo a favor. Changing the
@@ -1402,7 +1409,6 @@ export class TransactionsService {
 				status: "PAID_OFF",
 				paidOffByTransactionId: payment.id,
 				paidOffAt: payment.date,
-				missedInstallments: 0,
 			},
 		});
 	}

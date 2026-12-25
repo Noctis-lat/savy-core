@@ -1531,6 +1531,157 @@ describe("Plans billed by their status at the cut (integration)", () => {
 	});
 });
 
+describe("Last installment billed at a cut generated after the plan closed (integration)", () => {
+	const msi = { type: "MSI" as const, monthlyAmount: new Decimal(1000), interestRate: null };
+	const french = {
+		type: "MSCI" as const,
+		amortization: "FRENCH" as const,
+		monthlyAmount: new Decimal("2142.31"),
+		interestRate: new Decimal("0.24"),
+	};
+
+	/**
+	 * What TransactionsService does when the closing payment or refund is deleted: only
+	 * a plan still PAID_OFF (reassignPaidOffPlans) or CANCELLED (reopenRefundedPlan) and
+	 * with installments left reopens.
+	 */
+	function undoClose(plan: FakePlan): void {
+		if (
+			(plan.status === "PAID_OFF" || plan.status === "CANCELLED") &&
+			plan.currentMonth < plan.totalMonths
+		) {
+			Object.assign(plan, {
+				status: "ACTIVE",
+				paidOffAt: null,
+				paidOffByTransactionId: null,
+				cancelledAt: null,
+			});
+		}
+	}
+
+	/**
+	 * Purchase on Oct 5 in 6, billed on time at the Oct 15 – Feb 15 cuts (5/6). The plan
+	 * is closed on Mar 20, after the Mar 15 cut but before it is generated (on Mar 21).
+	 * Then the closing movement is deleted and the Apr 15 cut is generated.
+	 */
+	async function lateLastCut(
+		terms: typeof msi | typeof french,
+		amount: number,
+		closedBy: "PAID_OFF" | "CANCELLED",
+	) {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(amount, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, { ...terms, totalMonths: 6 });
+		const { service } = await buildHarness(store);
+		for (const [year, month] of [
+			[2026, 9],
+			[2026, 10],
+			[2026, 11],
+			[2027, 0],
+			[2027, 1],
+		]) {
+			await generateAt(service, new Date(year, month, 16));
+		}
+		expect(plan.currentMonth).toBe(5);
+
+		const MAR_20 = new Date(2027, 2, 20);
+		const debt = store.accountBalance.toNumber();
+		const closing =
+			closedBy === "PAID_OFF"
+				? store.addPayment(debt, MAR_20)
+				: store.addMovement("INCOME", CARD_ACCOUNT_ID, null, debt, MAR_20, -debt);
+		Object.assign(
+			plan,
+			closedBy === "PAID_OFF"
+				? { status: "PAID_OFF", paidOffAt: MAR_20, paidOffByTransactionId: closing.id }
+				: { status: "CANCELLED", cancelledAt: MAR_20 },
+		);
+		await generateAt(service, new Date(2027, 2, 21));
+		const marRows = installmentRows(store).filter((r) => r.statementId === latest(store).id);
+		const afterMarch = { ...plan };
+
+		store.transactions = store.transactions.filter((t) => t.id !== closing.id);
+		store.accountBalance = store.accountBalance.add(debt);
+		undoClose(plan);
+		const rowsBefore = installmentRows(store).length;
+		await generateAt(service, new Date(2027, 3, 16));
+		return { store, plan, marRows, afterMarch, rowsBefore };
+	}
+
+	it.each([
+		["MSI", msi, 6000, "PAID_OFF"],
+		["FRENCH MSCI", french, 12000, "PAID_OFF"],
+		["MSI", msi, 6000, "CANCELLED"],
+	] as const)(
+		"%s %s after the cut: the late cut bills 6/6 and completes the plan for good",
+		async (_label, terms, amount, closedBy) => {
+			const { store, plan, marRows, afterMarch, rowsBefore } = await lateLastCut(
+				terms,
+				amount,
+				closedBy,
+			);
+
+			expect(marRows.map((r) => r.description)).toEqual(["TV (6/6)"]);
+			expect(afterMarch).toMatchObject({ status: "COMPLETED", currentMonth: 6 });
+			// Deleting the closing movement does not reopen it; the next cut bills nothing
+			expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 6 });
+			expect(installmentRows(store)).toHaveLength(rowsBefore);
+			expect(installmentRows(store).map((r) => r.installmentNumber)).toEqual([1, 2, 3, 4, 5, 6]);
+		},
+	);
+
+	it("a plan already at its last installment bills nothing and completes", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(6000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, { ...msi, totalMonths: 6 });
+		Object.assign(plan, {
+			currentMonth: 6,
+			missedInstallments: 2,
+			payoffRequestedAt: new Date(2026, 9, 10),
+		});
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		expect(installmentRows(store)).toHaveLength(0);
+		expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 6 });
+	});
+
+	it("a reopened plan paid off by a payment dated after the cut still bills its catch-up", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(6000, new Date(2026, 9, 5), null, "TV");
+		const plan = store.addPlan(purchase.id, { ...msi, totalMonths: 6 });
+		const { service } = await buildHarness(store);
+		await generateAt(service, new Date(2026, 9, 16));
+		// Paid off on Oct 20, the Nov 15 and Dec 15 cuts skip it, the payment is undone:
+		// reopened with 2 installments to catch up on
+		const debt = store.accountBalance.toNumber();
+		const first = store.addPayment(debt, new Date(2026, 9, 20));
+		Object.assign(plan, { status: "PAID_OFF", paidOffAt: first.date });
+		await generateAt(service, new Date(2026, 10, 16));
+		await generateAt(service, new Date(2026, 11, 16));
+		store.transactions = store.transactions.filter((t) => t.id !== first.id);
+		store.accountBalance = store.accountBalance.add(debt);
+		Object.assign(plan, { status: "ACTIVE", paidOffAt: null, missedInstallments: 2 });
+		expect(installmentRows(store)).toHaveLength(1);
+
+		// Paid off on Jan 20, before the Jan 15 cut is generated: what
+		// payOffInstallmentPlans leaves (missedInstallments untouched)
+		const JAN_20 = new Date(2027, 0, 20);
+		const payment = store.addPayment(store.accountBalance.toNumber(), JAN_20);
+		Object.assign(plan, {
+			status: "PAID_OFF",
+			paidOffAt: JAN_20,
+			paidOffByTransactionId: payment.id,
+		});
+		await generateAt(service, new Date(2027, 0, 21));
+
+		const janRows = installmentRows(store).filter((r) => r.statementId === latest(store).id);
+		expect(janRows.map((r) => r.description)).toEqual(["TV (2/6)", "TV (3/6)", "TV (4/6)"]);
+		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 4, missedInstallments: 0 });
+	});
+});
+
 describe("Plan cancelled by a full refund (integration)", () => {
 	/** What InstallmentPlansService.recordRefund leaves behind for a full refund. */
 	function refundInFull(store: FakeStore, plan: FakePlan, amount: number, date: Date): void {

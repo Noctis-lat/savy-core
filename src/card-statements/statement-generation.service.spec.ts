@@ -3,7 +3,11 @@ import { Test, type TestingModule } from "@nestjs/testing";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
-import { StatementGenerationService } from "./statement-generation.service";
+import {
+	type PeriodPlan,
+	periodCharges,
+	StatementGenerationService,
+} from "./statement-generation.service";
 
 const Decimal = Prisma.Decimal;
 
@@ -684,5 +688,34 @@ describe("StatementGenerationService", () => {
 			}
 			expect(tx.transaction.create).not.toHaveBeenCalled();
 		});
+	});
+});
+
+describe("periodCharges", () => {
+	const periodEnd = new Date(2026, 9, 15, 23, 59, 59, 999);
+	const plan = (over: Partial<PeriodPlan> = {}): PeriodPlan => ({
+		status: "ACTIVE",
+		type: "MSI",
+		totalMonths: 6,
+		currentMonth: 1,
+		monthlyAmount: new Decimal(1000),
+		updatedAt: new Date(2026, 9, 1),
+		transaction: { amount: new Decimal(6000), date: new Date(2026, 9, 5) },
+		...over,
+	});
+
+	it("bills the next installment plus the missed ones", () => {
+		expect(
+			periodCharges(plan({ missedInstallments: 2 }), periodEnd).map((r) => r.installmentNumber),
+		).toEqual([2, 3, 4]);
+	});
+
+	it.each([
+		["at totalMonths", {}],
+		["past totalMonths", { currentMonth: 7 }],
+		["with missed installments", { missedInstallments: 3 }],
+		["with a due payoff request", { payoffRequestedAt: new Date(2026, 9, 10) }],
+	])("bills nothing once the last installment was billed (%s)", (_label, over) => {
+		expect(periodCharges(plan({ currentMonth: 6, ...over }), periodEnd)).toEqual([]);
 	});
 });
