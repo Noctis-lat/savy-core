@@ -1568,7 +1568,7 @@ describe("TransactionsService — refunds of installment purchases", () => {
 				TransactionsService,
 				{ provide: StatementGenerationService, useValue: gen },
 				{ provide: PrismaService, useValue: prisma },
-				{ provide: CreditCalculationService, useValue: {} },
+				CreditCalculationService,
 			],
 		}).compile();
 		service = module.get(TransactionsService);
@@ -1721,6 +1721,120 @@ describe("TransactionsService — refunds of installment purchases", () => {
 			expect(tx.transaction.count).toHaveBeenCalledTimes(1);
 			expect(tx.transaction.update).toHaveBeenCalledTimes(1);
 			expect(tx.transaction.update.mock.calls[0][0].data.description).toBe("Work laptop");
+		});
+
+		/** Plan as read by the edit checks: status first, then the full row with its rows count. */
+		function planOnRead(over: Record<string, unknown> = {}) {
+			const full = {
+				id: "plan-1",
+				transactionId: "tx-purchase",
+				type: "MSI",
+				totalMonths: 12,
+				currentMonth: 0,
+				importedMonths: 0,
+				monthlyAmount: new Decimal(1000),
+				interestRate: null,
+				amortization: "FRENCH",
+				status: "ACTIVE",
+				payoffRequestedAt: null,
+				_count: { installments: 0 },
+				...over,
+			};
+			tx.installmentPlan.findUnique.mockImplementation(async ({ select }) =>
+				select ? { status: full.status } : full,
+			);
+		}
+
+		describe("once the plan billed an installment, has a payoff request or is not ACTIVE", () => {
+			it.each([
+				["an INSTALLMENT row exists", { _count: { installments: 1 } }, { amount: 9000 }],
+				["currentMonth is past the imported months", { currentMonth: 1 }, { date: "2026-11-02" }],
+				["a payoff is requested", { payoffRequestedAt: new Date(2026, 10, 5) }, { amount: 100 }],
+				["the plan is PAID_OFF", { status: "PAID_OFF" }, { accountId: "acc-other" }],
+			])("rejects a financial edit with 400 when %s", async (_label, over, dto) => {
+				planOnRead(over);
+
+				await expect(service.update("tx-purchase", "p1", dto)).rejects.toThrow(
+					"its amount, date, account and type can no longer change",
+				);
+				// Pending cuts are generated first, so "billed" is up to date
+				expect(gen.generateForAccount).toHaveBeenCalledWith(tx, "acc-credit");
+				expect(tx.account.update).not.toHaveBeenCalled();
+				expect(tx.transaction.update).not.toHaveBeenCalled();
+				expect(tx.installmentPlan.update).not.toHaveBeenCalled();
+			});
+
+			it("still edits description, category and note", async () => {
+				planOnRead({ _count: { installments: 3 }, currentMonth: 3 });
+
+				await service.update("tx-purchase", "p1", {
+					description: "Work laptop",
+					note: "for the office",
+					amount: 12000, // unchanged value: not a financial edit
+				});
+
+				expect(gen.generateForAccount).not.toHaveBeenCalled();
+				expect(tx.transaction.update.mock.calls[0][0].data).toMatchObject({
+					description: "Work laptop",
+					note: "for the office",
+				});
+				expect(tx.installmentPlan.update).not.toHaveBeenCalled();
+			});
+		});
+
+		describe("while the plan has billed nothing and is ACTIVE", () => {
+			it("rejects changing the purchase type (it must stay an EXPENSE)", async () => {
+				planOnRead();
+
+				await expect(
+					service.update("tx-purchase", "p1", {
+						type: "INCOME",
+					} as unknown as UpdateTransactionDto),
+				).rejects.toThrow("must stay an EXPENSE");
+				expect(tx.transaction.update).not.toHaveBeenCalled();
+			});
+
+			it("MSI: recomputes monthlyAmount = amount / months with the new amount", async () => {
+				planOnRead();
+
+				await service.update("tx-purchase", "p1", { amount: 9000 });
+
+				expect(tx.transaction.update.mock.calls[0][0].data.amount).toBe(9000);
+				const update = tx.installmentPlan.update.mock.calls[0][0];
+				expect(update.where).toEqual({ id: "plan-1" });
+				expect(update.data.monthlyAmount.toFixed(2)).toBe("750.00");
+				expect(update.data.interestRate).toBeNull();
+				expect(update.data.amortization).toBe("FRENCH");
+			});
+
+			it("MSCI: recomputes the French payment at the plan's rate (a LEGACY_FLAT plan becomes FRENCH)", async () => {
+				planOnRead({
+					type: "MSCI",
+					totalMonths: 6,
+					monthlyAmount: new Decimal("2480"),
+					interestRate: new Decimal("0.24"),
+					amortization: "LEGACY_FLAT",
+				});
+
+				await service.update("tx-purchase", "p1", { amount: 6000 });
+
+				const { data } = tx.installmentPlan.update.mock.calls[0][0];
+				// 6,000 at 24% annual over 6, French (12,000 → 2,142.31)
+				expect(data.monthlyAmount.toFixed(2)).toBe("1071.15");
+				expect(data.interestRate.toFixed(4)).toBe("0.2400");
+				expect(data.amortization).toBe("FRENCH");
+			});
+
+			it("moves the date without touching the plan terms", async () => {
+				planOnRead();
+
+				await service.update("tx-purchase", "p1", { date: "2026-11-02T12:00:00.000Z" });
+
+				expect(tx.transaction.update.mock.calls[0][0].data.date).toEqual(
+					new Date("2026-11-02T12:00:00.000Z"),
+				);
+				expect(tx.installmentPlan.update).not.toHaveBeenCalled();
+			});
 		});
 	});
 });

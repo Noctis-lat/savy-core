@@ -115,6 +115,10 @@ Contradicted by evidence:
   - Billing guard: generation never creates an `INSTALLMENT` row of 0. A plan that owes nothing at a cut (legacy data) closes instead: `COMPLETED` (`PAID_OFF` for a due payoff) with `currentMonth = totalMonths`.
   - `msiRate` bounds (`0`–`9.9999`, 4 decimals) apply only when `msiType = MSCI`; for MSI it is ignored (never validated, never stored: `interestRate` stays null). A missing or 0 MSCI rate is still a 400 from the service.
   - `reassignPaidOffPlans` (undoing the PAYMENT that stamped an automatic payoff while the card stays cleared): plans are re-stamped only to the latest remaining PAYMENT into the card. It used to pick any credit, so an INCOME (even an installment refund) could become `paidOffByTransactionId`. With no PAYMENT left, the plans reopen (`ACTIVE`, stamp null), as when the card owes money again.
+  - Editing the purchase of a plan (`PATCH /transactions/:id`; refund and CANCELLED rules unchanged). Financial fields are `amount`, `date`, `accountId` and `type`; `UpdateTransactionDto` has no `msiMonths` / `msiType` / `msiRate`, so the plan type and term can never change on edit (and installment fields cannot be removed). On a financial edit the card's pending cuts are generated first, then:
+    - the type must stay `EXPENSE` (400);
+    - if the plan already billed an installment (an `INSTALLMENT` row, or `currentMonth > importedMonths`), has a payoff request or is not `ACTIVE`: 400. Description, category and note stay editable;
+    - otherwise the edit goes through and a new amount recomputes the plan in the same transaction, like creation (`installmentPlanTerms`): MSI `amount / totalMonths`, MSCI French payment at the plan's rate with `amortization = FRENCH`.
   - Tests added: a full 6-cut lifecycle of 12,000 / 24% / 6 through generation (fixed 2,142.31; due 2,180.71 → 2,149.03; Σ interest + IVA = 990.47 added to the debt; plan `COMPLETED` at 0), and a payment waterfall with LEGACY_FLAT (null IVA) and FRENCH MSCI rows on one statement (MSCI bucket = Σ amount + IVA).
 
 ### PR9 — Bank fidelity corrections
