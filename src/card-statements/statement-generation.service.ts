@@ -134,7 +134,7 @@ export function isBillableAtCut(
 }
 
 /** One INSTALLMENT row a plan bills at a cut. */
-interface PeriodCharge {
+export interface PeriodCharge {
 	payoff: boolean;
 	installmentNumber: number;
 	charge: InstallmentCharge;
@@ -147,9 +147,15 @@ interface PeriodCharge {
  * - otherwise the next installment plus the installments it missed while it was paid
  *   off (1 + missedInstallments rows, numbered currentMonth + 1 onwards, never past
  *   totalMonths), so a reopened plan still ends on its original schedule. Each row is
- *   charged by its own number (FRENCH MSCI interest and IVA per installment).
+ *   charged by its own number (FRENCH MSCI interest and IVA per installment);
+ * - nothing once its last installment was billed (currentMonth >= totalMonths).
  */
-function periodCharges(plan: PeriodPlan, periodEnd: Date): PeriodCharge[] {
+export function periodCharges(plan: PeriodPlan, periodEnd: Date): PeriodCharge[] {
+	// Defensive: a plan whose last installment was already billed owes nothing more (e.g. a
+	// plan reopened after its last installment was billed); never bill past totalMonths
+	if (plan.currentMonth >= plan.totalMonths) {
+		return [];
+	}
 	// Only called for plans billable at the cut (isBillableAtCut): ACTIVE there, even when
 	// paid off or cancelled after it
 	if (isPayoffDue({ status: "ACTIVE", payoffRequestedAt: plan.payoffRequestedAt }, periodEnd)) {
@@ -430,16 +436,20 @@ export class StatementGenerationService {
 		// this cut (paidOffAt = periodEnd); payoffRequestedAt stays as its audit trail and
 		// paidOffByTransactionId stays null, so undoing a payment never reopens it.
 		// A plan closed after the cut (see isBillableAtCut) is billed and advanced the same
-		// way but keeps its status, even when its last installment is billed: PAID_OFF or
-		// CANCELLED records the payment or refund that closed it (undoing it can still
-		// reopen the plan), and with nothing left to bill it has no financial effect. Its
+		// way and keeps its status while installments remain: PAID_OFF or CANCELLED records
+		// the payment or refund that closed it (undoing it can still reopen the plan). Its
 		// paidOffAt/cancelledAt stay too, so the principal left after this billing is
-		// released then. Only a due payoff request of a PAID_OFF plan is written as on
-		// time: paidOffAt = periodEnd and no payment stamp.
+		// released then. Once its last installment is billed it is COMPLETED, like on time:
+		// nothing is left to bill, so undoing that payment or refund must not reopen it
+		// (a reopened plan would bill past totalMonths). A due payoff request of a PAID_OFF
+		// plan is written as on time too: paidOffAt = periodEnd and no payment stamp.
 		for (const plan of billablePlans) {
 			const closedAfterCut = plan.status !== "ACTIVE";
 			let billedMonth = plan.currentMonth;
-			let closedAs: "PAID_OFF" | "COMPLETED" | null = null;
+			// Already at its last installment (defensive, see periodCharges): nothing to bill,
+			// it just completes
+			let closedAs: "PAID_OFF" | "COMPLETED" | null =
+				plan.currentMonth >= plan.totalMonths ? "COMPLETED" : null;
 			for (const row of periodCharges(plan, period.periodEnd)) {
 				// Defensive: a plan that owes nothing more (e.g. a mensualidad that amortized it
 				// early) never bills an empty installment; it closes at this cut instead.
@@ -462,7 +472,9 @@ export class StatementGenerationService {
 				where: { id: plan.id },
 				data: {
 					currentMonth: billedMonth,
-					...(closedAs && !closedAfterCut ? { status: closedAs } : {}),
+					...(closedAs && (!closedAfterCut || closedAs === "COMPLETED")
+						? { status: closedAs }
+						: {}),
 					...(paidOffHere ? { paidOffAt: period.periodEnd } : {}),
 					...(paidOffHere && closedAfterCut ? { paidOffByTransactionId: null } : {}),
 					...((plan.missedInstallments ?? 0) > 0 ? { missedInstallments: 0 } : {}),

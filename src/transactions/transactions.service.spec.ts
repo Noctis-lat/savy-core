@@ -1183,6 +1183,24 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 
 		expectReopened("tx-A", 4);
 	});
+
+	it("completes instead of reopening a paid-off plan whose last installment was billed", async () => {
+		cardBalance = new Decimal(500);
+		tx.installmentPlan.findMany.mockResolvedValue([{ ...stampedPlan, currentMonth: 6 }]);
+		prisma.transaction.findFirst.mockResolvedValue(appliedPayment("tx-A", 600));
+
+		await service.remove("tx-A", "p1");
+
+		expect(tx.installmentPlan.update).toHaveBeenLastCalledWith({
+			where: { id: "plan-1" },
+			data: {
+				status: "COMPLETED",
+				paidOffByTransactionId: null,
+				paidOffAt: null,
+				missedInstallments: 0,
+			},
+		});
+	});
 });
 
 // ─── Sign Convention: CREDIT balance = positive debt (bug fix) ──────────
@@ -1547,18 +1565,19 @@ describe("TransactionsService — early payoff marks installment plans PAID_OFF 
 				status: "PAID_OFF",
 				paidOffByTransactionId: "tx-payment",
 				paidOffAt: new Date("2026-11-10T12:00:00.000Z"),
-				missedInstallments: 0,
 			},
 		});
 	});
 
-	it("(6) paying plans off clears a pending catch-up (missedInstallments back to 0)", async () => {
+	it("(6) paying plans off keeps a pending catch-up (missedInstallments untouched)", async () => {
 		const tx = setup("CREDIT", new Decimal(0));
 
 		await service.create("p1", paymentDto(3000));
 
+		// A cut not generated yet still bills the catch-up when the payoff is dated after it
 		const { data } = tx.installmentPlan.updateMany.mock.calls[0][0];
-		expect(data).toMatchObject({ status: "PAID_OFF", missedInstallments: 0 });
+		expect(data).toMatchObject({ status: "PAID_OFF" });
+		expect(data).not.toHaveProperty("missedInstallments");
 	});
 
 	it("(2) overpayment leaving a saldo a favor also pays plans off", async () => {
@@ -1706,6 +1725,8 @@ describe("TransactionsService — refunds of installment purchases", () => {
 			id: "plan-1",
 			status: "CANCELLED",
 			cancelledAt: refundDate,
+			totalMonths: 6,
+			currentMonth: 1,
 			transaction: { id: "tx-purchase", amount: new Decimal(12000) },
 			refunds: [],
 			...over,
@@ -1807,6 +1828,17 @@ describe("TransactionsService — refunds of installment purchases", () => {
 		expect(tx.installmentPlan.update).toHaveBeenCalledWith({
 			where: { id: "plan-1" },
 			data: { status: "ACTIVE", cancelledAt: null },
+		});
+	});
+
+	it("completes instead of reopening a cancelled plan whose last installment was billed", async () => {
+		tx.installmentPlan.findFirst.mockResolvedValue(plan({ currentMonth: 6 }));
+
+		await service.remove("refund-1", "p1");
+
+		expect(tx.installmentPlan.update).toHaveBeenCalledWith({
+			where: { id: "plan-1" },
+			data: { status: "COMPLETED", cancelledAt: null },
 		});
 	});
 
