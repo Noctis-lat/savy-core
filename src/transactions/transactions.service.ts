@@ -1271,7 +1271,9 @@ export class TransactionsService {
 	 * Plans paid off by a payment being undone reopen when the card owes money
 	 * again. Otherwise the card is still cleared, so they stay PAID_OFF and are
 	 * re-stamped to the most recent remaining PAYMENT into the card instead of losing
-	 * the stamp to SetNull (paidOffAt follows the new stamp's date; a reopen clears it).
+	 * the stamp to SetNull. The re-stamp keeps paidOffAt: the principal was released
+	 * then, and moving it to another payment's date would rewrite past interest (a
+	 * reopen clears it).
 	 * Only a PAYMENT triggers the automatic payoff, so an INCOME
 	 * (a refund included) is never the stamp: with no PAYMENT left, nothing that pays
 	 * plans off remains and they reopen like in the balance > 0 branch.
@@ -1294,16 +1296,16 @@ export class TransactionsService {
 			: await tx.transaction.findFirst({
 					where: { id: { not: paymentId }, type: "PAYMENT", destinationAccountId: cardAccountId },
 					orderBy: [{ date: "desc" }, { createdAt: "desc" }],
-					select: { id: true, date: true },
+					select: { id: true },
 				});
 		if (!latestPayment) {
 			await this.reopenPaidOffPlans(tx, where, cardAccountId);
 			return;
 		}
-		// The new stamp is the payment the payoff now rests on, so it also dates it
+		// Only the stamp moves: paidOffAt stays the date the plan was actually paid off
 		await tx.installmentPlan.updateMany({
 			where,
-			data: { paidOffByTransactionId: latestPayment.id, paidOffAt: latestPayment.date },
+			data: { paidOffByTransactionId: latestPayment.id },
 		});
 	}
 
@@ -1312,13 +1314,16 @@ export class TransactionsService {
 	 * records the installments they skipped, so the next cut bills them together with its
 	 * own and the plan ends on its original schedule.
 	 *
-	 * missedInstallments is recomputed from the statements, not accumulated: the card's
-	 * active, non-imported statements that should have billed the plan but have no
-	 * INSTALLMENT row of it. "Should have" = cut on or after the purchase date and
-	 * generated after the plan existed (a plan recorded after a cut was never billed
-	 * there, even while ACTIVE). Counting rows rather than cuts after paidOffAt keeps it
-	 * right across several payoff/reopen rounds and backdated payments. Capped at
-	 * totalMonths − currentMonth − 1 so the next cut's own installment still fits.
+	 * missedInstallments is recomputed from the statements, not accumulated:
+	 * max(eligible − billed, 0), where eligible = the card's active, non-imported
+	 * statements that should have billed the plan (cut on or after the purchase date and
+	 * generated after the plan existed: a plan recorded after a cut was never billed
+	 * there, even while ACTIVE) and billed = the plan's INSTALLMENT rows on those same
+	 * statements. Counting rows, not statements without a row, matters because a
+	 * catch-up bills the earlier skipped installments on the catch-up statement, so the
+	 * skipped statements stay empty; counting them would bill them again on every later
+	 * reopen. It stays right across several payoff/reopen rounds and backdated payments.
+	 * Capped at totalMonths − currentMonth − 1 so the next cut's own installment still fits.
 	 */
 	private async reopenPaidOffPlans(
 		tx: Prisma.TransactionClient,
@@ -1330,16 +1335,18 @@ export class TransactionsService {
 			include: { transaction: { select: { date: true } } },
 		});
 		for (const plan of plans) {
-			const skipped = await tx.cardStatement.count({
-				where: {
-					creditCard: { accountId: cardAccountId },
-					isActive: true,
-					isImported: false,
-					periodEnd: { gte: plan.transaction.date },
-					createdAt: { gt: plan.createdAt },
-					transactions: { none: { installmentPlanId: plan.id } },
-				},
+			const eligibleStatement: Prisma.CardStatementWhereInput = {
+				creditCard: { accountId: cardAccountId },
+				isActive: true,
+				isImported: false,
+				periodEnd: { gte: plan.transaction.date },
+				createdAt: { gt: plan.createdAt },
+			};
+			const eligible = await tx.cardStatement.count({ where: eligibleStatement });
+			const billed = await tx.transaction.count({
+				where: { installmentPlanId: plan.id, type: "INSTALLMENT", statement: eligibleStatement },
 			});
+			const skipped = Math.max(eligible - billed, 0);
 			await tx.installmentPlan.update({
 				where: { id: plan.id },
 				data: {
@@ -1361,6 +1368,8 @@ export class TransactionsService {
 	 * as PAID_OFF and stamped with the payment, so undoing the payment can reopen it.
 	 * paidOffAt is the payment date: the financed principal is released from then on.
 	 * PAID_OFF plans stop billing installments and are excluded from PNGI.
+	 * missedInstallments resets to 0: a plan paid off owes no catch-up; a later reopen
+	 * recomputes it from the statements.
 	 *
 	 * Per-card setting: a card with autoPayOffPlans = false never pays its plans off
 	 * here; they keep billing and the overpayment stays as saldo a favor. Changing the
@@ -1389,7 +1398,12 @@ export class TransactionsService {
 
 		await tx.installmentPlan.updateMany({
 			where: { status: "ACTIVE", transaction: { accountId: payment.destinationAccountId } },
-			data: { status: "PAID_OFF", paidOffByTransactionId: payment.id, paidOffAt: payment.date },
+			data: {
+				status: "PAID_OFF",
+				paidOffByTransactionId: payment.id,
+				paidOffAt: payment.date,
+				missedInstallments: 0,
+			},
 		});
 	}
 }
