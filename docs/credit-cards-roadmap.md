@@ -25,6 +25,7 @@ Research backing this plan: `docs/reports/Funcionamiento tarjetas de crédito M�
 | PR8 (MSCI) | branch `feat/msci-french-amortization` (not merged yet) | MSCI plans amortize with the French method (annual / 12) and bill 16% IVA on each period's interest on top of the fixed installment. Existing MSCI plans are marked `LEGACY_FLAT` and keep billing as before. | `20261222120000` (not applied yet) |
 | PR8 (payoff) | branch `feat/installment-plan-payoff` (not merged yet) | Early payoff of a single MSI/MSCI plan: the user requests it and the next cut bills the remaining principal as the final installment; the plan becomes `PAID_OFF`. | `20261223120000` (not applied yet) |
 | PR8 (refund) | branch `feat/installment-plan-refund` (not merged yet) | Refunds of an MSI/MSCI purchase: a credit on the card linked to the plan; a full refund cancels the plan (`CANCELLED`, `cancelledAt`), a partial refund leaves it unchanged. | `20261224120000` (not applied yet) |
+| PR9 (partial PNGI) | branch `feat/partial-pngi-interest-mode` (not merged yet) | Per-card `partialPngiInterestMode`: `WHOLE_BALANCE` (default, previous behavior) or `UNPAID_PORTION`, where on-time payments toward a partly paid PNGI count from the first day of the period. | `20261226120000` (not applied yet) |
 
 All migrations up to PR7 are applied to the Supabase database. The backfill was run with `--apply` after PR3. A dry-run after every later step reported 0 diffs.
 
@@ -35,7 +36,7 @@ Confirmed by cited sources:
 | Behavior | Evidence |
 |---|---|
 | Interest = ADB × annual / 360 × days, financed installment principal excluded | CONDUSEF 360-day footnote; LTOSF 18 Bis 6; Nu contract |
-| All-or-nothing grace when the previous PNGI is covered | Nu contract (partial-PNGI treatment is a gap, see PR9) |
+| All-or-nothing grace when the previous PNGI is covered | Nu contract (partial-PNGI treatment is unsourced, configurable per card, see PR9) |
 | Minimum = max(1.5% revolving + interest and IVA, 1.25% limit), capped | C34 4.1; C13/2011 2.1 |
 | PNGI and `minPaymentWithInstallments` (minimum + current installments) | CONDUSEF statement glossary and §7 |
 | Due date rolls to the next business day | LTOSF; BBVA contract (20-day offset is contractual) |
@@ -146,9 +147,25 @@ Contradicted by evidence:
   - BBVA uses **TIIE de Fondeo + 52 points**, not TIIE 28. Support a reference series per card.
   - Banxico SIE series: SF331451 (TIIE de Fondeo), SF43783 (TIIE 28). IDs inferred from SIE metadata, not verified.
   - LTOSF 18 Bis 3: changes that follow the reference rate need no notice. The reset date within a period is unverified; use the value at cut (configurable).
-- **Partial-PNGI interest mode (replaces "per-issuer interest mode").**
-  - The earlier premise was wrong: Nu charges interest on the whole period's daily balance, not from the due date.
-  - What varies is the treatment of a partial PNGI payment: interest on the whole ADB vs only on the unpaid part. Make that the per-card setting in `computePeriodFigures`.
+- **Partial-PNGI interest mode — shipped on branch `feat/partial-pngi-interest-mode` (migration `20261226120000_credit_card_partial_pngi_interest_mode`, not applied yet).**
+  - The earlier "per-issuer interest mode" premise was wrong: Nu charges interest on the whole period's daily balance, not from the due date. What varies is the treatment of a partial PNGI payment: interest on the whole ADB vs only on the unpaid part.
+  - `CreditCard.partialPngiInterestMode` (enum `PartialPngiInterestMode`, default `WHOLE_BALANCE`, the previous behavior). Optional in `POST /credit-cards` and `PATCH /credit-cards/:id` (invalid value or `null` → 400), returned in every card response.
+  - `WHOLE_BALANCE`: when the interest trigger fires, interest accrues on every daily balance of the period (unchanged, byte-identical figures).
+  - `UNPAID_PORTION` (formula D): only when the trigger fires, the on-time credits (the same set the trigger sums: card credits dated after the previous cut up to the end of its due day) that fall inside the period are re-dated to the period start in the ADB walk (`shiftOnTimeCredits`, `src/card-statements/on-time-credit-shift.util.ts`). The shifted total is capped at the opening revolving balance of the walk (`startingBalance − financed opening`, floored at 0): credits move oldest first and the one crossing the cap is split, the remainder stays on its own date. New purchases, cash advances, fees, financed-principal moves, IVA and rounding are unchanged.
+  - **Assumption:** no Mexican primary source documents the exact formula for a partial PNGI payment. D is an inference: it equals `WHOLE_BALANCE` when nothing is paid on time and gives no interest when the PNGI is fully paid on time (the trigger does not fire).
+  - Comparison (values from the integration tests, interest + IVA, 36% annual):
+
+| Scenario | `WHOLE_BALANCE` | `UNPAID_PORTION` |
+|---|---|---|
+| PNGI 3,500, 1,000 paid on time (Oct 25), 400 purchase on day 0, 31 days | 114.72 | 104.28 |
+| PNGI 3,000, 2,000 paid on time (Oct 25), 31 days | 56.84 | 35.96 |
+| PNGI 3,000 paid one day late | 69.60 | 69.60 |
+| PNGI 3,000 paid on time | 0.00 | 0.00 |
+
+  - Limitations:
+    - Changing the mode is not retroactive: statements already generated keep their interest unless the backfill runs, and the backfill applies the card's current mode to its whole history.
+    - A due day after the next cut puts on-time credits outside the period's transactions: they cannot be shifted and keep their own date in the next period's walk.
+    - Every on-time credit is shifted, plan refunds included: a refund moved to day 0 can slightly undercharge.
 - **Moratorium interest (low priority).** Base is only the unpaid minimum payments until the credit is past due (C34 3.11). Cannot coexist with the late fee in the same period (C22/2010 4.d). BBVA lists it as "No aplica"; Nu uses only a late fee.
 - **Reconciliation.**
   - Let the user enter the real bank statement figures for a cut (CONDUSEF §5/§7/§13/§19/§20 give the fields).
@@ -198,7 +215,7 @@ Contradicted by evidence:
 | Installment detail | Money fields are numbers (they were strings). Paid/billed counts include imported months. |
 | Installment plans | List a card's active plans (`GET /credit-cards/:id/installment-plans`) with the payoff amount; request or cancel an early payoff (`PATCH .../:planId/pay-off`, `.../:planId/cancel-pay-off`). Show the pending request until the next cut and the `(N/N, payoff)` row in the statement. |
 | Installment refunds | "Register refund" action on an active plan (`POST /credit-cards/:id/installment-plans/:planId/refunds`, `{ amount, date?, description? }`), capped at `purchaseAmount − refundedAmount`. Explain that a full refund cancels the plan (billed installments and MSCI interest stay) and a partial one is a credit. Show `refundedAmount`; show CANCELLED plans in the statement detail with 0 remaining. Refund rows (`refundedPlanId`) are not editable; deletion only before the next cut. |
-| Card form | New fields: `cashAdvanceFeeRate`, `annualFee`, `annualFeeMonth` (required when `annualFee > 0`), `lateFee`, `autoPayOffPlans` (toggle, default on: "clearing the whole balance pays off my MSI/MSCI plans"). |
+| Card form | New fields: `cashAdvanceFeeRate`, `annualFee`, `annualFeeMonth` (required when `annualFee > 0`), `lateFee`, `autoPayOffPlans` (toggle, default on: "clearing the whole balance pays off my MSI/MSCI plans"), `partialPngiInterestMode` (select, default `WHOLE_BALANCE`: "interest on the whole balance" vs `UNPAID_PORTION`: "interest only on what I did not pay on time"; explain it is an estimate and only affects future statements). |
 | Card registration | Optional **last statement** section (`lastStatement`): cut date, saldo deudor total, PNGI, minimum payment, due date, amount paid, payment date, and the list of running MSI/MSCI plans. Warn the user not to also record the same payment as a separate transaction. |
 | Transactions | Show the cash-advance fee row (read-only, `parentTransactionId`). Handle the over-limit 400 on transfers and payments drawn from a card. Card payments dated after today (profile timezone) now return 400; savy-web already caps the date picker at today, so only the error message needs handling. |
 | Statement delete | Permanent delete of generated or imported statements now returns 400 ("deactivate it instead"). |

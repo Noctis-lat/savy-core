@@ -380,6 +380,7 @@ async function buildHarness(
 		annualFeeMonth?: number;
 		lateFee?: number;
 		paymentDueDays?: number;
+		partialPngiInterestMode?: "WHOLE_BALANCE" | "UNPAID_PORTION";
 	} = {},
 ) {
 	const card = {
@@ -1838,6 +1839,128 @@ describe("Interest trigger: on-time pagos y abonos (integration)", () => {
 		const generated = store.statements.slice(1);
 		expect(generated.map((s) => s.balance.toFixed(2))).toEqual(["1200.00", "800.00", "500.00"]);
 		expect(generated.map((s) => s.interestAmount.toFixed(2))).toEqual(["0.00", "0.00", "0.00"]);
+	});
+});
+
+describe("Partial PNGI interest mode UNPAID_PORTION (integration)", () => {
+	const UNPAID_PORTION = { partialPngiInterestMode: "UNPAID_PORTION" as const };
+	const harness = (store: FakeStore, mode?: "WHOLE_BALANCE" | "UNPAID_PORTION", rate = "0.36") =>
+		buildHarness(
+			store,
+			15,
+			rate,
+			20000,
+			"12",
+			PROCESS_TZ,
+			mode ? { partialPngiInterestMode: mode } : {},
+		);
+
+	// Statement 1: Sep 16 – Oct 15, PNGI 3000, due Wed Nov 4
+	async function afterFirstStatement(mode?: "WHOLE_BALANCE" | "UNPAID_PORTION") {
+		const store = new FakeStore(new Decimal(0));
+		store.addExpense(3000, new Date(2026, 9, 5));
+		const { service } = await harness(store, mode);
+		await generateAt(service, new Date(2026, 9, 16));
+		return { store, service };
+	}
+
+	it("counts the on-time partial payment from day 0 (PNGI 3500, 1000 paid, 400 purchase)", async () => {
+		const store = new FakeStore(new Decimal(0));
+		store.addExpense(1000, new Date(2026, 8, 20));
+		store.addExpense(2000, new Date(2026, 9, 1));
+		store.addExpense(500, new Date(2026, 9, 10));
+		store.addExpense(400, new Date(2026, 9, 16)); // period 2 purchase
+		const { service } = await buildHarness(
+			store,
+			15,
+			"0.36",
+			20000,
+			"12",
+			PROCESS_TZ,
+			UNPAID_PORTION,
+		);
+		await generateAt(service, new Date(2026, 9, 16));
+		store.addPayment(1000, new Date(2026, 9, 25));
+
+		await generateAt(service, new Date(2026, 10, 16));
+
+		const s2 = latest(store);
+		// 31 days × (3500 - 1000 + 400) = 89,900 × 0.001 = 89.90 + IVA = 104.284
+		// (WHOLE_BALANCE: 114.72)
+		expect(s2.interestAmount.toFixed(2)).toBe("104.28");
+		expect(s2.balance.toFixed(2)).toBe("3004.28");
+		expect(s2.noInterestPayment.toFixed(2)).toBe("3004.28");
+	});
+
+	it("accrues only on the unpaid 1000 when 2000 of a 3000 PNGI is paid on time", async () => {
+		const { store, service } = await afterFirstStatement("UNPAID_PORTION");
+		store.addPayment(2000, new Date(2026, 9, 25));
+
+		await generateAt(service, new Date(2026, 10, 16));
+
+		// 31 × 1000 × 0.001 = 31.00 + IVA (WHOLE_BALANCE: 56.84)
+		expect(latest(store).interestAmount.toFixed(2)).toBe("35.96");
+	});
+
+	it("equals WHOLE_BALANCE when nothing is paid on time", async () => {
+		const results: string[] = [];
+		for (const mode of ["WHOLE_BALANCE", "UNPAID_PORTION"] as const) {
+			const { store, service } = await afterFirstStatement(mode);
+			store.addPayment(3000, new Date(2026, 10, 5)); // one day after the due date
+			await generateAt(service, new Date(2026, 10, 16));
+			results.push(latest(store).interestAmount.toFixed(2));
+		}
+		expect(results).toEqual(["69.60", "69.60"]);
+	});
+
+	it("charges no interest when the full PNGI is paid on time", async () => {
+		const { store, service } = await afterFirstStatement("UNPAID_PORTION");
+		store.addPayment(3000, new Date(2026, 9, 25));
+
+		await generateAt(service, new Date(2026, 10, 16));
+
+		expect(latest(store).interestAmount.toFixed(2)).toBe("0.00");
+	});
+
+	// Period Sep 16 – Oct 15 (30 days) after a seeded statement due Mon Oct 5
+	const seedStart = new Date(2026, 7, 16);
+	const seedEnd = new Date(2026, 8, 15, 23, 59, 59, 999);
+
+	it("still accrues interest on a cash advance of the period from its own day", async () => {
+		const store = new FakeStore(new Decimal(1000));
+		store.seedUnpaidStatement(seedStart, seedEnd, 1000);
+		store.addPayment(400, new Date(2026, 8, 18, 12)); // on time, short of the PNGI
+		store.addMovement(
+			"TRANSFER",
+			CARD_ACCOUNT_ID,
+			DEBIT_ACCOUNT_ID,
+			2000,
+			new Date(2026, 8, 20, 12),
+			2000,
+		);
+		const { service } = await harness(store, "UNPAID_PORTION", "0.60");
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		// (4 × 600 + 26 × 2600) / 30 × 0.60 / 360 × 30 = 116.67 + IVA = 135.33
+		// (WHOLE_BALANCE: 2 × 1000 + 2 × 600 + 26 × 2600 → 136.88)
+		expect(latest(store).interestAmount.toFixed(2)).toBe("135.33");
+	});
+
+	it("shifts on-time credits only up to the opening revolving balance", async () => {
+		const store = new FakeStore(new Decimal(1000));
+		// PNGI above the opening debt (e.g. it also held mensualidades): 1500 does not cover it
+		store.seedUnpaidStatement(seedStart, seedEnd, 5000);
+		store.addExpense(3000, new Date(2026, 8, 16));
+		store.addPayment(1500, new Date(2026, 8, 25));
+		const { service } = await harness(store, "UNPAID_PORTION");
+
+		await generateAt(service, new Date(2026, 9, 16));
+
+		// 1000 moves to day 0, the other 500 stays on Sep 25:
+		// (9 × 3000 + 21 × 2500) × 0.001 = 79.50 + IVA = 92.22
+		// (no cap: 30 × 2500 → 87.00; WHOLE_BALANCE: 9 × 4000 + 21 × 2500 → 102.66)
+		expect(latest(store).interestAmount.toFixed(2)).toBe("92.22");
 	});
 });
 
