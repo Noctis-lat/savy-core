@@ -3,6 +3,7 @@ import { Type } from "class-transformer";
 import {
 	ArrayMaxSize,
 	IsArray,
+	IsBoolean,
 	IsBooleanString,
 	IsEnum,
 	IsIn,
@@ -22,6 +23,8 @@ const ANNUAL_FEE_DESCRIPTION =
 	"Annual fee (anualidad) before IVA. Charged once a year plus 16% IVA at the cut that falls in annualFeeMonth. Requires annualFeeMonth when greater than 0";
 const ANNUAL_FEE_MONTH_DESCRIPTION =
 	"Month (1-12) whose cut charges the annual fee, as set in the card agreement";
+const AUTO_PAY_OFF_PLANS_DESCRIPTION =
+	"When true (default), a PAYMENT that clears the whole card balance (balance <= 0) pays off every ACTIVE installment plan of the card: they stop billing installments. When false, plans keep billing their installments and the overpayment stays as saldo a favor. Issuers differ; match the card agreement. Changing it does not reopen plans already paid off";
 const LATE_FEE_DESCRIPTION =
 	"Late payment fee before IVA, charged at most once per period when the minimum payment is not covered by the due date. By law (Banxico C-22/2010) it is capped at the unpaid portion of the minimum payment, plus 16% IVA";
 
@@ -250,6 +253,16 @@ export class CreateCreditCardDto {
 	lateFee?: number;
 
 	@ApiPropertyOptional({
+		example: true,
+		default: true,
+		description: AUTO_PAY_OFF_PLANS_DESCRIPTION,
+	})
+	// null is rejected: the column is NOT NULL
+	@ValidateIf((_, value) => value !== undefined)
+	@IsBoolean()
+	autoPayOffPlans?: boolean;
+
+	@ApiPropertyOptional({
 		example: "account-uuid",
 		description: "Default payment account ID (DEBIT/CASH account to pay this card)",
 	})
@@ -350,6 +363,16 @@ export class UpdateCreditCardDto {
 	lateFee?: number;
 
 	@ApiPropertyOptional({
+		example: true,
+		default: true,
+		description: AUTO_PAY_OFF_PLANS_DESCRIPTION,
+	})
+	// null is rejected: the column is NOT NULL
+	@ValidateIf((_, value) => value !== undefined)
+	@IsBoolean()
+	autoPayOffPlans?: boolean;
+
+	@ApiPropertyOptional({
 		example: "Visa Oro",
 		description: "Card name (synced to the linked account)",
 	})
@@ -439,6 +462,9 @@ export class CreditCardResponseDto {
 
 	@ApiProperty({ example: 400, description: LATE_FEE_DESCRIPTION })
 	lateFee!: number;
+
+	@ApiProperty({ example: true, description: AUTO_PAY_OFF_PLANS_DESCRIPTION })
+	autoPayOffPlans!: boolean;
 
 	@ApiProperty({
 		example: 7000.0,

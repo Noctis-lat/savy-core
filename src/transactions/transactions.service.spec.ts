@@ -1322,7 +1322,11 @@ describe("TransactionsService — early payoff marks installment plans PAID_OFF 
 	});
 
 	/** PAYMENT from DEBIT to `destType`; `balanceAfter` is the destination balance read back. */
-	function setup(destType: "CREDIT" | "LOAN", balanceAfter: Prisma.Decimal) {
+	function setup(
+		destType: "CREDIT" | "LOAN",
+		balanceAfter: Prisma.Decimal,
+		autoPayOffPlans = true,
+	) {
 		const source = { id: "acc-debit", type: "DEBIT", balance: new Decimal(10000), profileId: "p1" };
 		const dest = { id: "acc-dest", type: destType, balance: new Decimal(3000), profileId: "p1" };
 		const tx: Record<string, Record<string, jest.Mock>> = {
@@ -1337,6 +1341,9 @@ describe("TransactionsService — early payoff marks installment plans PAID_OFF 
 			transaction: { create: jest.fn().mockResolvedValue({ id: "tx-payment" }) },
 			category: { findFirst: jest.fn() },
 			cardStatement: { findFirst: jest.fn().mockResolvedValue(null) },
+			creditCard: {
+				findFirst: jest.fn().mockResolvedValue({ autoPayOffPlans }),
+			},
 			installmentPlan: { updateMany: jest.fn().mockResolvedValue({ count: 2 }) },
 		};
 		prisma.$transaction.mockImplementation(async (cb: (t: unknown) => Promise<unknown>) => cb(tx));
@@ -1380,6 +1387,18 @@ describe("TransactionsService — early payoff marks installment plans PAID_OFF 
 
 		await service.create("p1", paymentDto(2999.99));
 
+		expect(tx.installmentPlan.updateMany).not.toHaveBeenCalled();
+	});
+
+	it("(5) a card with autoPayOffPlans = false keeps its plans ACTIVE when cleared", async () => {
+		const tx = setup("CREDIT", new Decimal(-250), false);
+
+		await service.create("p1", paymentDto(3250));
+
+		expect(tx.creditCard.findFirst).toHaveBeenCalledWith({
+			where: { accountId: "acc-dest" },
+			select: { autoPayOffPlans: true },
+		});
 		expect(tx.installmentPlan.updateMany).not.toHaveBeenCalled();
 	});
 
