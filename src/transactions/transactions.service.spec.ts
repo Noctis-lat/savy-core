@@ -1807,13 +1807,12 @@ describe("TransactionsService — refunds of installment purchases", () => {
 				expect(update.data.amortization).toBe("FRENCH");
 			});
 
-			it("MSCI: recomputes the French payment at the plan's rate (a LEGACY_FLAT plan becomes FRENCH)", async () => {
+			it("MSCI: recomputes the French payment at the plan's rate", async () => {
 				planOnRead({
 					type: "MSCI",
 					totalMonths: 6,
-					monthlyAmount: new Decimal("2480"),
+					monthlyAmount: new Decimal("2142.31"),
 					interestRate: new Decimal("0.24"),
-					amortization: "LEGACY_FLAT",
 				});
 
 				await service.update("tx-purchase", "p1", { amount: 6000 });
@@ -1823,6 +1822,81 @@ describe("TransactionsService — refunds of installment purchases", () => {
 				expect(data.monthlyAmount.toFixed(2)).toBe("1071.15");
 				expect(data.interestRate.toFixed(4)).toBe("0.2400");
 				expect(data.amortization).toBe("FRENCH");
+			});
+
+			it("rejects an amount edit on a LEGACY_FLAT plan (it must not become FRENCH)", async () => {
+				planOnRead({
+					type: "MSCI",
+					totalMonths: 6,
+					monthlyAmount: new Decimal("2480"),
+					interestRate: new Decimal("0.24"),
+					amortization: "LEGACY_FLAT",
+				});
+
+				await expect(service.update("tx-purchase", "p1", { amount: 6000 })).rejects.toThrow(
+					new BadRequestException(
+						"Legacy installment plans cannot change their amount; delete and recreate the purchase",
+					),
+				);
+				expect(tx.account.update).not.toHaveBeenCalled();
+				expect(tx.transaction.update).not.toHaveBeenCalled();
+				expect(tx.installmentPlan.update).not.toHaveBeenCalled();
+			});
+
+			it("still moves the date of a LEGACY_FLAT plan purchase", async () => {
+				planOnRead({
+					type: "MSCI",
+					interestRate: new Decimal("0.24"),
+					amortization: "LEGACY_FLAT",
+				});
+
+				await service.update("tx-purchase", "p1", { date: "2026-11-02T12:00:00.000Z" });
+
+				expect(tx.transaction.update).toHaveBeenCalledTimes(1);
+				expect(tx.installmentPlan.update).not.toHaveBeenCalled();
+			});
+
+			it.each([
+				["on the last cut's day", { date: "2026-10-15T12:00:00.000Z" }, "acc-credit"],
+				["before the last cut", { date: "2026-10-01T12:00:00.000Z" }, "acc-credit"],
+				["on another card whose last cut covers the date", { accountId: "acc-other" }, "acc-other"],
+			])("rejects moving the purchase into a cut period (%s)", async (_label, dto, cardAccount) => {
+				planOnRead();
+				// acc-credit's last cut ends Oct 15; acc-other's already covers Nov 1
+				tx.cardStatement.findFirst.mockImplementation(async ({ where }) => ({
+					periodEnd:
+						where.creditCard.accountId === "acc-other"
+							? new Date(2026, 10, 15, 23, 59)
+							: new Date(2026, 9, 15, 23, 59),
+				}));
+
+				await expect(service.update("tx-purchase", "p1", dto)).rejects.toThrow(
+					"already generated on that card",
+				);
+				expect(tx.cardStatement.findFirst).toHaveBeenCalledWith({
+					where: { creditCard: { accountId: cardAccount }, isActive: true },
+					orderBy: { periodEnd: "desc" },
+					select: { periodEnd: true },
+				});
+				expect(tx.account.update).not.toHaveBeenCalled();
+				expect(tx.transaction.update).not.toHaveBeenCalled();
+			});
+
+			it("moves the purchase to another card when the date is after its last cut", async () => {
+				planOnRead();
+
+				await service.update("tx-purchase", "p1", { accountId: "acc-other" });
+
+				expect(gen.generateForAccount).toHaveBeenCalledWith(tx, "acc-other");
+				expect(tx.transaction.update.mock.calls[0][0].data.accountId).toBe("acc-other");
+			});
+
+			it("does not check the cuts when only the amount changes", async () => {
+				planOnRead();
+
+				await service.update("tx-purchase", "p1", { amount: 9000 });
+
+				expect(tx.cardStatement.findFirst).not.toHaveBeenCalled();
 			});
 
 			it("moves the date without touching the plan terms", async () => {

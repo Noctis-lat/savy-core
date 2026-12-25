@@ -930,13 +930,33 @@ describe("Opening statement import (integration)", () => {
 			"pays the plan off before its last installment",
 		],
 		[
-			// 8 × 1,200 already covers the 9,000 pending: the 12th installment would be empty
-			{ installmentPlans: [laptop({ monthlyAmount: 1200 })] },
-			"pays the plan off before its last installment",
+			// MSI bills the stored mensualidad: 12 × 1,050 = 12,600 would over-bill 12,000 by 600
+			{ installmentPlans: [laptop({ monthlyAmount: 1050 })] },
+			"must match originalAmount",
+		],
+		[
+			// 12 × 950 = 11,400 would leave 600 of the purchase never billed
+			{ installmentPlans: [laptop({ monthlyAmount: 950 })] },
+			"must match originalAmount",
 		],
 	])("rejects %j", async (input, message) => {
 		await expect(importStatement(input)).rejects.toThrow(message);
 		expect(db.tables.cardStatement).toHaveLength(0);
+	});
+
+	it.each([
+		// bank-rounded 10,000 / 12: 12 × 833.34 = 10,000.08, within 12 × 0.01
+		["a bank-rounded mensualidad", { originalAmount: 10000, monthlyAmount: 833.34 }, 833.34],
+		// 0.12 / 24 rounds to 0.01: 24 × 0.01 = 0.24, 0.12 off, within 24 × 0.01
+		[
+			"a tiny purchase with a computed mensualidad",
+			{ originalAmount: 0.12, totalMonths: 24 },
+			0.01,
+		],
+	])("accepts an MSI plan with %s", async (_label, over, monthly) => {
+		await importStatement({ installmentPlans: [laptop(over)] });
+
+		expect(Number(db.tables.installmentPlan[0].monthlyAmount)).toBe(monthly);
 	});
 
 	it("without paymentDate, a card registered after the due date still paid on time", async () => {
