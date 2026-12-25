@@ -14,7 +14,11 @@ import {
 	zonedInstant,
 } from "../common/utils/timezone.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
-import type { InstallmentAmortization, InstallmentPlanType } from "../generated/prisma/client";
+import type {
+	InstallmentAmortization,
+	InstallmentPlanType,
+	PartialPngiInterestMode,
+} from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import type { CardMovement } from "./card-debt-delta.util";
@@ -34,6 +38,7 @@ import {
 	isPayoffDue,
 	payoffCharge,
 } from "./installment-billing.util";
+import { shiftOnTimeCredits } from "./on-time-credit-shift.util";
 
 type Decimal = Prisma.Decimal;
 const Decimal = Prisma.Decimal;
@@ -68,6 +73,8 @@ export interface CreditCardForGeneration {
 	annualFeeMonth?: number | null;
 	/** Late payment fee before IVA. Absent = none. */
 	lateFee?: Decimal | number;
+	/** Interest when the previous PNGI was partly paid on time. Absent = WHOLE_BALANCE. */
+	partialPngiInterestMode?: PartialPngiInterestMode;
 }
 
 /** Minimum shape of the statement preceding a period (drives the interest trigger). */
@@ -510,28 +517,41 @@ export class StatementGenerationService {
 		// Plans billed at this cut, by their status at the cut (see isBillableAtCut)
 		const billablePlans = plans.filter((p) => isBillableAtCut(p, period.periodEnd));
 
+		// ADB interest accrues only when the previous PNGI was not covered on time (the
+		// first statement has no previous period).
+		const chargeInterest = await this.shouldChargeInterest(tx, card, previous);
+
 		// Financed installment principal does not accrue ordinary interest: remove it
 		// from the walk so the ADB only covers revolving debt.
 		const financed = financedPrincipalForPeriod(plans, period.periodStart, period.periodEnd);
+		const openingRevolving = startingBalance.sub(financed.opening);
+		const cardMovements = periodTransactions.map((t) => ({
+			date: t.date,
+			delta: cardDebtDelta(t, card.accountId),
+		}));
+		// UNPAID_PORTION: on-time credits toward the previous PNGI count from day 0, so
+		// only the unpaid portion (plus new charges) accrues. Without interest it is moot.
+		const walkMovements =
+			chargeInterest && previous && card.partialPngiInterestMode === "UNPAID_PORTION"
+				? shiftOnTimeCredits(cardMovements, {
+						periodStart: period.periodStart,
+						after: previous.periodEnd,
+						until: this.dueDayEnd(card, previous),
+						openingRevolving,
+					})
+				: cardMovements;
 		const avgDailyBalance = this.calculationService.calculateAverageDailyBalance(
 			period.periodStart,
 			period.periodEnd,
-			[
-				...periodTransactions.map((t) => ({
-					date: t.date,
-					delta: cardDebtDelta(t, card.accountId),
-				})),
-				...financed.movements,
-			],
-			startingBalance.sub(financed.opening),
+			[...walkMovements, ...financed.movements],
+			openingRevolving,
 			card.timeZone,
 		);
 
-		// ADB interest accrues only when the previous PNGI was not covered on time (the
-		// first statement has no previous period). The ADB already includes the period's
-		// cash advances; otherwise they still accrue interest on their own (no grace).
+		// The ADB already includes the period's cash advances; without ADB interest they
+		// still accrue interest on their own (no grace).
 		const days = periodDayCounter(period.periodStart, period.periodEnd, card.timeZone);
-		const interestTotal = (await this.shouldChargeInterest(tx, card, previous))
+		const interestTotal = chargeInterest
 			? this.calculationService
 					.calculateInterest({
 						averageDailyBalance: avgDailyBalance,

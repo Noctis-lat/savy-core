@@ -527,6 +527,35 @@ describe("StatementBackfillService (integration)", () => {
 		expect(view(db)).toEqual(once);
 	});
 
+	it("recomputes interest with the current partial PNGI mode of the card, once", async () => {
+		// Generated as WHOLE_BALANCE: 1000 of the 3500 PNGI paid on time → 114.72
+		const { s2 } = await scenario(db, h, card.accountId, 1000);
+		expect(new Decimal(s2.interestAmount as Decimal).toFixed(2)).toBe("114.72");
+		const before = db.balance(card.accountId);
+		const stored = db.tables.creditCard.find((c) => c.id === card.id) as Row;
+		stored.partialPngiInterestMode = "UNPAID_PORTION";
+
+		const summary = await h.backfill.run({ apply: true });
+
+		expect(summary.failures).toEqual([]);
+		expect(summary.statementsChanged).toBe(1);
+		expect(summary.cards[0].changed[0].changes.interestAmount).toEqual({
+			old: "114.72",
+			new: "104.28",
+		});
+		expect(summary.interestDelta.toFixed(2)).toBe("-10.44");
+		expect(new Decimal(s2.noInterestPayment as Decimal).toFixed(2)).toBe("3004.28");
+		expect(Number(db.balance(card.accountId)) - Number(before)).toBeCloseTo(-10.44, 2);
+		expect(interestRows(db).map((r) => new Decimal(r.amount as Decimal).toFixed(2))).toEqual([
+			"104.28",
+		]);
+
+		const second = await h.backfill.run({ apply: true });
+
+		expect(second.statementsChanged).toBe(0);
+		expect(second.interestDelta.toFixed(2)).toBe("0.00");
+	});
+
 	it("posts no fees and reports no diff over statements with late and annual fees", async () => {
 		const row = db.tables.creditCard.find((c) => c.id === card.id) as Row;
 		Object.assign(row, {
