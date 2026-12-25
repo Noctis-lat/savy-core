@@ -12,6 +12,9 @@ import { CreditCalculationService } from "../credit-cards/calculations/credit-ca
 import type {
 	Account,
 	AccountType,
+	InstallmentAmortization,
+	InstallmentPlan,
+	InstallmentPlanType,
 	Transaction,
 	TransactionType,
 } from "../generated/prisma/client";
@@ -292,11 +295,27 @@ export class TransactionsService {
 						"through the installment plan refund flow (POST /credit-cards/:id/installment-plans/:planId/refunds)",
 				);
 			}
-			await this.assertPlanPurchaseEditable(tx, existing);
+			const hasPlan = await this.assertPlanPurchaseEditable(tx, existing);
+			const amountChanged =
+				dto.amount !== undefined && !new Decimal(dto.amount).eq(existing.amount);
+			const planTermsChanged =
+				hasPlan &&
+				(amountChanged ||
+					(dto.date !== undefined && new Date(dto.date).getTime() !== existing.date.getTime()) ||
+					(dto.accountId !== undefined && dto.accountId !== existing.accountId) ||
+					(dto.type !== undefined && dto.type !== existing.type));
 
 			// Generate pending statements of every card the payment touches before any
 			// balance effect is reversed or applied (see create)
 			const cardAccountIds = new Set<string>();
+			// A plan purchase's financial edit depends on whether a cut already billed it
+			if (planTermsChanged) {
+				cardAccountIds.add(existing.accountId);
+				if (dto.accountId !== undefined && dto.accountId !== existing.accountId) {
+					await this.validateAccountOwnership(tx, dto.accountId, profileId);
+					cardAccountIds.add(dto.accountId);
+				}
+			}
 			if (existing.type === "PAYMENT" && existing.destinationAccountId) {
 				cardAccountIds.add(existing.destinationAccountId);
 			}
@@ -311,6 +330,9 @@ export class TransactionsService {
 			for (const accountId of cardAccountIds) {
 				await this.statementGeneration.generateForAccount(tx, accountId);
 			}
+			const unbilledPlan = planTermsChanged
+				? await this.assertPlanTermsEditable(tx, existing, dto)
+				: null;
 
 			// A fee follows its advance's monetary fields; other edits keep the fee row as is
 			const feeInputsChanged =
@@ -406,6 +428,18 @@ export class TransactionsService {
 					date: dto.date ? new Date(dto.date) : existing.date,
 				},
 			});
+			// Nothing billed yet: the plan follows the new purchase amount, as on creation
+			if (unbilledPlan && amountChanged) {
+				await tx.installmentPlan.update({
+					where: { id: unbilledPlan.id },
+					data: this.installmentPlanTerms(
+						amount,
+						unbilledPlan.type,
+						unbilledPlan.totalMonths,
+						unbilledPlan.interestRate,
+					),
+				});
+			}
 
 			// Apply new balance effect
 			await this.applyBalance(
@@ -530,20 +564,21 @@ export class TransactionsService {
 	/**
 	 * The purchase of a plan with refunds, or of a plan they cancelled, cannot be edited:
 	 * its amount is what the refunds are measured against and what cancelled the plan.
+	 * Returns whether the transaction is the purchase of an installment plan.
 	 */
 	private async assertPlanPurchaseEditable(
 		tx: Prisma.TransactionClient,
 		transaction: Transaction,
-	): Promise<void> {
+	): Promise<boolean> {
 		if (transaction.type !== "EXPENSE") {
-			return;
+			return false;
 		}
 		const plan = await tx.installmentPlan.findUnique({
 			where: { transactionId: transaction.id },
 			select: { status: true },
 		});
 		if (!plan) {
-			return;
+			return false;
 		}
 		if (plan.status === "CANCELLED") {
 			throw new BadRequestException(
@@ -551,6 +586,44 @@ export class TransactionsService {
 			);
 		}
 		await this.assertNoPlanRefunds(tx, transaction);
+		return true;
+	}
+
+	/**
+	 * Financial edit (amount, date, account or type) of an installment purchase. Runs
+	 * after the card's pending cuts are generated, so "billed" is up to date.
+	 * - The purchase stays an EXPENSE: another type would leave the plan on a credit.
+	 * - Once the plan billed an installment (a row, or currentMonth past the imported
+	 *   ones), has a payoff request or is no longer ACTIVE, its schedule is fixed: 400.
+	 * - Otherwise the edit is allowed; the caller recomputes the plan terms. Returns it.
+	 */
+	private async assertPlanTermsEditable(
+		tx: Prisma.TransactionClient,
+		transaction: Transaction,
+		dto: UpdateTransactionDto,
+	): Promise<InstallmentPlan> {
+		if (dto.type !== undefined && dto.type !== transaction.type) {
+			throw new BadRequestException(
+				"The purchase of an installment plan must stay an EXPENSE. Delete it and record it again instead",
+			);
+		}
+		const plan = await tx.installmentPlan.findUnique({
+			where: { transactionId: transaction.id },
+			include: { _count: { select: { installments: true } } },
+		});
+		if (!plan) {
+			throw new NotFoundException("Installment plan not found");
+		}
+		const billed = plan._count.installments > 0 || plan.currentMonth > plan.importedMonths;
+		if (billed || plan.payoffRequestedAt !== null || plan.status !== "ACTIVE") {
+			throw new BadRequestException(
+				"The installment plan of this purchase already billed installments, has a payoff request " +
+					"or is no longer active, so its amount, date, account and type can no longer change. " +
+					"Only non-financial fields (description, category, note) can be edited",
+			);
+		}
+		const { _count, ...unbilled } = plan;
+		return unbilled;
 	}
 
 	/** Row lock on the plan, the same one recordRefund takes before summing refunds. */
@@ -909,40 +982,54 @@ export class TransactionsService {
 			return;
 		}
 
-		const principal = new Prisma.Decimal(dto.amount);
-		let monthlyAmount: Prisma.Decimal;
-		let interestRate: Prisma.Decimal | null;
-
-		if (dto.msiType === "MSCI") {
-			if (dto.msiRate === undefined || dto.msiRate === null || dto.msiRate <= 0) {
-				throw new BadRequestException(
-					"msiRate is required for MSCI plans and must be an annual rate greater than 0 (0.24 = 24% annual)",
-				);
-			}
-			const rate = new Prisma.Decimal(dto.msiRate);
-			monthlyAmount = this.calculationService.calculateMsciMonthlyAmount(
-				principal,
-				rate,
-				dto.msiMonths,
-			);
-			interestRate = rate;
-		} else {
-			monthlyAmount = principal.div(dto.msiMonths);
-			interestRate = null;
-		}
-
 		await tx.installmentPlan.create({
 			data: {
 				transactionId,
 				type: dto.msiType,
 				totalMonths: dto.msiMonths,
 				currentMonth: 0,
-				monthlyAmount: monthlyAmount.toDecimalPlaces(2),
-				interestRate: interestRate ? interestRate.toDecimalPlaces(4) : null,
-				amortization: "FRENCH",
+				...this.installmentPlanTerms(dto.amount, dto.msiType, dto.msiMonths, dto.msiRate),
 				status: "ACTIVE",
 			},
 		});
+	}
+
+	/**
+	 * Terms of a plan for a purchase amount (creation, and edits of a purchase whose plan
+	 * billed nothing yet). MSI: amount / months, no rate. MSCI: FRENCH fixed payment
+	 * (calculateMsciMonthlyAmount) at the annual rate, required and > 0 (400 otherwise).
+	 */
+	private installmentPlanTerms(
+		amount: Decimal | number,
+		type: InstallmentPlanType,
+		totalMonths: number,
+		annualRate: Decimal | number | null | undefined,
+	): {
+		monthlyAmount: Decimal;
+		interestRate: Decimal | null;
+		amortization: InstallmentAmortization;
+	} {
+		const principal = new Decimal(amount);
+		if (type !== "MSCI") {
+			return {
+				monthlyAmount: principal.div(totalMonths).toDecimalPlaces(2),
+				interestRate: null,
+				amortization: "FRENCH",
+			};
+		}
+		if (annualRate === undefined || annualRate === null || new Decimal(annualRate).lte(0)) {
+			throw new BadRequestException(
+				"msiRate is required for MSCI plans and must be an annual rate greater than 0 (0.24 = 24% annual)",
+			);
+		}
+		const rate = new Decimal(annualRate);
+		return {
+			monthlyAmount: this.calculationService
+				.calculateMsciMonthlyAmount(principal, rate, totalMonths)
+				.toDecimalPlaces(2),
+			interestRate: rate.toDecimalPlaces(4),
+			amortization: "FRENCH",
+		};
 	}
 
 	/**
