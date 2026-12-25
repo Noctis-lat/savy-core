@@ -371,6 +371,10 @@ model CreditCard {
   // Default account used to pay this card (optional, set by the user)
   paymentAccountId   String? @map("payment_account_id")
 
+  // A PAYMENT that clears the whole card balance pays off every ACTIVE installment plan.
+  // false: plans keep billing and the overpayment stays as saldo a favor (issuers differ)
+  autoPayOffPlans    Boolean  @default(true) @map("auto_pay_off_plans")
+
   // Soft delete
   isActive           Boolean  @default(true) @map("is_active")
 
@@ -436,6 +440,12 @@ model InstallmentPlan {
   status        InstallmentPlanStatus @default(ACTIVE)
   // PAYMENT that settled the plan early (PAID_OFF); reverted when that payment is undone
   paidOffByTransactionId String?        @map("paid_off_by_transaction_id")
+  // PAID_OFF plans: date the payoff took effect (the stamping payment's date, or the cut that
+  // billed a requested payoff). Releases the financed principal; cleared when the plan reopens
+  paidOffAt     DateTime?             @map("paid_off_at")
+  // Installments skipped by cuts that passed while the plan was paid off; billed at the next
+  // cut together with its own installment when the plan reopens, then reset to 0
+  missedInstallments Int              @default(0) @map("missed_installments")
   // Early payoff requested by the user: the next cut bills the remaining principal as the
   // final installment and the plan becomes PAID_OFF. Kept afterwards as the audit trail
   payoffRequestedAt DateTime?           @map("payoff_requested_at")

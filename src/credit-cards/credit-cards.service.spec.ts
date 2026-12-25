@@ -32,6 +32,7 @@ function makeCard(over: Record<string, unknown> = {}) {
 		annualFee: new Decimal(0),
 		annualFeeMonth: null,
 		lateFee: new Decimal(0),
+		autoPayOffPlans: true,
 		paymentDay: null,
 		createdAt: new Date("2026-01-01T00:00:00.000Z"),
 		updatedAt: new Date("2026-01-01T00:00:00.000Z"),
@@ -632,6 +633,39 @@ describe("CreditCardsService — create and update", () => {
 		] as const) {
 			const errors = await validate(plainToInstance(UpdateCreditCardDto, dto));
 			expect(errors.length === 0).toBe(valid);
+		}
+	});
+
+	it("stores autoPayOffPlans on create and update and returns it", async () => {
+		const base = { accountId: "acct-1", creditLimit: 50000, cutDay: 5, paymentDay: 25 };
+		const created = await service.create("p1", {
+			...base,
+			interestRate: 0.36,
+			autoPayOffPlans: false,
+		});
+		expect(prisma.creditCard.create.mock.calls[0][0].data.autoPayOffPlans).toBe(false);
+		expect(created.autoPayOffPlans).toBe(false);
+
+		// Omitted on create: the column default (true) applies
+		await service.create("p1", { ...base, interestRate: 0.36 });
+		expect(prisma.creditCard.create.mock.calls[1][0].data).not.toHaveProperty("autoPayOffPlans");
+
+		const updated = await service.update("card-1", "p1", { autoPayOffPlans: true });
+		expect(prisma.creditCard.update.mock.calls[0][0].data).toEqual({ autoPayOffPlans: true });
+		expect(updated.autoPayOffPlans).toBe(true);
+
+		for (const [dto, valid] of [
+			[{ autoPayOffPlans: false }, true],
+			[{ autoPayOffPlans: true }, true],
+			[{ autoPayOffPlans: null }, false],
+			[{ autoPayOffPlans: "false" }, false],
+		] as const) {
+			const update = await validate(plainToInstance(UpdateCreditCardDto, dto));
+			expect(update.length === 0).toBe(valid);
+			const create = await validate(
+				plainToInstance(CreateCreditCardDto, { ...base, interestRate: 0.36, ...dto }),
+			);
+			expect(create.length === 0).toBe(valid);
 		}
 	});
 

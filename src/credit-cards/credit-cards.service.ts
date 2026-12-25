@@ -277,6 +277,7 @@ export class CreditCardsService {
 				...(dto.annualFee !== undefined ? { annualFee: dto.annualFee } : {}),
 				...(dto.annualFeeMonth !== undefined ? { annualFeeMonth: dto.annualFeeMonth } : {}),
 				...(dto.lateFee !== undefined ? { lateFee: dto.lateFee } : {}),
+				...(dto.autoPayOffPlans !== undefined ? { autoPayOffPlans: dto.autoPayOffPlans } : {}),
 				...(dto.paymentAccountId ? { paymentAccountId: dto.paymentAccountId } : {}),
 			},
 			include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },

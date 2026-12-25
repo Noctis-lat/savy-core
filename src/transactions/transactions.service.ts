@@ -1314,6 +1314,10 @@ export class TransactionsService {
 	 * as PAID_OFF and stamped with the payment, so undoing the payment can reopen it.
 	 * PAID_OFF plans stop billing installments and are excluded from PNGI.
 	 *
+	 * Per-card setting: a card with autoPayOffPlans = false never pays its plans off
+	 * here; they keep billing and the overpayment stays as saldo a favor. Changing the
+	 * setting does not reopen plans already paid off.
+	 *
 	 * The balance is read back inside the same Prisma transaction, after applyBalance.
 	 */
 	private async payOffInstallmentPlans(
@@ -1325,6 +1329,13 @@ export class TransactionsService {
 			select: { balance: true },
 		});
 		if (!current || new Decimal(current.balance).gt(0)) {
+			return;
+		}
+		const card = await tx.creditCard.findFirst({
+			where: { accountId: payment.destinationAccountId },
+			select: { autoPayOffPlans: true },
+		});
+		if (card?.autoPayOffPlans === false) {
 			return;
 		}
 
