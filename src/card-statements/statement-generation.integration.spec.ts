@@ -982,6 +982,33 @@ describe("Installment transactions billed at each cut (integration)", () => {
 		expect(row2.installmentInterest?.toFixed(2)).toBe("201.95");
 		expect(row2.installmentIva?.toFixed(2)).toBe("32.31");
 	});
+
+	it("never bills an empty installment: a plan amortized early completes instead", async () => {
+		const store = new FakeStore(new Decimal(0));
+		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		// Legacy data: a mensualidad far above the French 4,161.06 amortizes it in 2 of 3
+		const plan = store.addPlan(purchase.id, {
+			type: "MSCI",
+			amortization: "FRENCH",
+			totalMonths: 3,
+			monthlyAmount: new Decimal(7000),
+			interestRate: new Decimal("0.24"),
+		});
+		const { service } = await buildHarness(store);
+
+		await generateAt(service, new Date(2026, 9, 16));
+		await generateAt(service, new Date(2026, 10, 16));
+		expect(plan).toMatchObject({ status: "ACTIVE", currentMonth: 2 });
+
+		await generateAt(service, new Date(2026, 11, 16));
+
+		const rows = installmentRows(store);
+		expect(rows.map((r) => [r.installmentNumber, r.amount.toFixed(2)])).toEqual([
+			[1, "7000.00"],
+			[2, "5344.80"],
+		]);
+		expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 3 });
+	});
 });
 
 describe("Early payoff of a single plan billed at the next cut (integration)", () => {
