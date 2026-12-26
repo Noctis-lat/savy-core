@@ -3,7 +3,7 @@
 Plan to make the credit card module behave like a real Mexican credit card (Banxico, CONDUSEF, LTOSF, LIVA).
 This document tracks what has shipped and what is left.
 
-Last updated: 2026-12-23 · `main` @ `9d7d397`
+Last updated: 2026-12-26 · `main` @ `97d2967` (statement reconciliation on branch `feat/statement-reconciliation`)
 
 Research backing this plan: `docs/reports/Funcionamiento tarjetas de crédito México.md` (source notes in `docs/research_notes/Funcionamiento tarjetas de crédito México/`).
 
@@ -22,12 +22,17 @@ Research backing this plan: `docs/reports/Funcionamiento tarjetas de crédito M�
 | PR5 | `2868586`, `54d2c3a` | `lastStatement.installmentPlans` imports MSI/MSCI plans that are already running (`importedMonths`). | `20261218110000` |
 | PR6 | `ee62707` | Cash advances: `cashAdvanceFeeRate` fee + IVA, interest from day one with no grace period, over-limit check on transfers and payments drawn from a card. | `20261218130000` |
 | PR7 | `3d1f203` | Automatic fees: annual fee (once per year, in `annualFeeMonth`) and late payment fee (capped at the unpaid minimum). Generated and imported statements can no longer be hard-deleted. | `20261218150000` |
-| PR8 (MSCI) | branch `feat/msci-french-amortization` (not merged yet) | MSCI plans amortize with the French method (annual / 12) and bill 16% IVA on each period's interest on top of the fixed installment. Existing MSCI plans are marked `LEGACY_FLAT` and keep billing as before. | `20261222120000` (not applied yet) |
-| PR8 (payoff) | branch `feat/installment-plan-payoff` (not merged yet) | Early payoff of a single MSI/MSCI plan: the user requests it and the next cut bills the remaining principal as the final installment; the plan becomes `PAID_OFF`. | `20261223120000` (not applied yet) |
-| PR8 (refund) | branch `feat/installment-plan-refund` (not merged yet) | Refunds of an MSI/MSCI purchase: a credit on the card linked to the plan; a full refund cancels the plan (`CANCELLED`, `cancelledAt`), a partial refund leaves it unchanged. | `20261224120000` (not applied yet) |
-| PR9 (partial PNGI) | branch `feat/partial-pngi-interest-mode` (not merged yet) | Per-card `partialPngiInterestMode`: `WHOLE_BALANCE` (default, previous behavior) or `UNPAID_PORTION`, where on-time payments toward a partly paid PNGI count from the first day of the period. | `20261226120000` (not applied yet) |
+| PR8 (MSCI), PR #1 | `c344257`, `0667cd6`, `f975149` | MSCI plans amortize with the French method (annual / 12) and bill 16% IVA on each period's interest on top of the fixed installment. Existing MSCI plans are marked `LEGACY_FLAT` and keep billing as before. | `20261222120000` |
+| PR8 (payoff), PR #2 | `d47f9a0`, `d19d4fa`, `15f4ad2` | Early payoff of a single MSI/MSCI plan: the user requests it and the next cut bills the remaining principal as the final installment; the plan becomes `PAID_OFF`. | `20261223120000` |
+| PR8 (refund), PR #3 | `98de9c4`, `c0f7018`, `c954863` | Refunds of an MSI/MSCI purchase: a credit on the card linked to the plan; a full refund cancels the plan (`CANCELLED`, `cancelledAt`), a partial refund leaves it unchanged. | `20261224120000` |
+| PR8 (follow-ups), PR #4 | `59cfe93`, `6647fb1`, `166d5ae`, `8a23040`, `7b655ff`, `c10e34a` | Imported plan validation, no empty installment rows, MSCI rate bounds, re-stamp only to PAYMENTs, plan purchase edits kept in sync. | — |
+| PR8 (auto payoff), PR #5 | `49410e4`, `045a92e`, `9e3797a`, `8e5bc1c` | Per-card `autoPayOffPlans`, stored `paidOffAt`, catch-up of installments skipped while a plan was paid off. | `20261225120000` |
+| PR8 (status at cut), PR #6 | `f91d54f`, `a0d5d63`, `062460c`, `b69275a` | Plans billed by their status at the cut; card payments dated after today rejected. | — |
+| Cleanup, PR #7 | `87c4e16` | Stale credit card flag comment and stale accounts type test. | — |
+| PR9 (partial PNGI), PR #8 | `d92d00b`, `7bb4377`, `97d2967` | Per-card `partialPngiInterestMode`: `WHOLE_BALANCE` (default, previous behavior) or `UNPAID_PORTION`, where on-time payments toward a partly paid PNGI count from the first day of the period. | `20261226120000` |
+| PR9 (reconciliation) | branch `feat/statement-reconciliation` (not merged yet) | Real bank figures of a generated statement with a snapshot of the computed figures and per-field differences; optional adoption of the bank PNGI, minimum payment and due date on the latest statement. The balance is never adjusted. | `20261227120000` (not applied yet) |
 
-All migrations up to PR7 are applied to the Supabase database. The backfill was run with `--apply` after PR3. A dry-run after every later step reported 0 diffs.
+All migrations up to PR #8 (`20261226120000`) are applied to the Supabase database. The backfill was run with `--apply` after PR3. A dry-run after every later step reported 0 diffs.
 
 ### 1.1 Validation against research
 
@@ -46,7 +51,7 @@ Confirmed by cited sources:
 
 Contradicted by evidence:
 
-- **MSCI formula** `P/n + P·rate/n`: inconsistent with any plausible bank method. Replaced for new plans on `feat/msci-french-amortization` (see PR8).
+- **MSCI formula** `P/n + P·rate/n`: inconsistent with any plausible bank method. Replaced for new plans in PR #1 (see PR8).
 - **Payment waterfall**: paying exactly "minimum + installments" leaves the installment unpaid in the stored breakdown. Money figures are unaffected (they use totals); see "Payment application order" in the backlog.
 - **Cash-advance interest** not reduced by same-period repayments: BBVA accrues on the daily unpaid cash balance (see Known limitations).
 
@@ -54,7 +59,7 @@ Contradicted by evidence:
 
 ## 2. Remaining backend work
 
-### PR8 — Installment plans (next)
+### PR8 — Installment plans (shipped)
 
 - **MSCI amortization — shipped in PR #1 (`c344257`, `0667cd6`, `f975149`; migration `20261222120000_msci_french_amortization`, applied).**
   - Before: `calculateMsciMonthlyAmount` returned `P/n + P·rate/n`, so total interest was always `P × rate` regardless of term.
@@ -82,7 +87,7 @@ Contradicted by evidence:
     - `msiRate` (purchases) and `installmentPlans[].interestRate` (imports) are documented as ANNUAL rates; `msiRate` is required and > 0 for MSCI (400 otherwise).
     - Tests cover 12,000 / 24% / 6 (2,142.31; 2,180.71 → 2,149.03), `r = 0`, last-installment closing, imported start offset, and LEGACY_FLAT plans keeping the old numbers.
   - Open point: real statements may bill period interest as annual / 360 × days (CONDUSEF format) instead of the simulator's annual / 12; we use annual / 12 for the schedule.
-- **Early payoff of a single plan — shipped on branch `feat/installment-plan-payoff` (migration `20261223120000_installment_plan_payoff_request`, not applied yet).**
+- **Early payoff of a single plan — shipped in PR #2 (`d47f9a0`, `d19d4fa`, `15f4ad2`; migration `20261223120000_installment_plan_payoff_request`, applied).**
   - Sources: CONDUSEF notes some banks require an explicit request (otherwise the extra payment stays as saldo a favor); Nu allows prepaying and unaccrued interest is saved ("prepaying saves interest").
   - Endpoints (`:id` = CreditCard id; each one generates the card's missing statements first, so a request never lands on a cut that already passed):
     - `GET /credit-cards/:id/installment-plans`: ACTIVE plans, oldest purchase first, with billed/remaining installments, `remainingPrincipal` (the payoff amount) and `payoffRequestedAt`.
@@ -92,13 +97,13 @@ Contradicted by evidence:
   - Statement detail: the payoff row closes every installment left (billed = total; paid = total once its statement is paid). Backfill: `plansAsOfCut` keeps `payoffRequestedAt` (the payoff cut recomputes as a payoff) and treats a plan whose final row was billed before the cut as fully billed.
   - **Assumption (principal only):** unaccrued future MSCI interest and the interest of the current period are not charged. Unverified whether banks charge the interest accrued since the last cut.
   - Auto payoff interplay: if a payment clears the card before the cut, `payOffInstallmentPlans` marks the plan `PAID_OFF` and the request is moot (not billed). If that payment is undone and the plan reopens, `payoffRequestedAt` is still set, so the next cut bills the payoff. Accepted.
-- **Auto payoff when the whole balance reaches 0 — per-card setting, shipped on branch `feat/auto-payoff-settings` (migration `20261225120000_installment_plan_payoff_settings`, not applied yet; the same migration adds `InstallmentPlan.paidOffAt` and `missedInstallments`, below).**
+- **Auto payoff when the whole balance reaches 0 — per-card setting, shipped in PR #5 (`49410e4`, `045a92e`; migration `20261225120000_installment_plan_payoff_settings`, applied; the same migration adds `InstallmentPlan.paidOffAt` and `missedInstallments`, below).**
   - Issuers differ (some keep billing the plans, BBVA nets the saldo a favor), so `CreditCard.autoPayOffPlans` (default `true`, the previous behavior) decides it. Exposed as an optional boolean in `POST /credit-cards` and `PATCH /credit-cards/:id`, and in every card response.
   - `true`: a `PAYMENT` that leaves the card balance at `<= 0` pays off every ACTIVE plan of the card (`payOffInstallmentPlans`). `false`: plans keep billing their installments and the overpayment stays as saldo a favor that covers them.
   - Changing the setting is not retroactive: plans already paid off stay `PAID_OFF`, and undoing their payment still reopens them.
-  - **Payoff date (`InstallmentPlan.paidOffAt`).** The financed principal of a `PAID_OFF` plan used to be released in the ADB walk at `updatedAt`, which any later write moved (e.g. the re-stamp). Now `paidOffAt` stores it: the stamping PAYMENT's date for an automatic payoff (the re-stamp in `reassignPaidOffPlans` only moves `paidOffByTransactionId` and keeps `paidOffAt`; a reopen clears it; `missedInstallments` is kept since `fix/plan-status-at-cut`, see below), and the cut's `periodEnd` for a requested payoff billed at that cut. `financedPrincipalForPeriod` releases at `paidOffAt` (`updatedAt` only for legacy rows without it) and the backfill (`plansAsOfCut`) keeps it. Migration backfill: automatic payoffs take the date of their `paid_off_by_transaction_id` payment; requested payoffs take the date of their final `INSTALLMENT` row (numbered `total_months`); a payoff closed without a row stays null (nothing left to release).
+  - **Payoff date (`InstallmentPlan.paidOffAt`).** The financed principal of a `PAID_OFF` plan used to be released in the ADB walk at `updatedAt`, which any later write moved (e.g. the re-stamp). Now `paidOffAt` stores it: the stamping PAYMENT's date for an automatic payoff (the re-stamp in `reassignPaidOffPlans` only moves `paidOffByTransactionId` and keeps `paidOffAt`; a reopen clears it; `missedInstallments` is kept since PR #6, see below), and the cut's `periodEnd` for a requested payoff billed at that cut. `financedPrincipalForPeriod` releases at `paidOffAt` (`updatedAt` only for legacy rows without it) and the backfill (`plansAsOfCut`) keeps it. Migration backfill: automatic payoffs take the date of their `paid_off_by_transaction_id` payment; requested payoffs take the date of their final `INSTALLMENT` row (numbered `total_months`); a payoff closed without a row stays null (nothing left to release).
 - **Missed installment — verified, no change needed.** C34 3.10: an unpaid installment rolls into the revolving balance (ordinary-interest base next period) and future installments cannot be accelerated before the credit is past due. Savy already does this: `currentMonth` advances at each cut, so the billed principal leaves `remainingPrincipal` and an unpaid installment stays in `account.balance` as revolving (PNGI, minimum, ADB); future installments are never accelerated.
-- **Cancel / refund an MSI or MSCI purchase — shipped on branch `feat/installment-plan-refund` (migration `20261224120000_installment_plan_refunds`, not applied yet).**
+- **Cancel / refund an MSI or MSCI purchase — shipped in PR #3 (`98de9c4`, `c0f7018`, `c954863`; migration `20261224120000_installment_plan_refunds`, applied).**
   - **No primary source** covers how banks treat billed vs unbilled installments or partial refunds of a plan. **Product decision (2026-12-24):**
     - **Full refund** (the cumulative refunds reach the purchase amount): the plan becomes `CANCELLED`, effective at the refund date (`InstallmentPlan.cancelledAt`), and stops billing installments and MSCI interest/IVA. Installments already billed stay on their statements; if they were paid, the difference ends up as saldo a favor. **MSCI interest already billed is not refunded.**
     - **Partial refund**: a credit to the card linked to the plan; the plan keeps billing unchanged (the credit behaves as saldo a favor). No schedule recomputation.
@@ -114,13 +119,13 @@ Contradicted by evidence:
   - Auto payoff: like any INCOME into a card, a refund never triggers `payOffInstallmentPlans` (only PAYMENTs do), even if it leaves the balance ≤ 0. The other plans keep billing; the saldo a favor covers them.
   - Statements: generation does not bill CANCELLED plans; `financedPrincipalForPeriod` releases their principal at `cancelledAt` (`updatedAt` only for legacy CANCELLED rows without it). A refund before the previous due date counts as an on-time credit ("pagos y abonos") like any refund. Statement detail: a CANCELLED plan keeps its billed/paid counts, `remainingInstallments` and `remainingAmount` are 0, `status` = `CANCELLED`. Backfill: `plansAsOfCut` keeps a plan cancelled on or before the cut (released at `cancelledAt`); earlier cuts billed it as ACTIVE. 0 diffs for refunded and non-refunded plans.
   - Refund rows are system-managed: `PATCH /transactions/:id` returns 400. `DELETE /transactions/:id` is allowed only while no cut was generated on or after the refund date (pending cuts are generated first); it reverses the credit and reopens a plan it had cancelled (ACTIVE, `cancelledAt = null`; a payoff request pending at cancellation is billed again at the next cut). Deleting or editing (`PATCH`) the purchase of a plan with refunds returns 400 (delete the refunds first), and so does editing the purchase of a CANCELLED plan. `refundedPlanId` uses `onDelete: SetNull`, so a refund that loses its plan stays as an ordinary credit.
-- **Reverting `PAID_OFF` — catch-up shipped on branch `feat/auto-payoff-settings` (same migration `20261225120000_installment_plan_payoff_settings`).** A plan reopened after its stamping payment is undone used to skip the installments of the cuts that passed while it was paid off, so it ended late.
+- **Reverting `PAID_OFF` — catch-up shipped in PR #5 (`9e3797a`, `8e5bc1c`; same migration `20261225120000_installment_plan_payoff_settings`, applied).** A plan reopened after its stamping payment is undone used to skip the installments of the cuts that passed while it was paid off, so it ended late.
   - On reopen (`reassignPaidOffPlans` → `reopenPaidOffPlans`), `InstallmentPlan.missedInstallments` = `max(eligible − billed, 0)`: eligible = the card's active, non-imported statements that should have billed the plan (cut on or after the purchase date, generated after the plan existed); billed = the plan's `INSTALLMENT` rows on those same statements. Catch-up rows live on the catch-up statement and the skipped ones stay empty, so counting "statements without a row" would bill them again on every later reopen (12-month MSI: S1 bills 1; payoff; S2, S3 skipped; reopen → 2; S4 bills 2-4; payoff; S5 skipped; reopen → 5 − 4 = 1, not 3). It is recomputed, not accumulated, so several payoff/reopen rounds and backdated payments never double-count. Capped at `totalMonths − currentMonth − 1` so the next cut's own installment still fits. `paidOffAt` and the stamp are cleared.
   - The next cut bills `1 + missedInstallments` rows (`periodCharges`), numbered `currentMonth + 1` onwards and never past `totalMonths`, each charged by its own number (FRENCH MSCI interest + IVA per installment, added to the debt per row), then resets `missedInstallments` to 0. The plan ends at its original final cut: the rows equal those of a plan never paid off. A due payoff request bills its single final row instead (it already settles the missed installments).
   - PNGI and the statement balance sum every row billed at the cut (`remainingBalance` stays the principal not billed before the cut, so each row counts once); `minPaymentWithInstallments`, the payment waterfall and budgets pick the rows up like any installment. Statement detail: one entry per row (`buildInstallmentDetail` already counts each row). Backfill: `plansAsOfCut` rebuilds `missedInstallments` as the plan's rows at that cut − 1 (0 diffs).
   - Cuts not generated yet when the payment is undone are not counted: the plan is ACTIVE again when they are generated, so they bill it normally.
   - Limitation kept: the backfill reconstructs the cuts that skipped a reopened plan as financed for the whole period (its `paidOffAt` is cleared on reopen), so recomputing them may lower their interest (never raises it).
-- **Follow-up fixes — shipped on branch `fix/installment-plan-followups` (no migration).**
+- **Follow-up fixes — shipped in PR #4 (`59cfe93`, `6647fb1`, `166d5ae`, `8a23040`, `7b655ff`, `c10e34a`; no migration).**
   - Imported plans (`lastStatement.installmentPlans`): a `monthlyAmount` that pays the plan off before its last installment returns 400. FRENCH MSCI: the schedule balance after `totalMonths − 1` installments is 0. MSI bills the stored `monthlyAmount` every month, so it must match the purchase: `|monthlyAmount × totalMonths − originalAmount| > totalMonths × 0.01` returns 400 (catches over- and under-billing, tolerates one cent of rounding per installment).
   - Billing guard: generation never creates an `INSTALLMENT` row of 0. A plan that owes nothing at a cut (legacy data) closes instead: `COMPLETED` (`PAID_OFF` for a due payoff) with `currentMonth = totalMonths`.
   - `msiRate` bounds (`0`–`9.9999`, 4 decimals) apply only when `msiType = MSCI`; for MSI it is ignored (never validated, never stored: `interestRate` stays null). A missing or 0 MSCI rate is still a 400 from the service.
@@ -132,7 +137,7 @@ Contradicted by evidence:
     - a `LEGACY_FLAT` plan cannot change its amount (it would silently switch to FRENCH): 400, delete and recreate the purchase;
     - otherwise the edit goes through and a new amount recomputes the plan in the same transaction, like creation (`installmentPlanTerms`): MSI `amount / totalMonths`, MSCI French payment at the plan's rate (`amortization = FRENCH`).
   - Tests added: a full 6-cut lifecycle of 12,000 / 24% / 6 through generation (fixed 2,142.31; due 2,180.71 → 2,149.03; Σ interest + IVA = 990.47 added to the debt; plan `COMPLETED` at 0), and a payment waterfall with LEGACY_FLAT (null IVA) and FRENCH MSCI rows on one statement (MSCI bucket = Σ amount + IVA).
-- **Plans billed by their status at the cut — shipped on branch `fix/plan-status-at-cut` (no migration).**
+- **Plans billed by their status at the cut — shipped in PR #6 (`f91d54f`, `a0d5d63`, `062460c`, `b69275a`; no migration).**
   - Bug: generation billed only plans whose CURRENT status was `ACTIVE`. Cuts are lazy (generated once their local day is over), and `POST /transactions` accepts a future `date`, so a PAYMENT recorded before a cut and dated after it (e.g. recorded Oct 10, dated Oct 20, cut Oct 15) cleared the card, `payOffInstallmentPlans` set `PAID_OFF` with `paidOffAt` = Oct 20, and the Oct 15 cut generated later skipped the plan: no installment row, the whole unbilled principal counted as revolving in PNGI and the minimum payment, and the plan lost an installment. Refunds cannot trigger it through the API (date not in the future, after the last cut, pending cuts generated first); the CANCELLED rule is defensive.
   - Fix (`isBillableAtCut`): at the cut ending `E`, plans `ACTIVE`, `PAID_OFF` with `paidOffAt > E` and `CANCELLED` with `cancelledAt > E` are billed exactly like `ACTIVE` ones (rows, FRENCH MSCI interest and IVA, balance increments, catch-up `missedInstallments`), count as `ACTIVE` in PNGI / revolving / minimum payment, and advance `currentMonth`. They keep their status while installments remain (undoing the payment or refund can still reopen them) and their `paidOffAt` / `cancelledAt`, so the principal left after this billing is released then (`financedPrincipalForPeriod` reads the post-billing `currentMonth`: nothing is counted twice). A due payoff request of such a `PAID_OFF` plan is written like on time: `paidOffAt = periodEnd`, stamp cleared. Rows without `paidOffAt` / `cancelledAt` (legacy) and closes on or before the cut keep the old rule (not billed). Manual payoff unchanged.
   - Backfill: `plansAsOfCut` marks every plan without a row at the cut `billedAtCut = false`, so statements generated before this fix (which skipped such plans) keep their figures; statements generated after it recompute with 0 figure diffs.
@@ -147,7 +152,7 @@ Contradicted by evidence:
   - BBVA uses **TIIE de Fondeo + 52 points**, not TIIE 28. Support a reference series per card.
   - Banxico SIE series: SF331451 (TIIE de Fondeo), SF43783 (TIIE 28). IDs inferred from SIE metadata, not verified.
   - LTOSF 18 Bis 3: changes that follow the reference rate need no notice. The reset date within a period is unverified; use the value at cut (configurable).
-- **Partial-PNGI interest mode — shipped on branch `feat/partial-pngi-interest-mode` (migration `20261226120000_credit_card_partial_pngi_interest_mode`, not applied yet).**
+- **Partial-PNGI interest mode — shipped in PR #8 (`d92d00b`, `7bb4377`, `97d2967`; migration `20261226120000_credit_card_partial_pngi_interest_mode`, applied).**
   - The earlier "per-issuer interest mode" premise was wrong: Nu charges interest on the whole period's daily balance, not from the due date. What varies is the treatment of a partial PNGI payment: interest on the whole ADB vs only on the unpaid part.
   - `CreditCard.partialPngiInterestMode` (enum `PartialPngiInterestMode`, default `WHOLE_BALANCE`, the previous behavior). Optional in `POST /credit-cards` and `PATCH /credit-cards/:id` (invalid value or `null` → 400), returned in every card response.
   - `WHOLE_BALANCE`: when the interest trigger fires, interest accrues on every daily balance of the period (unchanged, byte-identical figures).
@@ -167,10 +172,19 @@ Contradicted by evidence:
     - A due day after the next cut puts on-time credits outside the period's transactions: they cannot be shifted and keep their own date in the next period's walk.
     - Installment plan refunds (`refundedPlanId` set) are never shifted: the release of the plan's financed principal stays on the refund date, so shifting the credit alone would lower the revolving ADB without any revolving payment. They keep their own date and still count toward the trigger. Ordinary refunds (an `INCOME` to the card without `refundedPlanId`) are shifted like any payment.
 - **Moratorium interest (low priority).** Base is only the unpaid minimum payments until the credit is past due (C34 3.11). Cannot coexist with the late fee in the same period (C22/2010 4.d). BBVA lists it as "No aplica"; Nu uses only a late fee.
-- **Reconciliation.**
-  - Let the user enter the real bank statement figures for a cut (CONDUSEF §5/§7/§13/§19/§20 give the fields).
-  - Store the difference against the computed figures; optionally adopt the bank's figures, as with imported statements.
+- **Reconciliation — shipped on branch `feat/statement-reconciliation` (migration `20261227120000_statement_reconciliation`, not applied yet).**
+  - New `StatementReconciliationModule` (`src/statement-reconciliation/`, own module because `TransactionsModule` imports `CardStatementsModule`) and table `statement_reconciliations`, one row per statement (`statementId` unique, cascade on statement delete). `isImported` is not reused: it drives the next statement's `isEstimated`, the plan reopen count and the import `paidAmount` reset.
+  - Endpoints (`:id` = CardStatement id, owned by the profile, 404 otherwise):
+    - `PUT /card-statements/:id/reconciliation` with `{ balance, noInterestPayment, minPayment, paymentDueDate, interestAmount?, interestIva?, fees?, notes? }` (CONDUSEF §5/§7/§13/§19/§20 fields). Only active generated statements (imported, inactive or manual → 400). `paymentDueDate` is `YYYY-MM-DD`, stored as the start of the local day in the profile timezone (generation's convention), after the cut and before the next cut (400). The first PUT snapshots the computed `balance`, `noInterestPayment`, `minPayment`, `paymentDueDate` and `interestAmount`; a replace keeps that snapshot and clears omitted optional figures. 400 while adopted (undo first).
+    - `GET /card-statements/:id/reconciliation`: `bank`, `computed`, `differences` (bank − computed, numbers; `paymentDueDays` in local days; `interestAmount` = bank interest + bank IVA − computed interest, which already includes IVA, null when the bank interest was not entered), `isAdopted`, `adoptedAt`.
+    - `POST /card-statements/:id/reconciliation/adopt`: generates the card's missing statements first (same transaction, card account row locked), then requires the statement to be the latest active one of its card (400 otherwise: later cuts were generated from the figures in place) and not already adopted. Copies the bank PNGI, minimum payment and due date onto the statement (balance and interest untouched), refreshes the snapshot from the statement right before adoption (so undo restores exactly what was replaced), sets `adoptedAt` and re-applies its payments from scratch (`TransactionsService.reapplyStatementPayments`: clears their breakdowns, `paidAmount` 0, re-applies the window oldest first with the payment routine, so `remainingBalance`, `isPaid` and the status follow the bank PNGI). The next period's interest trigger and late fee read the adopted figures from the stored statement.
+    - `POST /card-statements/:id/reconciliation/undo-adopt`: same latest-statement rule; restores the snapshot figures, clears `adoptedAt`, re-applies the payments.
+    - `DELETE /card-statements/:id/reconciliation`: 400 while adopted.
+  - Statement responses (`GET /card-statements`, `/:id`, `PATCH`, `/activate`) add `isReconciled` and `reconciliation: { isAdopted, balanceDifference } | null`.
+  - **The balance is never adjusted.** A balance difference caused by movements is fixed by recording the missing movement (a purchase, a payment, a fee); bank charges Savy did not compute stay as a shown difference (follow-up below).
+  - Backfill: a statement with an adopted reconciliation is not recomputed (figures and `INTEREST_CHARGE` row frozen) and acts as the previous statement with its stored figures; its `paidAmount` restarts at 0 and its payments are re-applied like every other statement's. A reconciliation that is not adopted does not freeze anything: the statement is recomputed normally and the snapshot stays as recorded.
   - Expected mismatch causes: operation vs posting date, FX settlement, rounding per line, IVA basis (real vs nominal interest), provisional dispute credits.
+  - **Follow-up: adjustment row for bank charges (interest/IVA/fees).** Let the user turn the interest, IVA or fee difference into a system commission row on the statement, so the debt matches the bank without editing the balance.
 
 ### Backlog
 
@@ -193,7 +207,6 @@ Contradicted by evidence:
 - **Tests:**
   - A catch-up cap of 0.
   - MSI validation branches in the plan import.
-  - Pre-existing failure: `accounts.service.spec.ts` › `QueryAccountsDto` "rejects an invalid type value". `SAVINGS` is now a valid type, so the test is stale.
 
 ### Known limitations (accepted)
 
@@ -219,6 +232,7 @@ Contradicted by evidence:
 | Card registration | Optional **last statement** section (`lastStatement`): cut date, saldo deudor total, PNGI, minimum payment, due date, amount paid, payment date, and the list of running MSI/MSCI plans. Warn the user not to also record the same payment as a separate transaction. |
 | Transactions | Show the cash-advance fee row (read-only, `parentTransactionId`). Handle the over-limit 400 on transfers and payments drawn from a card. Card payments dated after today (profile timezone) now return 400; savy-web already caps the date picker at today, so only the error message needs handling. |
 | Statement delete | Permanent delete of generated or imported statements now returns 400 ("deactivate it instead"). |
+| Statement reconciliation | "Compare with bank statement" form on a generated statement (`PUT /card-statements/:id/reconciliation`: saldo deudor total, PNGI, minimum payment, due date `YYYY-MM-DD`, optional interest, IVA, fees and notes); show the per-field differences (`GET .../reconciliation`) and the `reconciliation` summary of each statement. On the latest statement offer "Use the bank's figures" (`POST .../adopt`) and "Undo" (`POST .../undo-adopt`). Explain that the balance is never changed: record the missing movement instead. |
 
 ---
 
@@ -229,7 +243,7 @@ Contradicted by evidence:
   - Run it with the API stopped or off-peak; even a dry-run locks each card's account row until its transaction ends.
   - Always run the dry-run first and review the diff, then `--apply`. A second dry-run must report 0 changes.
   - Since the timezone change it no longer needs `TZ=UTC`.
-  - Imported statements are never recomputed.
+  - Imported statements and statements with adopted bank figures are never recomputed.
   - Known limitation: on cards with plans that were reopened after a payoff, the dry-run may show interest diffs on the cuts the plan skipped while paid off — always lower, never higher. The release date (`paidOffAt`) is cleared on reopen and not stored, so the backfill treats the principal as financed for those whole periods. These diffs are expected; review them and do not `--apply` them blindly.
 
 ```bash
