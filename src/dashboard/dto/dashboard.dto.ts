@@ -413,8 +413,7 @@ class IncomeSourcesSummaryDto implements IncomeSourcesSummary {
 
 	@ApiProperty({
 		example: 35000,
-		description:
-			"Estimated total monthly income (WEEKLY ×4.33, BIWEEKLY ×2.17, MONTHLY ×1, rounded)",
+		description: "Estimated total monthly income (WEEKLY ×4.33, BIWEEKLY ×2, MONTHLY ×1, rounded)",
 	})
 	estimatedMonthlyTotal!: number;
 }
@@ -466,7 +465,7 @@ class RecurringExpensesSummaryDto implements RecurringExpensesSummary {
 	@ApiProperty({
 		example: 1500,
 		description:
-			"Estimated total monthly expense (WEEKLY ×4.33, BIWEEKLY ×2.17, MONTHLY ×1, YEARLY ÷12, rounded)",
+			"Estimated total monthly expense (WEEKLY ×4.33, BIWEEKLY ×2, MONTHLY ×1, YEARLY ÷12, rounded)",
 	})
 	estimatedMonthlyTotal!: number;
 }
