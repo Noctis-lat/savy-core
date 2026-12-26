@@ -208,81 +208,92 @@ export class TransactionsService {
 	}
 
 	async create(profileId: string, dto: CreateTransactionDto): Promise<Transaction> {
-		return this.prisma.$transaction(async (tx) => {
-			const account = await this.validateAccountOwnership(tx, dto.accountId, profileId);
-			this.validateTypeRules(dto.type, dto.destinationAccountId);
+		return this.prisma.$transaction((tx) => this.createWithin(tx, profileId, dto));
+	}
 
-			let destinationAccount: Account | null = null;
-			if (dto.destinationAccountId) {
-				destinationAccount = await this.validateAccountOwnership(
-					tx,
-					dto.destinationAccountId,
-					profileId,
-				);
-				this.validateDestinationType(dto.type, destinationAccount.type);
-			}
+	/**
+	 * `create` inside the caller's transaction: same validations, balance effects,
+	 * installment plan, cash-advance fee and card payment application. Lets other
+	 * modules record a movement atomically with their own reads and row locks.
+	 */
+	async createWithin(
+		tx: Prisma.TransactionClient,
+		profileId: string,
+		dto: CreateTransactionDto,
+	): Promise<Transaction> {
+		const account = await this.validateAccountOwnership(tx, dto.accountId, profileId);
+		this.validateTypeRules(dto.type, dto.destinationAccountId);
 
-			await this.validateCategoryOwnership(tx, dto.categoryId, profileId, dto.type);
-			const date = dto.date ? new Date(dto.date) : new Date();
-
-			// Statements must exist before the payment is stored and its balance effect
-			// applied: generation rebuilds each cut by rolling back the current balance.
-			if (dto.type === "PAYMENT" && destinationAccount?.type === "CREDIT") {
-				await this.assertCardPaymentNotFuture(tx, profileId, date);
-				await this.statementGeneration.generateForAccount(tx, destinationAccount.id);
-			}
-
-			if (this.usesCreditLine(dto)) {
-				await this.validateOverLimit(tx, dto.accountId, dto.amount, account);
-			}
-
-			const transaction = await tx.transaction.create({
-				data: {
-					accountId: dto.accountId,
-					destinationAccountId: dto.destinationAccountId ?? null,
-					categoryId: dto.categoryId ?? null,
-					type: dto.type,
-					amount: dto.amount,
-					description: dto.description,
-					note: dto.note,
-					date,
-					commissionType: dto.commissionType ?? null,
-				},
-			});
-
-			// Installment plan creation
-			if (dto.msiMonths && dto.msiType) {
-				await this.createInstallmentPlan(tx, transaction.id, dto);
-			}
-
-			await this.applyBalance(
+		let destinationAccount: Account | null = null;
+		if (dto.destinationAccountId) {
+			destinationAccount = await this.validateAccountOwnership(
 				tx,
-				dto.type,
-				dto.accountId,
-				dto.destinationAccountId ?? null,
-				dto.amount,
-				1,
-				account.type,
-				destinationAccount?.type ?? null,
+				dto.destinationAccountId,
+				profileId,
 			);
-			await this.createCashAdvanceFee(tx, transaction, account);
+			this.validateDestinationType(dto.type, destinationAccount.type);
+		}
 
-			if (dto.type === "PAYMENT" && dto.destinationAccountId) {
-				const applied = await this.applyCardPayment(
-					tx,
-					{
-						id: transaction.id,
-						date,
-						amount: dto.amount,
-						destinationAccountId: dto.destinationAccountId,
-					},
-					destinationAccount,
-				);
-				return applied ?? transaction;
-			}
+		await this.validateCategoryOwnership(tx, dto.categoryId, profileId, dto.type);
+		const date = dto.date ? new Date(dto.date) : new Date();
 
-			return transaction;
+		// Statements must exist before the payment is stored and its balance effect
+		// applied: generation rebuilds each cut by rolling back the current balance.
+		if (dto.type === "PAYMENT" && destinationAccount?.type === "CREDIT") {
+			await this.assertCardPaymentNotFuture(tx, profileId, date);
+			await this.statementGeneration.generateForAccount(tx, destinationAccount.id);
+		}
+
+		if (this.usesCreditLine(dto)) {
+			await this.validateOverLimit(tx, dto.accountId, dto.amount, account);
+		}
+
+		const transaction = await tx.transaction.create({
+			data: {
+				accountId: dto.accountId,
+				destinationAccountId: dto.destinationAccountId ?? null,
+				categoryId: dto.categoryId ?? null,
+				type: dto.type,
+				amount: dto.amount,
+				description: dto.description,
+				note: dto.note,
+				date,
+				commissionType: dto.commissionType ?? null,
+			},
 		});
+
+		// Installment plan creation
+		if (dto.msiMonths && dto.msiType) {
+			await this.createInstallmentPlan(tx, transaction.id, dto);
+		}
+
+		await this.applyBalance(
+			tx,
+			dto.type,
+			dto.accountId,
+			dto.destinationAccountId ?? null,
+			dto.amount,
+			1,
+			account.type,
+			destinationAccount?.type ?? null,
+		);
+		await this.createCashAdvanceFee(tx, transaction, account);
+
+		if (dto.type === "PAYMENT" && dto.destinationAccountId) {
+			const applied = await this.applyCardPayment(
+				tx,
+				{
+					id: transaction.id,
+					date,
+					amount: dto.amount,
+					destinationAccountId: dto.destinationAccountId,
+				},
+				destinationAccount,
+			);
+			return applied ?? transaction;
+		}
+
+		return transaction;
 	}
 
 	async update(id: string, profileId: string, dto: UpdateTransactionDto): Promise<Transaction> {

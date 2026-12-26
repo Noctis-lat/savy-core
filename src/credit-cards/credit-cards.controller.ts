@@ -99,6 +99,10 @@ export class CreditCardsController {
 			"Deactivate a credit card (soft delete — keeps history, hides the card and its account)",
 	})
 	@ApiMessageResponse(200, "Credit card deactivated")
+	@ApiErrorResponse(
+		400,
+		"The card holds a credit balance (saldo a favor): refund it first with POST /credit-cards/:id/credit-balance/refund",
+	)
 	@ApiErrorResponse(401, "Unauthorized")
 	@ApiErrorResponse(404, "Credit card not found")
 	@ApiErrorResponse(500, "Internal server error")
@@ -125,6 +129,10 @@ export class CreditCardsController {
 			"Permanently delete a credit card and its account (hard delete — cascade removes statements and transactions)",
 	})
 	@ApiMessageResponse(200, "Credit card and its account permanently deleted")
+	@ApiErrorResponse(
+		400,
+		"The card holds a credit balance (saldo a favor): refund it first with POST /credit-cards/:id/credit-balance/refund",
+	)
 	@ApiErrorResponse(401, "Unauthorized")
 	@ApiErrorResponse(404, "Credit card not found")
 	@ApiErrorResponse(500, "Internal server error")

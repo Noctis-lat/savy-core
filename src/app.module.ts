@@ -12,6 +12,7 @@ import { CardStatementsModule } from "./card-statements/card-statements.module";
 import { CategoriesModule } from "./categories/categories.module";
 import { HttpExceptionFilter } from "./common/filters/http-exception.filter";
 import { ResponseInterceptor } from "./common/interceptors/response.interceptor";
+import { CreditBalanceModule } from "./credit-balance/credit-balance.module";
 import { CreditCardsModule } from "./credit-cards/credit-cards.module";
 import { DashboardModule } from "./dashboard/dashboard.module";
 import { IncomeGenerationModule } from "./income-generation/income-generation.module";
@@ -52,6 +53,7 @@ import { TransactionsModule } from "./transactions/transactions.module";
 		CreditCardsModule,
 		CardStatementsModule,
 		InstallmentPlansModule,
+		CreditBalanceModule,
 		StatementReconciliationModule,
 		LoansModule,
 		DashboardModule,

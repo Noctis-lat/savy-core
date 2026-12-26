@@ -375,13 +375,7 @@ export class CreditCardsService {
 	}
 
 	async remove(id: string, profileId: string): Promise<void> {
-		const card = await this.prisma.creditCard.findFirst({
-			where: { id, account: { profileId } },
-			select: { id: true, accountId: true },
-		});
-		if (!card) {
-			throw new NotFoundException("Credit card not found");
-		}
+		const card = await this.findClosable(id, profileId);
 		// Entity-superior: the card controls its linked account. Deactivating the
 		// card also deactivates the account atomically, so the user's financial
 		// picture stops including both, but the historical transactions remain.
@@ -403,16 +397,39 @@ export class CreditCardsService {
 	}
 
 	async removePermanent(id: string, profileId: string): Promise<void> {
+		const card = await this.findClosable(id, profileId);
+		// Cascade: deleting the account removes the credit card, its statements
+		// and every transaction that originated on it (onDelete: Cascade).
+		await this.prisma.account.delete({ where: { id: card.accountId } });
+	}
+
+	/**
+	 * Loads the owned card and rejects closing it (deactivate or delete) while it holds
+	 * a credit balance (saldo a favor): that money belongs to the user and must be
+	 * refunded first. Uses the current account balance without generating pending
+	 * statements (CardStatementsModule imports this module): generation only posts
+	 * charges, so the current credit balance is never below the real one and a card in
+	 * favor is never closed by mistake.
+	 */
+	private async findClosable(
+		id: string,
+		profileId: string,
+	): Promise<{ id: string; accountId: string }> {
 		const card = await this.prisma.creditCard.findFirst({
 			where: { id, account: { profileId } },
-			select: { id: true, accountId: true },
+			select: { id: true, accountId: true, account: { select: { balance: true } } },
 		});
 		if (!card) {
 			throw new NotFoundException("Credit card not found");
 		}
-		// Cascade: deleting the account removes the credit card, its statements
-		// and every transaction that originated on it (onDelete: Cascade).
-		await this.prisma.account.delete({ where: { id: card.accountId } });
+		const { creditInFavor } = splitLiabilityBalance(card.account.balance);
+		if (creditInFavor > 0) {
+			throw new BadRequestException(
+				`This card holds a credit balance of ${new Decimal(creditInFavor).toFixed(2)}. ` +
+					"Refund it first with POST /credit-cards/:id/credit-balance/refund",
+			);
+		}
+		return { id: card.id, accountId: card.accountId };
 	}
 
 	/**
