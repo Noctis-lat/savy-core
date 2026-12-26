@@ -6,6 +6,7 @@ import {
 } from "@nestjs/common";
 import { drawnFromCreditLine, isCashAdvance } from "../card-statements/card-debt-delta.util";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
+import { computeNetWorth } from "../common/utils/net-worth.util";
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
 import { endOfLocalDay, resolveTimeZone, toLocalDate } from "../common/utils/timezone.util";
@@ -23,9 +24,6 @@ import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import type { TransactionsInfoDto } from "./dto/transaction.dto";
 import { CreateTransactionDto, UpdateTransactionDto } from "./dto/transaction.dto";
-
-/** Account types that represent money you HAVE (positive balance = asset). */
-const ASSET_TYPES: AccountType[] = ["DEBIT", "CASH"];
 
 /** Account types that represent money you OWE (positive balance = liability). */
 const LIABILITY_TYPES: AccountType[] = ["CREDIT", "LOAN"];
@@ -703,26 +701,18 @@ export class TransactionsService {
 
 	// ── Financial info ────────────────────────────────────────────────
 
+	/**
+	 * Financial summary across ALL active accounts of the profile, sign-aware per
+	 * account (see `computeNetWorth`). Same scope as the accounts list info.
+	 */
 	private async computeFinancialInfo(profileId: string): Promise<TransactionsInfoDto> {
-		const aggregated = await this.prisma.account.groupBy({
-			by: ["type"],
+		const accounts = await this.prisma.account.findMany({
 			where: { profileId, isActive: true },
-			_sum: { balance: true },
+			select: { type: true, balance: true },
 		});
 
-		const sumFor = (types: AccountType[]): number =>
-			aggregated
-				.filter((row) => types.includes(row.type))
-				.reduce((acc, row) => acc + Number(row._sum.balance ?? 0), 0);
-
-		const assets = sumFor(ASSET_TYPES);
-		const liabilities = Math.abs(sumFor(LIABILITY_TYPES));
-
-		return {
-			netWorth: assets - liabilities,
-			liquidity: assets,
-			debt: liabilities,
-		};
+		const { netWorth, liquidity, debt } = computeNetWorth(accounts);
+		return { netWorth, liquidity, debt };
 	}
 
 	// ── Balance helpers ────────────────────────────────────────────────

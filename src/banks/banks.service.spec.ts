@@ -74,6 +74,26 @@ describe("BanksService (findAll filters)", () => {
 		expect((result.banks[0] as Record<string, unknown>).info).toBeUndefined();
 	});
 
+	it("global info uses bank-linked active accounts, LOAN balance and saldo a favor", async () => {
+		prisma.bank.findMany.mockResolvedValue([{ id: "b1", name: "BBVA" }]);
+		prisma.bank.count.mockResolvedValue(1);
+		prisma.account.findMany.mockResolvedValue([
+			makeAccount({ type: "DEBIT", balance: D(1000) }),
+			makeAccount({ id: "a2", type: "CREDIT", balance: D(-300) }),
+			makeAccount({
+				id: "a3",
+				type: "LOAN",
+				balance: D(4000),
+				loan: makeLoan({ remaining: D(9999) }),
+			}),
+		]);
+		const result = await service.findAllByProfile("p1", { withInfo: true });
+		const call = prisma.account.findMany.mock.calls[0][0];
+		expect(call.where).toEqual({ profileId: "p1", isActive: true, bankId: { not: null } });
+		expect(call.select).toEqual({ type: true, balance: true });
+		expect(result.info).toEqual({ liquidity: 1000, debt: 4000, netWorth: 1000 + 300 - 4000 });
+	});
+
 	it("returns pagination metadata", async () => {
 		prisma.bank.findMany.mockResolvedValue([makeBank()]);
 		prisma.bank.count.mockResolvedValue(15);
@@ -201,16 +221,17 @@ describe("BanksService.findOne", () => {
 		expect(info.balanceBreakdown).toEqual({ assets: 1500, liabilities: 500 });
 	});
 
-	it("computes KPIs correctly with mixed account types", async () => {
+	it("computes KPIs correctly with mixed account types (LOAN from account balance)", async () => {
 		prisma.bank.findFirst.mockResolvedValue(
 			makeBank({
 				accounts: [
 					makeAccount({ id: "a1", type: "DEBIT", balance: D(1500) }),
 					makeAccount({ id: "a2", type: "CREDIT", balance: D(500) }),
+					// loan.remaining drifts; the account balance is the source of truth
 					makeAccount({
 						id: "a3",
 						type: "LOAN",
-						balance: D(0),
+						balance: D(90000),
 						loan: makeLoan({ remaining: D(100000) }),
 					}),
 					makeAccount({ id: "a4", type: "CASH", balance: D(300) }),
@@ -219,11 +240,35 @@ describe("BanksService.findOne", () => {
 		);
 		const result = (await service.findOne("bank-1", "p1", true)) as Record<string, unknown>;
 		const info = result.info as Record<string, unknown>;
-		expect(info.netWorth).toBe(1500 - 500 - 100000 + 300);
+		expect(info.netWorth).toBe(1500 - 500 - 90000 + 300);
 		expect(info.liquidity).toBe(1500 + 300);
-		expect(info.debt).toBe(500 + 100000);
-		// assets: DEBIT 1500 + CASH 300 = 1800; liabilities: CREDIT 500 + LOAN remaining 100000
-		expect(info.balanceBreakdown).toEqual({ assets: 1800, liabilities: 500 + 100000 });
+		expect(info.debt).toBe(500 + 90000);
+		expect(info.balanceBreakdown).toEqual({ assets: 1800, liabilities: 500 + 90000 });
+	});
+
+	it("treats saldo a favor as an asset and keeps assets - liabilities === netWorth", async () => {
+		prisma.bank.findFirst.mockResolvedValue(
+			makeBank({
+				accounts: [
+					makeAccount({ id: "a1", type: "DEBIT", balance: D(-200) }),
+					makeAccount({ id: "a2", type: "CREDIT", balance: D(5000) }),
+					makeAccount({ id: "a3", type: "CREDIT", balance: D(-1000) }),
+					makeAccount({ id: "a4", type: "CASH", balance: D(700) }),
+				],
+			}),
+		);
+		const result = (await service.findOne("bank-1", "p1", true)) as Record<string, unknown>;
+		const info = result.info as {
+			netWorth: number;
+			liquidity: number;
+			debt: number;
+			balanceBreakdown: { assets: number; liabilities: number };
+		};
+		expect(info.liquidity).toBe(500);
+		expect(info.debt).toBe(5000);
+		expect(info.netWorth).toBe(500 + 1000 - 5000);
+		expect(info.balanceBreakdown).toEqual({ assets: 1500, liabilities: 5000 });
+		expect(info.balanceBreakdown.assets - info.balanceBreakdown.liabilities).toBe(info.netWorth);
 	});
 
 	it("handles empty accounts gracefully with info=true", async () => {
