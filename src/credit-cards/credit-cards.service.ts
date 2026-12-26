@@ -68,6 +68,9 @@ export interface CreditCardPaginatedResult {
 	totalPages: number;
 }
 
+const LIMIT_EFFECTIVE_DATE_WITHOUT_CHANGE =
+	"creditLimitEffectiveDate requires a creditLimit different from the current one";
+
 @Injectable()
 export class CreditCardsService {
 	constructor(
@@ -360,12 +363,9 @@ export class CreditCardsService {
 			dto.annualFeeMonth !== undefined ? dto.annualFeeMonth : existing.annualFeeMonth,
 		);
 
-		const limitChanged =
-			dto.creditLimit !== undefined && !new Decimal(dto.creditLimit).eq(existing.creditLimit);
-		if (creditLimitEffectiveDate !== undefined && !limitChanged) {
-			throw new BadRequestException(
-				"creditLimitEffectiveDate requires a creditLimit different from the current one",
-			);
+		const limitSent = dto.creditLimit !== undefined;
+		if (creditLimitEffectiveDate !== undefined && !limitSent) {
+			throw new BadRequestException(LIMIT_EFFECTIVE_DATE_WITHOUT_CHANGE);
 		}
 		const needsTimeZone = paymentDay !== undefined || creditLimitEffectiveDate !== undefined;
 		const timeZone = needsTimeZone ? await this.ownerTimeZone(existing.accountId) : null;
@@ -397,7 +397,7 @@ export class CreditCardsService {
 
 		const hasIdentity = Object.keys(identity).length > 0;
 		let updated: CreditCard & { account: AccountWithTimezone; paymentAccount: Account | null };
-		if (!hasIdentity && !limitChanged) {
+		if (!hasIdentity && !limitSent) {
 			updated = await this.prisma.creditCard.update({
 				where: { id },
 				data,
@@ -407,9 +407,16 @@ export class CreditCardsService {
 			// Entity-superior: identity changes sync one-way card -> account, atomically. A
 			// changed limit is recorded in the history in the same transaction.
 			updated = await this.prisma.$transaction(async (tx) => {
-				const effectiveAt = limitChanged
-					? await this.creditLimitEffectiveAt(tx, id, creditLimitEffectiveDate, timeZone)
-					: null;
+				const effectiveAt =
+					dto.creditLimit !== undefined
+						? await this.lockedCreditLimitChange(tx, {
+								id,
+								accountId: existing.accountId,
+								creditLimit: dto.creditLimit,
+								localDate: creditLimitEffectiveDate,
+								timeZone,
+							})
+						: null;
 				const card = await tx.creditCard.update({
 					where: { id },
 					data: { ...data, ...identity },
@@ -567,18 +574,55 @@ export class CreditCardsService {
 	}
 
 	/**
+	 * Decides, inside the update transaction, whether `creditLimit` changes the card's
+	 * limit and returns the instant the change takes effect (null when unchanged). Locks
+	 * the card account row before reading the stored limit, so concurrent PATCHes with the
+	 * same new limit serialize: only the first sees a change and writes a history row.
+	 */
+	private async lockedCreditLimitChange(
+		tx: Prisma.TransactionClient,
+		input: {
+			id: string;
+			accountId: string;
+			creditLimit: number;
+			localDate: string | undefined;
+			timeZone: string | null;
+		},
+	): Promise<Date | null> {
+		await tx.$queryRaw`SELECT id FROM accounts WHERE id = ${input.accountId} FOR UPDATE`;
+		const current = await tx.creditCard.findUniqueOrThrow({
+			where: { id: input.id },
+			select: { creditLimit: true, createdAt: true },
+		});
+		if (new Decimal(input.creditLimit).eq(current.creditLimit)) {
+			if (input.localDate !== undefined) {
+				throw new BadRequestException(LIMIT_EFFECTIVE_DATE_WITHOUT_CHANGE);
+			}
+			return null;
+		}
+		return this.creditLimitEffectiveAt(
+			tx,
+			{ id: input.id, createdAt: current.createdAt },
+			input.localDate,
+			input.timeZone,
+		);
+	}
+
+	/**
 	 * Instant a changed credit limit takes effect: now, or the local midnight of
 	 * `localDate` (YYYY-MM-DD in the owner's timezone) to record a change made earlier.
 	 * A backdated change must not be in the future and must be after the latest generated
 	 * statement's cut (its frozen minimum payment used the limit in force then) and after
-	 * the latest recorded change (otherwise that later row would shadow it).
+	 * the latest recorded change (otherwise that later row would shadow it), or after the
+	 * card's creation when it has no history rows.
 	 */
 	private async creditLimitEffectiveAt(
 		tx: Prisma.TransactionClient,
-		creditCardId: string,
+		card: { id: string; createdAt: Date },
 		localDate: string | undefined,
 		timeZone: string | null,
 	): Promise<Date> {
+		const creditCardId = card.id;
 		if (localDate === undefined || !timeZone) {
 			return new Date(Date.now());
 		}
@@ -609,6 +653,9 @@ export class CreditCardsService {
 			throw new BadRequestException(
 				"creditLimitEffectiveDate must be after the latest recorded credit limit change",
 			);
+		}
+		if (!lastChange && effectiveAt.getTime() <= card.createdAt.getTime()) {
+			throw new BadRequestException("creditLimitEffectiveDate must be after the card's creation");
 		}
 		return effectiveAt;
 	}

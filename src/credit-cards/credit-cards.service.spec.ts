@@ -1,4 +1,4 @@
-import { BadRequestException, NotFoundException } from "@nestjs/common";
+import { BadRequestException, NotFoundException, ValidationPipe } from "@nestjs/common";
 import { Test, type TestingModule } from "@nestjs/testing";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
@@ -560,11 +560,13 @@ describe("CreditCardsService — create and update", () => {
 		creditCard: {
 			findUnique: jest.Mock;
 			findFirst: jest.Mock;
+			findUniqueOrThrow: jest.Mock;
 			create: jest.Mock;
 			update: jest.Mock;
 		};
 		cardStatement: { findFirst: jest.Mock };
 		creditLimitChange: { create: jest.Mock; findFirst: jest.Mock; findMany: jest.Mock };
+		$queryRaw: jest.Mock;
 		$transaction: jest.Mock;
 	};
 
@@ -584,6 +586,11 @@ describe("CreditCardsService — create and update", () => {
 			creditCard: {
 				findUnique: jest.fn().mockResolvedValue(null),
 				findFirst: jest.fn().mockResolvedValue(makeCard()),
+				// Locked read of the stored limit inside the update transaction
+				findUniqueOrThrow: jest.fn().mockResolvedValue({
+					creditLimit: new Decimal(10000),
+					createdAt: new Date("2025-06-01T00:00:00.000Z"),
+				}),
 				create: jest.fn((args: { data: Record<string, unknown> }) =>
 					Promise.resolve({ ...makeCard(), ...args.data, paymentAccount: null }),
 				),
@@ -597,6 +604,7 @@ describe("CreditCardsService — create and update", () => {
 				findFirst: jest.fn().mockResolvedValue(null),
 				findMany: jest.fn().mockResolvedValue([]),
 			},
+			$queryRaw: jest.fn().mockResolvedValue([]),
 			$transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
 		};
 		const module: TestingModule = await Test.createTestingModule({
@@ -887,7 +895,111 @@ describe("CreditCardsService — create and update", () => {
 		it("does not record an unchanged limit", async () => {
 			await service.update("card-1", "p1", { creditLimit: 10000 });
 			expect(prisma.creditLimitChange.create).not.toHaveBeenCalled();
-			expect(prisma.$transaction).not.toHaveBeenCalled();
+		});
+
+		it("locks the card account row before reading the stored limit", async () => {
+			const calls: string[] = [];
+			prisma.$queryRaw.mockImplementation(async (sql: TemplateStringsArray, ...values) => {
+				calls.push(`lock:${sql.join("?")}:${values.join(",")}`);
+				return [];
+			});
+			prisma.creditCard.findUniqueOrThrow.mockImplementation(async () => {
+				calls.push("read-limit");
+				return { creditLimit: new Decimal(10000), createdAt: new Date("2025-06-01") };
+			});
+			prisma.creditLimitChange.create.mockImplementation(async () => {
+				calls.push("record-change");
+				return {};
+			});
+			await service.update("card-1", "p1", { creditLimit: 5000 });
+			expect(calls).toEqual([
+				"lock:SELECT id FROM accounts WHERE id = ? FOR UPDATE:acct-1",
+				"read-limit",
+				"record-change",
+			]);
+			expect(prisma.creditCard.findUniqueOrThrow).toHaveBeenCalledWith({
+				where: { id: "card-1" },
+				select: { creditLimit: true, createdAt: true },
+			});
+		});
+
+		it("writes at most one row for concurrent identical PATCHes", async () => {
+			// Both requests read 10000 before locking; the second one locks after the first
+			// committed, so its locked read already sees 5000.
+			prisma.creditCard.findUniqueOrThrow
+				.mockResolvedValueOnce({ creditLimit: new Decimal(10000), createdAt: new Date(0) })
+				.mockResolvedValueOnce({ creditLimit: new Decimal(5000), createdAt: new Date(0) });
+			await service.update("card-1", "p1", { creditLimit: 5000 });
+			await service.update("card-1", "p1", { creditLimit: 5000 });
+			expect(prisma.creditLimitChange.create).toHaveBeenCalledTimes(1);
+		});
+
+		it("rejects an effective date when the locked read shows the limit already applied", async () => {
+			prisma.creditCard.findUniqueOrThrow.mockResolvedValue({
+				creditLimit: new Decimal(5000),
+				createdAt: new Date(0),
+			});
+			await expect(
+				service.update("card-1", "p1", {
+					creditLimit: 5000,
+					creditLimitEffectiveDate: "2025-12-20",
+				}),
+			).rejects.toThrow(BadRequestException);
+			expect(prisma.creditCard.update).not.toHaveBeenCalled();
+			expect(prisma.creditLimitChange.create).not.toHaveBeenCalled();
+		});
+
+		it("without history rows, requires a backdate after the card's creation", async () => {
+			// Created Dec 18 at 09:00 local: its local midnight is before the creation
+			prisma.creditCard.findUniqueOrThrow.mockResolvedValue({
+				creditLimit: new Decimal(10000),
+				createdAt: zonedInstant({ year: 2025, month: 12, day: 18 }, TZ, 9),
+			});
+			for (const date of ["2025-12-17", "2025-12-18"]) {
+				await expect(
+					service.update("card-1", "p1", { creditLimit: 5000, creditLimitEffectiveDate: date }),
+				).rejects.toThrow("creditLimitEffectiveDate must be after the card's creation");
+			}
+			expect(prisma.creditLimitChange.create).not.toHaveBeenCalled();
+
+			await service.update("card-1", "p1", {
+				creditLimit: 5000,
+				creditLimitEffectiveDate: "2025-12-19",
+			});
+			expect(prisma.creditLimitChange.create).toHaveBeenCalledWith({
+				data: {
+					creditCardId: "card-1",
+					creditLimit: 5000,
+					effectiveAt: zonedInstant({ year: 2025, month: 12, day: 19 }, TZ),
+				},
+			});
+		});
+
+		it("answers 400 for a credit limit with more than 2 decimals on create and update", async () => {
+			// Same options as the global pipe in main.ts
+			const pipe = new ValidationPipe({
+				whitelist: true,
+				forbidNonWhitelisted: true,
+				transform: true,
+				transformOptions: { enableImplicitConversion: true },
+			});
+			const create = {
+				accountId: "acct-1",
+				cutDay: 5,
+				paymentDay: 25,
+				interestRate: 0.36,
+			};
+			for (const [metatype, body] of [
+				[UpdateCreditCardDto, {}],
+				[CreateCreditCardDto, create],
+			] as const) {
+				await expect(
+					pipe.transform({ ...body, creditLimit: 5000.123 }, { type: "body", metatype }),
+				).rejects.toThrow(BadRequestException);
+				await expect(
+					pipe.transform({ ...body, creditLimit: 5000.12 }, { type: "body", metatype }),
+				).resolves.toMatchObject({ creditLimit: 5000.12 });
+			}
 		});
 
 		it("backdates a change to the local midnight of creditLimitEffectiveDate", async () => {
