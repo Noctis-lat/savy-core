@@ -677,6 +677,93 @@ describe("StatementBackfillService (integration)", () => {
 	});
 });
 
+// ─── Credit limit history ───────────────────────────────────────────────
+
+describe("Credit limit in force at each cut (integration)", () => {
+	let db: FakeDb;
+	let h: Harness;
+	let card: { id: string; accountId: string };
+
+	beforeEach(async () => {
+		db = new FakeDb();
+		card = seedCard(db, "card-a");
+		h = await buildHarness(db);
+		// 20,000 since registration, lowered to 8,000 on Oct 16 (the day after the Oct 15
+		// cut). The card row holds the current limit.
+		db.tables.creditCard[0].creditLimit = new Decimal(8000);
+		db.insert("creditLimitChange", {
+			creditCardId: card.id,
+			creditLimit: new Decimal(20000),
+			effectiveAt: new Date(2026, 0, 1),
+		});
+		db.insert("creditLimitChange", {
+			creditCardId: card.id,
+			creditLimit: new Decimal(8000),
+			effectiveAt: new Date(2026, 9, 16),
+		});
+	});
+
+	/**
+	 * Oct 15 cut owes 3,500 (generated late, on Oct 16, after the decrease), paid in full
+	 * on time; the Nov 15 cut owes 400. With no interest the 1.25% limit term is the
+	 * binding minimum: 1.5% × 3,500 = 52.50 < 1.25% × 20,000 = 250 (Oct), and
+	 * 1.5% × 400 = 6 < 1.25% × 8,000 = 100 (Nov).
+	 */
+	async function twoCuts() {
+		db.expense(card.accountId, 1000, new Date(2026, 8, 20));
+		db.expense(card.accountId, 2000, new Date(2026, 9, 1));
+		db.expense(card.accountId, 500, new Date(2026, 9, 10));
+		await generateAt(db, h, card.accountId, new Date(2026, 9, 16, 12));
+		const payment = db.payment(card.accountId, 3500, new Date(2026, 9, 25));
+		await inTx(db, (tx) =>
+			h.transactions.applyPaymentToStatement(tx, {
+				id: payment.id,
+				date: payment.date as Date,
+				amount: 3500,
+				destinationAccountId: card.accountId,
+			}),
+		);
+		db.expense(card.accountId, 400, new Date(2026, 10, 1));
+		await generateAt(db, h, card.accountId, new Date(2026, 10, 16));
+		return db.tables.cardStatement;
+	}
+
+	it("a cut generated after a limit decrease uses the limit in force at the cut", async () => {
+		const [oct, nov] = await twoCuts();
+		expect(new Decimal(oct.balance as Decimal).toNumber()).toBe(3500);
+		expect(new Decimal(oct.minPayment as Decimal).toNumber()).toBe(250);
+		expect(new Decimal(nov.balance as Decimal).toNumber()).toBe(400);
+		expect(new Decimal(nov.minPayment as Decimal).toNumber()).toBe(100);
+	});
+
+	it("the backfill recomputes with the historical limit and is idempotent", async () => {
+		const [oct] = await twoCuts();
+		const generated = view(db);
+
+		// Generation already used the historical limit: nothing to change
+		const unchanged = await h.backfill.run({ apply: true });
+		expect(unchanged.failures).toEqual([]);
+		expect(unchanged.statementsChanged).toBe(0);
+		expect(view(db)).toEqual(generated);
+
+		// A statement frozen with the current limit (1.25% × 8,000) is corrected
+		oct.minPayment = new Decimal(100);
+		const fixed = await h.backfill.run({ apply: true });
+		expect(fixed.statementsChanged).toBe(1);
+		expect(fixed.cards[0].changed[0].changes.minPayment).toEqual({ old: "100", new: "250" });
+		expect(view(db)).toEqual(generated);
+
+		const second = await h.backfill.run({ apply: true });
+		expect(second.statementsChanged).toBe(0);
+	});
+
+	it("without history the current limit drives the minimum (defensive fallback)", async () => {
+		db.tables.creditLimitChange = [];
+		const [oct] = await twoCuts();
+		expect(new Decimal(oct.minPayment as Decimal).toNumber()).toBe(100);
+	});
+});
+
 // ─── Plans billed by their status at the cut ────────────────────────────
 
 describe("Installment plans billed by their status at a late-generated cut (integration)", () => {

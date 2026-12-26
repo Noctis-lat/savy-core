@@ -452,6 +452,28 @@ describe("TransactionsService — over-limit validation (create)", () => {
 		);
 	});
 
+	it("(3b) the over-limit check uses the current limit, never the limit history", async () => {
+		const tx = setupCreateMocks({
+			account: {
+				id: "acc-credit",
+				type: "CREDIT",
+				balance: new Decimal(3000),
+				profileId: "p1",
+			},
+			// Lowered from 10,000 to 5,000: 3,000 + 2,500 fit the old limit, not the current one
+			creditCard: { creditLimit: new Decimal(5000), overLimitTolerance: new Decimal(0) },
+		});
+
+		await expect(service.create("p1", buildExpenseDto("acc-credit", 2500))).rejects.toThrow(
+			BadRequestException,
+		);
+		// No limit history delegate is wired: the check only reads the card row
+		expect(tx.creditLimitChange).toBeUndefined();
+		expect(tx.creditCard.findFirst.mock.calls[0][0]).not.toHaveProperty(
+			"include.creditLimitChanges",
+		);
+	});
+
 	it("(4) EXPENSE exceeding limit+tolerance is rejected", async () => {
 		setupCreateMocks({
 			account: {

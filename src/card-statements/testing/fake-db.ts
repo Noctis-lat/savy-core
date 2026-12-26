@@ -18,6 +18,7 @@ export type Model =
 	| "transaction"
 	| "installmentPlan"
 	| "statementReconciliation"
+	| "creditLimitChange"
 	| "profile";
 export type Row = Record<string, unknown> & { id: string };
 export type Obj = Record<string, unknown>;
@@ -32,6 +33,11 @@ const RELATIONS: Partial<Record<Model, Record<string, [Model, string]>>> = {
 	installmentPlan: { transaction: ["transaction", "transactionId"] },
 	cardStatement: { creditCard: ["creditCard", "creditCardId"] },
 	creditCard: { account: ["account", "accountId"] },
+};
+
+/** One-to-many relations: [child model, foreign key on the child]. */
+const HAS_MANY: Partial<Record<Model, Record<string, [Model, string]>>> = {
+	creditCard: { creditLimitChanges: ["creditLimitChange", "creditCardId"] },
 };
 
 const isObj = (v: unknown): v is Obj =>
@@ -66,6 +72,7 @@ export class FakeDb {
 		transaction: [],
 		installmentPlan: [],
 		statementReconciliation: [],
+		creditLimitChange: [],
 		profile: [],
 	};
 	private seq = 0;
@@ -87,6 +94,13 @@ export class FakeDb {
 	private attach(model: Model, row: Row, include?: Obj): Row {
 		const out: Row = { ...row };
 		for (const [key, spec] of Object.entries(include ?? {})) {
+			const many = HAS_MANY[model]?.[key];
+			if (many) {
+				const [child, foreignKey] = many;
+				const orderBy = isObj(spec) ? (spec.orderBy as Obj | Obj[] | undefined) : undefined;
+				out[key] = this.find(child, { where: { [foreignKey]: row.id }, orderBy });
+				continue;
+			}
 			const rel = this.related(model, key, row);
 			const nested = isObj(spec) && isObj(spec.include) ? spec.include : undefined;
 			out[key] = rel?.[1] ? this.attach(rel[0], rel[1], nested) : null;
