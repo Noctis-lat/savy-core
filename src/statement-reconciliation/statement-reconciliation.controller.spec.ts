@@ -83,4 +83,23 @@ describe("UpsertStatementReconciliationDto validation", () => {
 		expect(await errorsOf({ ...valid, fees: 1.234 })).toEqual(["fees"]);
 		expect(await errorsOf({ ...valid, notes: "x".repeat(501) })).toEqual(["notes"]);
 	});
+
+	it("bounds every amount to what Decimal(12, 2) holds", async () => {
+		const max = 9999999999.99;
+		const atBound = {
+			balance: -max,
+			noInterestPayment: max,
+			minPayment: max,
+			paymentDueDate: "2026-11-05",
+			interestAmount: max,
+			interestIva: max,
+			fees: max,
+		};
+		expect(await errorsOf(atBound)).toEqual([]);
+		const fields = ["balance", "noInterestPayment", "minPayment", "interestAmount", "interestIva"];
+		for (const field of [...fields, "fees"]) {
+			expect(await errorsOf({ ...atBound, [field]: 10000000000 })).toEqual([field]);
+		}
+		expect(await errorsOf({ ...atBound, balance: -10000000000 })).toEqual(["balance"]);
+	});
 });
