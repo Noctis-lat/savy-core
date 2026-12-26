@@ -295,7 +295,11 @@ class CreditCardSummaryDto implements CreditCardSummary {
 	@ApiProperty({ example: 50000, description: "Credit limit" })
 	creditLimit!: number;
 
-	@ApiProperty({ example: 35000, description: "Available credit (limit - used, floored at 0)" })
+	@ApiProperty({
+		example: 35000,
+		description:
+			"Available credit, same value as availableCredit (creditLimit - current account balance, uncapped). Kept for compatibility; prefer availableCredit",
+	})
 	available!: number;
 
 	@ApiPropertyOptional({
@@ -324,7 +328,8 @@ class CreditCardSummaryDto implements CreditCardSummary {
 
 	@ApiProperty({
 		example: 7000,
-		description: "Available credit: creditLimit - account balance (negative when over limit)",
+		description:
+			"Available credit: creditLimit - account balance, uncapped (negative when over limit; limit + credit balance when the card holds a saldo a favor)",
 	})
 	availableCredit!: number;
 

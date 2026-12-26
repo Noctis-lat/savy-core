@@ -505,15 +505,27 @@ export class CreditCardResponseDto {
 
 	@ApiProperty({
 		example: 7000.0,
-		description: "Available credit (creditLimit - account.balance), computed at response layer",
+		description:
+			"Available credit: creditLimit - account.balance, uncapped. Negative when over limit. With a credit balance (saldo a favor) it is the limit plus the credit balance, because new charges consume the credit balance first",
 	})
 	availableCredit!: number;
 
 	@ApiProperty({
 		example: 3000.0,
-		description: "Current account balance (mapped from account.balance)",
+		description:
+			"Current account balance, signed (mapped from account.balance): positive = amount owed, negative = credit balance (saldo a favor)",
 	})
 	currentBalance!: number;
+
+	@ApiProperty({ example: 3000.0, description: "Amount owed on the card: max(balance, 0)" })
+	debt!: number;
+
+	@ApiProperty({
+		example: 0,
+		description:
+			"Credit balance (saldo a favor) left by an overpayment: max(-balance, 0). It earns no interest; refund it with POST /credit-cards/:id/credit-balance/refund",
+	})
+	creditBalance!: number;
 
 	@ApiPropertyOptional({
 		example: "2026-11-04T00:00:00.000Z",
@@ -542,7 +554,10 @@ export class CreditCardResponseDto {
 }
 
 export class CreditCardInfoDto {
-	@ApiProperty({ example: 47000, description: "Total available credit across all cards" })
+	@ApiProperty({
+		example: 47000,
+		description: "Total available credit: sum of each card's availableCredit",
+	})
 	totalAvailableCredit!: number;
 
 	@ApiProperty({
@@ -560,9 +575,16 @@ export class CreditCardInfoDto {
 
 	@ApiProperty({
 		example: 53000,
-		description: "Total debt (sum of current balances) across all cards",
+		description:
+			"Total debt: sum of each card's debt (max(balance, 0)). A card's credit balance never offsets another card's debt",
 	})
 	totalDebt!: number;
+
+	@ApiProperty({
+		example: 800,
+		description: "Sum of each card's credit balance (saldo a favor, max(-balance, 0))",
+	})
+	totalCreditBalance!: number;
 
 	@ApiProperty({ example: 3, description: "Total count of credit cards" })
 	total!: number;

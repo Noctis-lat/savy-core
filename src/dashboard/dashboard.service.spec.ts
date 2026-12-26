@@ -285,7 +285,9 @@ describe("DashboardService", () => {
 		const card = summary.creditOverview.creditCards[0];
 		expect(card.id).toBe("card-1");
 		expect(card.creditLimit).toBe(50000);
-		expect(card.available).toBe(38000); // 50000 - 12000
+		// available mirrors availableCredit: the current account balance, not the stale cut
+		expect(card.available).toBe(46000); // 50000 - 4000
+		expect(card.available).toBe(card.availableCredit);
 		expect(card.minPayment).toBe(600);
 		expect(card.nextPaymentDue).toBe("2026-09-14T00:00:00.000Z");
 	});
@@ -585,6 +587,9 @@ describe("DashboardService", () => {
 		const [over, favor] = summary.creditOverview.creditCards;
 		expect(over.availableCredit).toBe(-2000);
 		expect(favor.availableCredit).toBe(11000);
+		// available is the same figure (uncapped, signed balance)
+		expect(over.available).toBe(-2000);
+		expect(favor.available).toBe(11000);
 		expect(over.paymentDueDate).toBeNull();
 		expect(over.noInterestPayment).toBeNull();
 	});

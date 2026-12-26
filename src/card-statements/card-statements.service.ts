@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { splitLiabilityBalance } from "../common/utils/net-worth.util";
 import { resolveTimeZone } from "../common/utils/timezone.util";
 import type { CardStatement, Transaction } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
@@ -41,6 +42,8 @@ export type CardStatementWithComputed = CardStatement & {
 	minPaymentWithInstallments: number;
 	isReconciled: boolean;
 	reconciliation: StatementReconciliationSummary | null;
+	/** max(-balance, 0): credit balance (saldo a favor) at the cut. */
+	creditBalance: number;
 };
 
 @Injectable()
@@ -279,6 +282,7 @@ export class CardStatementsService {
 			minPaymentWithInstallments: new Prisma.Decimal(statement.minPayment)
 				.add(installments)
 				.toNumber(),
+			creditBalance: splitLiabilityBalance(statement.balance).creditInFavor,
 		};
 	}
 }
