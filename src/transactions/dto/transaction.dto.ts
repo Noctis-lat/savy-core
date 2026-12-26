@@ -306,21 +306,94 @@ export class TransactionResponseDto {
 	refundedPlanId?: string | null;
 }
 
+export class TransactionsInfoChangeDto {
+	@ApiProperty({
+		example: 12.5,
+		nullable: true,
+		type: Number,
+		description:
+			"Percentage change of totalIncome vs the previous period ((current − previous) / |previous| × 100, 2 decimals); null when the previous value is 0",
+	})
+	totalIncome!: number | null;
+
+	@ApiProperty({
+		example: -8.33,
+		nullable: true,
+		type: Number,
+		description:
+			"Percentage change of totalExpenses vs the previous period; null when the previous value is 0",
+	})
+	totalExpenses!: number | null;
+
+	@ApiProperty({
+		example: 150,
+		nullable: true,
+		type: Number,
+		description:
+			"Percentage change of netFlow vs the previous period (relative to |previous|); null when the previous value is 0",
+	})
+	netFlow!: number | null;
+}
+
+export class TransactionsInfoComparisonDto {
+	@ApiProperty({
+		example: "2026-11-01T00:00:00.000Z",
+		type: String,
+		format: "date-time",
+		description: "Start of the previous range (inclusive)",
+	})
+	from!: Date;
+
+	@ApiProperty({
+		example: "2026-11-26T15:30:00.000Z",
+		type: String,
+		format: "date-time",
+		description:
+			"End of the previous range: inclusive for day/month/other_month; exclusive (equal to the current start) for rolling windows and custom from/to",
+	})
+	to!: Date;
+
+	@ApiProperty({ example: 40000, description: "Total income of the previous range" })
+	totalIncome!: number;
+
+	@ApiProperty({ example: 24000, description: "Total expenses of the previous range" })
+	totalExpenses!: number;
+
+	@ApiProperty({ example: 16000, description: "Net flow of the previous range" })
+	netFlow!: number;
+
+	@ApiProperty({
+		type: TransactionsInfoChangeDto,
+		description: "Percentage change of the current values vs the previous ones",
+	})
+	change!: TransactionsInfoChangeDto;
+}
+
 export class TransactionsInfoDto {
 	@ApiProperty({
-		example: 12500000,
-		description: "Net worth: liquidity + credit in favor (negative CREDIT/LOAN balances) - debt",
+		example: 45000,
+		description:
+			"Sum of INCOME transactions matching the filters, excluding installment plan refunds",
 	})
-	netWorth!: number;
-
-	@ApiProperty({ example: 8000000, description: "Liquidity (signed sum of DEBIT + CASH balances)" })
-	liquidity!: number;
+	totalIncome!: number;
 
 	@ApiProperty({
-		example: 5500000,
-		description: "Debt (sum of positive CREDIT + LOAN balances; credit in favor is excluded)",
+		example: 22000,
+		description:
+			"Sum of EXPENSE transactions matching the filters (cash advance fee rows included) minus installment plan refunds; refunds are only subtracted when no type filter is set. TRANSFER, PAYMENT and INSTALLMENT never count",
 	})
-	debt!: number;
+	totalExpenses!: number;
+
+	@ApiProperty({ example: 23000, description: "totalIncome − totalExpenses" })
+	netFlow!: number;
+
+	@ApiProperty({
+		type: TransactionsInfoComparisonDto,
+		nullable: true,
+		description:
+			"Same KPIs over the previous period with the same filters; null when there is no bounded date range (no period and not both from and to)",
+	})
+	comparison!: TransactionsInfoComparisonDto | null;
 }
 
 export class QueryTransactionsDto {
@@ -413,7 +486,7 @@ export class QueryTransactionsDto {
 		example: "true",
 		default: "false",
 		description:
-			'Include financial info summary (netWorth, liquidity, debt) in the response (accepts "true"/"false")',
+			'Include cash-flow KPIs (totalIncome, totalExpenses, netFlow and a comparison with the previous period) computed over the same filters as the list (accepts "true"/"false")',
 	})
 	@IsOptional()
 	@IsBooleanString()

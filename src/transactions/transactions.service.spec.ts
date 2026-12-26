@@ -24,7 +24,12 @@ describe("TransactionsService", () => {
 	let service: TransactionsService;
 	let prisma: {
 		account: { findMany: jest.Mock };
-		transaction: { findMany: jest.Mock; count: jest.Mock };
+		transaction: {
+			findMany: jest.Mock;
+			count: jest.Mock;
+			groupBy: jest.Mock;
+			aggregate: jest.Mock;
+		};
 	};
 
 	beforeEach(async () => {
@@ -33,6 +38,8 @@ describe("TransactionsService", () => {
 			transaction: {
 				findMany: jest.fn().mockResolvedValue([]),
 				count: jest.fn().mockResolvedValue(0),
+				groupBy: jest.fn(),
+				aggregate: jest.fn(),
 			},
 		};
 		const module: TestingModule = await Test.createTestingModule({
@@ -85,35 +92,223 @@ describe("TransactionsService", () => {
 		});
 	});
 
-	/** findMany calls that fetch the info rows (select type + balance). */
-	const infoCalls = () =>
-		prisma.account.findMany.mock.calls.filter(
-			([args]: [{ select?: Record<string, boolean> }]) => args.select?.balance,
-		);
-
 	it("omits info when includeInfo is not set", async () => {
 		const result = await service.findAllByProfile("p1", {});
 		expect(result.info).toBeUndefined();
-		expect(infoCalls()).toHaveLength(0);
+		expect(prisma.transaction.groupBy).not.toHaveBeenCalled();
+		expect(prisma.transaction.aggregate).not.toHaveBeenCalled();
+	});
+});
+
+describe("TransactionsService — cash-flow info", () => {
+	let service: TransactionsService;
+	let prisma: {
+		account: { findMany: jest.Mock };
+		transaction: {
+			findMany: jest.Mock;
+			count: jest.Mock;
+			groupBy: jest.Mock;
+			aggregate: jest.Mock;
+		};
+	};
+
+	type Where = { AND: Record<string, unknown>[] };
+	type DateFilter = { gte?: Date; lte?: Date; lt?: Date };
+	interface Sums {
+		INCOME?: number;
+		EXPENSE?: number;
+		refunds?: number;
+	}
+
+	const dateOf = (where: Where): DateFilter | undefined =>
+		(where.AND.find((c) => "date" in c) as { date: DateFilter } | undefined)?.date;
+
+	/** Returns `current` sums for the range starting at `currentFrom`, `previous` otherwise. */
+	const mockSums = (current: Sums, previous: Sums = {}, currentFrom?: Date) => {
+		const pick = (where: Where): Sums => {
+			const gte = dateOf(where)?.gte;
+			return !currentFrom || gte?.getTime() === currentFrom.getTime() ? current : previous;
+		};
+		prisma.transaction.groupBy.mockImplementation(({ where }: { where: Where }) => {
+			const sums = pick(where);
+			return Promise.resolve(
+				(["INCOME", "EXPENSE"] as const)
+					.filter((type) => sums[type] !== undefined)
+					.map((type) => ({ type, _sum: { amount: new Decimal(sums[type] ?? 0) } })),
+			);
+		});
+		prisma.transaction.aggregate.mockImplementation(({ where }: { where: Where }) => {
+			const refunds = pick(where).refunds;
+			return Promise.resolve({
+				_sum: { amount: refunds === undefined ? null : new Decimal(refunds) },
+			});
+		});
+	};
+
+	beforeEach(async () => {
+		prisma = {
+			account: { findMany: jest.fn().mockResolvedValue([{ id: "a-1" }]) },
+			transaction: {
+				findMany: jest.fn().mockResolvedValue([]),
+				count: jest.fn().mockResolvedValue(0),
+				groupBy: jest.fn(),
+				aggregate: jest.fn(),
+			},
+		};
+		mockSums({});
+		const module: TestingModule = await Test.createTestingModule({
+			providers: [
+				TransactionsService,
+				{ provide: StatementGenerationService, useValue: generation },
+				{ provide: PrismaService, useValue: prisma },
+				{ provide: CreditCalculationService, useValue: {} },
+			],
+		}).compile();
+		service = module.get(TransactionsService);
 	});
 
-	it("returns sign-aware info over active accounts when includeInfo is true", async () => {
-		prisma.account.findMany.mockImplementation((args: { select?: Record<string, boolean> }) =>
-			Promise.resolve(
-				args.select?.balance
-					? [
-							{ type: "DEBIT", balance: new Decimal(10000) },
-							{ type: "CREDIT", balance: new Decimal(5000) },
-							{ type: "CREDIT", balance: new Decimal(-1000) },
-							{ type: "LOAN", balance: new Decimal(2000) },
-						]
-					: [{ id: "a-1" }],
-			),
-		);
+	afterEach(() => jest.useRealTimers());
+
+	it("sums only INCOME and EXPENSE (fee rows included) and subtracts plan refunds from expenses", async () => {
+		mockSums({ INCOME: 1000, EXPENSE: 400.5, refunds: 100.25 });
+
 		const result = await service.findAllByProfile("p1", { includeInfo: true });
 
-		expect(infoCalls()[0][0].where).toEqual({ profileId: "p1", isActive: true });
-		expect(result.info).toEqual({ liquidity: 10000, debt: 7000, netWorth: 4000 });
+		expect(result.info).toEqual({
+			totalIncome: 1000,
+			totalExpenses: 300.25,
+			netFlow: 699.75,
+			comparison: null,
+		});
+
+		const groupWhere: Where = prisma.transaction.groupBy.mock.calls[0][0].where;
+		expect(prisma.transaction.groupBy.mock.calls[0][0].by).toEqual(["type"]);
+		// TRANSFER, PAYMENT and INSTALLMENT never count; refunds are not income
+		expect(groupWhere.AND).toContainEqual({ type: { in: ["INCOME", "EXPENSE"] } });
+		expect(groupWhere.AND).toContainEqual({ refundedPlanId: null });
+		// Cash advance fee rows (parentTransactionId set) are not excluded
+		expect(JSON.stringify(groupWhere)).not.toContain("parentTransactionId");
+
+		const refundWhere: Where = prisma.transaction.aggregate.mock.calls[0][0].where;
+		expect(refundWhere.AND).toContainEqual({ type: "INCOME" });
+		expect(refundWhere.AND).toContainEqual({ refundedPlanId: { not: null } });
+	});
+
+	it("does not subtract refunds when the type filter is INCOME (expenses stay 0)", async () => {
+		mockSums({ INCOME: 500, refunds: 200 });
+
+		const result = await service.findAllByProfile("p1", { includeInfo: true, type: "INCOME" });
+
+		expect(prisma.transaction.aggregate).not.toHaveBeenCalled();
+		expect(result.info).toMatchObject({ totalIncome: 500, totalExpenses: 0, netFlow: 500 });
+		expect(prisma.transaction.groupBy.mock.calls[0][0].where.AND).toContainEqual({
+			type: "INCOME",
+		});
+	});
+
+	it("reports zero totals when the type filter excludes INCOME and EXPENSE", async () => {
+		const result = await service.findAllByProfile("p1", { includeInfo: true, type: "TRANSFER" });
+
+		expect(result.info).toEqual({
+			totalIncome: 0,
+			totalExpenses: 0,
+			netFlow: 0,
+			comparison: null,
+		});
+		expect(Object.is(result.info?.netFlow, -0)).toBe(false);
+	});
+
+	it("compares month-to-date with the previous month up to the same point in time", async () => {
+		const now = new Date("2026-12-26T15:30:00.000Z");
+		jest.useFakeTimers().setSystemTime(now);
+		const currentFrom = new Date("2026-12-01T00:00:00.000Z");
+		mockSums(
+			{ INCOME: 3000, EXPENSE: 1100, refunds: 100 },
+			{ INCOME: 2400, EXPENSE: 1250, refunds: 50 },
+			currentFrom,
+		);
+
+		const result = await service.findAllByProfile("p1", {
+			includeInfo: true,
+			period: "month",
+			categoryId: "cat-1",
+		});
+
+		expect(result.info).toEqual({
+			totalIncome: 3000,
+			totalExpenses: 1000,
+			netFlow: 2000,
+			comparison: {
+				from: new Date("2026-11-01T00:00:00.000Z"),
+				to: new Date("2026-11-26T15:30:00.000Z"),
+				totalIncome: 2400,
+				totalExpenses: 1200,
+				netFlow: 1200,
+				change: { totalIncome: 25, totalExpenses: -16.67, netFlow: 66.67 },
+			},
+		});
+
+		const groupDates = prisma.transaction.groupBy.mock.calls.map(([{ where }]) => dateOf(where));
+		expect(groupDates).toEqual([
+			{ gte: currentFrom, lte: now },
+			{ gte: new Date("2026-11-01T00:00:00.000Z"), lte: new Date("2026-11-26T15:30:00.000Z") },
+		]);
+		// Filters propagate to both the current and the previous queries
+		for (const [{ where }] of [
+			...prisma.transaction.groupBy.mock.calls,
+			...prisma.transaction.aggregate.mock.calls,
+		]) {
+			expect(where.AND).toContainEqual({ categoryId: "cat-1" });
+		}
+	});
+
+	it("uses an exclusive end for the previous window of a rolling period", async () => {
+		const now = new Date("2026-12-26T15:30:00.000Z");
+		jest.useFakeTimers().setSystemTime(now);
+
+		await service.findAllByProfile("p1", { includeInfo: true, period: "week" });
+
+		const groupDates = prisma.transaction.groupBy.mock.calls.map(([{ where }]) => dateOf(where));
+		expect(groupDates[1]).toEqual({
+			gte: new Date("2026-12-12T15:30:00.000Z"),
+			lt: new Date("2026-12-19T15:30:00.000Z"),
+		});
+	});
+
+	it("returns null changes when the previous values are 0", async () => {
+		jest.useFakeTimers().setSystemTime(new Date("2026-12-26T15:30:00.000Z"));
+		const currentFrom = new Date("2026-07-01T00:00:00.000Z");
+		mockSums({ INCOME: 100, EXPENSE: 40 }, {}, currentFrom);
+
+		const result = await service.findAllByProfile("p1", {
+			includeInfo: true,
+			from: currentFrom,
+			to: new Date("2026-07-31T00:00:00.000Z"),
+		});
+
+		expect(result.info?.comparison).toMatchObject({
+			from: new Date("2026-06-01T00:00:00.000Z"),
+			to: currentFrom,
+			totalIncome: 0,
+			totalExpenses: 0,
+			netFlow: 0,
+			change: { totalIncome: null, totalExpenses: null, netFlow: null },
+		});
+	});
+
+	it("has no comparison when only one of from/to is given", async () => {
+		mockSums({ INCOME: 100 });
+
+		const result = await service.findAllByProfile("p1", {
+			includeInfo: true,
+			from: new Date("2026-07-01T00:00:00.000Z"),
+		});
+
+		expect(result.info?.comparison).toBeNull();
+		expect(prisma.transaction.groupBy).toHaveBeenCalledTimes(1);
+		expect(dateOf(prisma.transaction.groupBy.mock.calls[0][0].where)).toEqual({
+			gte: new Date("2026-07-01T00:00:00.000Z"),
+		});
 	});
 });
 

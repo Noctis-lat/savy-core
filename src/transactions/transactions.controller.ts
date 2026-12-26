@@ -14,7 +14,6 @@ import {
 	ApiMessageResponse,
 	ApiSuccessResponse,
 } from "../common/decorators/api-response.decorator";
-import { PaginationMetaDto } from "../common/dto/pagination.dto";
 import type { Profile } from "../generated/prisma/client";
 import {
 	CreateTransactionDto,
@@ -74,7 +73,7 @@ export class TransactionsController {
 		name: "info",
 		required: false,
 		description:
-			'Include financial info summary (netWorth, liquidity, debt) in the response (accepts "true"/"false")',
+			'Include cash-flow KPIs (totalIncome, totalExpenses, netFlow) over the same filters as the list, plus a comparison with the previous period (null without a bounded date range). Accepts "true"/"false"',
 	})
 	@ApiQuery({
 		name: "period",
@@ -83,16 +82,17 @@ export class TransactionsController {
 		description:
 			"Filter transactions by period. When set, overrides from/to with the computed date range.",
 	})
-	@ApiExtraModels(TransactionResponseDto, TransactionsInfoDto, PaginationMetaDto)
+	@ApiExtraModels(TransactionResponseDto, TransactionsInfoDto)
 	@ApiResponse({
 		status: 200,
-		description: "Returns paginated transactions with optional financial info",
+		description: "Returns paginated transactions with optional cash-flow KPIs",
 		schema: {
 			type: "object",
 			properties: {
 				success: { type: "boolean", example: true },
 				data: {
 					type: "object",
+					required: ["data", "total", "page", "limit", "totalPages"],
 					properties: {
 						data: {
 							type: "array",
@@ -100,9 +100,17 @@ export class TransactionsController {
 						},
 						info: {
 							$ref: getSchemaPath(TransactionsInfoDto),
-							description: "Financial summary (only when info=true)",
+							description:
+								"Cash-flow KPIs over the same filters as the list (present only when info=true)",
 						},
-						meta: { $ref: getSchemaPath(PaginationMetaDto) },
+						total: { type: "number", example: 137, description: "Total matching items" },
+						page: { type: "number", example: 1, description: "Current page number" },
+						limit: { type: "number", example: 50, description: "Items per page" },
+						totalPages: {
+							type: "number",
+							example: 3,
+							description: "Total pages (ceil(total/limit))",
+						},
 					},
 				},
 				message: { type: "string", nullable: true },
