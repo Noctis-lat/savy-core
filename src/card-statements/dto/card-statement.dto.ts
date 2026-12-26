@@ -19,6 +19,22 @@ enum SortOrder {
  */
 export class UpdateCardStatementDto {}
 
+export class StatementReconciliationSummaryDto {
+	@ApiProperty({
+		example: false,
+		description:
+			"Whether the bank PNGI, minimum payment and due date drive the statement (see /card-statements/:id/reconciliation)",
+	})
+	isAdopted!: boolean;
+
+	@ApiProperty({
+		example: 230.5,
+		description:
+			"Bank balance − the balance Savy computed (snapshot taken when the bank figures were first recorded)",
+	})
+	balanceDifference!: number;
+}
+
 export class CardStatementResponseDto {
 	@ApiProperty({ example: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", description: "Statement ID" })
 	id!: string;
@@ -106,6 +122,19 @@ export class CardStatementResponseDto {
 			"Interest is approximate: the period starts before the card was registered, so daily balances before registration are estimated",
 	})
 	isEstimated!: boolean;
+
+	@ApiProperty({
+		example: false,
+		description: "Whether the real bank figures were recorded for this statement",
+	})
+	isReconciled!: boolean;
+
+	@ApiProperty({
+		type: () => StatementReconciliationSummaryDto,
+		nullable: true,
+		description: "Summary of the recorded bank figures; null when not reconciled",
+	})
+	reconciliation!: StatementReconciliationSummaryDto | null;
 
 	@ApiPropertyOptional({
 		example: "2026-10-15T12:00:00.000Z",

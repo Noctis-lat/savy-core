@@ -9,6 +9,7 @@ import {
 	endOfDueDay,
 	endOfLocalDay,
 	localDateInMonth,
+	parseIsoLocalDate,
 	toLocalDate,
 	zonedInstant,
 } from "../common/utils/timezone.util";
@@ -62,10 +63,8 @@ export const IMPORTED_PURCHASES_DESCRIPTION = "Purchases since last cut (importe
 export const IMPORTED_BILLED_INSTALLMENTS_DESCRIPTION = "Installments billed before card import";
 
 function parseLocalDate(value: string, field: string): LocalDate {
-	const [year, month, day] = value.split("-").map(Number);
-	const parsed = { year, month, day };
-	const check = localDateInMonth(year, month, day);
-	if (!year || compareLocalDates(check, parsed) !== 0 || day < 1) {
+	const parsed = parseIsoLocalDate(value);
+	if (!parsed) {
 		throw new BadRequestException(`lastStatement.${field} must be a valid YYYY-MM-DD date`);
 	}
 	return parsed;

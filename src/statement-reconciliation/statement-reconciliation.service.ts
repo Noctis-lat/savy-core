@@ -1,0 +1,243 @@
+import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import {
+	compareLocalDates,
+	type LocalDate,
+	localDateInMonth,
+	parseIsoLocalDate,
+	resolveTimeZone,
+	toLocalDate,
+	wallClockMs,
+	zonedInstant,
+} from "../common/utils/timezone.util";
+import type { CardStatement, StatementReconciliation } from "../generated/prisma/client";
+import { Prisma } from "../generated/prisma/client";
+import { PrismaService } from "../prisma/prisma.service";
+import type {
+	StatementReconciliationResponseDto,
+	UpsertStatementReconciliationDto,
+} from "./dto/statement-reconciliation.dto";
+
+type Decimal = Prisma.Decimal;
+const Decimal = Prisma.Decimal;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+type Db = Prisma.TransactionClient | PrismaService;
+
+type OwnedStatement = CardStatement & { creditCard: { accountId: string; cutDay: number } };
+
+/**
+ * Statement reconciliation: the user records the real bank figures of a generated
+ * cut and Savy shows the per-field differences against a snapshot of the figures it
+ * computed. The statement balance is never adjusted: a balance difference caused by
+ * movements is fixed by recording the missing movement.
+ */
+@Injectable()
+export class StatementReconciliationService {
+	constructor(private readonly prisma: PrismaService) {}
+
+	async findOne(
+		statementId: string,
+		profileId: string,
+		timeZone?: string,
+	): Promise<StatementReconciliationResponseDto> {
+		await this.findOwnedStatement(this.prisma, statementId, profileId);
+		const reconciliation = await this.findReconciliation(this.prisma, statementId);
+		return toResponseDto(reconciliation, resolveTimeZone(timeZone));
+	}
+
+	/**
+	 * Creates or replaces the bank figures of an active generated statement. The
+	 * computed snapshot is taken on create and kept on replace. Rejected while the
+	 * figures are adopted: undo the adoption first, so the snapshot and the statement
+	 * never disagree about which figures drive it.
+	 */
+	async upsert(
+		statementId: string,
+		profileId: string,
+		dto: UpsertStatementReconciliationDto,
+		timeZone?: string,
+	): Promise<StatementReconciliationResponseDto> {
+		const zone = resolveTimeZone(timeZone);
+		return this.prisma.$transaction(async (tx) => {
+			const statement = await this.findOwnedStatement(tx, statementId, profileId);
+			assertReconcilable(statement);
+			const existing = await tx.statementReconciliation.findUnique({ where: { statementId } });
+			if (existing?.adoptedAt) {
+				throw new BadRequestException(
+					"The bank figures of this statement are adopted; undo the adoption before replacing them",
+				);
+			}
+			const bank = {
+				bankBalance: new Decimal(dto.balance),
+				bankNoInterestPayment: new Decimal(dto.noInterestPayment),
+				bankMinPayment: new Decimal(dto.minPayment),
+				bankPaymentDueDate: bankDueDate(statement, dto.paymentDueDate, zone),
+				bankInterestAmount: optionalDecimal(dto.interestAmount),
+				bankInterestIva: optionalDecimal(dto.interestIva),
+				bankFees: optionalDecimal(dto.fees),
+				notes: dto.notes ?? null,
+			};
+			const saved = existing
+				? await tx.statementReconciliation.update({ where: { id: existing.id }, data: bank })
+				: await tx.statementReconciliation.create({
+						data: { statementId, ...bank, ...computedSnapshot(statement) },
+					});
+			return toResponseDto(saved, zone);
+		});
+	}
+
+	/** Deletes the bank figures; rejected while they are adopted (undo first). */
+	async remove(statementId: string, profileId: string): Promise<void> {
+		await this.prisma.$transaction(async (tx) => {
+			await this.findOwnedStatement(tx, statementId, profileId);
+			const reconciliation = await this.findReconciliation(tx, statementId);
+			if (reconciliation.adoptedAt) {
+				throw new BadRequestException(
+					"The bank figures of this statement are adopted; undo the adoption before deleting them",
+				);
+			}
+			await tx.statementReconciliation.delete({ where: { id: reconciliation.id } });
+		});
+	}
+
+	private async findOwnedStatement(
+		db: Db,
+		statementId: string,
+		profileId: string,
+	): Promise<OwnedStatement> {
+		const statement = await db.cardStatement.findFirst({
+			where: { id: statementId, creditCard: { account: { profileId } } },
+			include: { creditCard: { select: { accountId: true, cutDay: true } } },
+		});
+		if (!statement) {
+			throw new NotFoundException("Card statement not found");
+		}
+		return statement;
+	}
+
+	private async findReconciliation(db: Db, statementId: string): Promise<StatementReconciliation> {
+		const reconciliation = await db.statementReconciliation.findUnique({
+			where: { statementId },
+		});
+		if (!reconciliation) {
+			throw new NotFoundException("Statement reconciliation not found");
+		}
+		return reconciliation;
+	}
+}
+
+/**
+ * Only active generated statements are reconciled. Imported statements already hold
+ * the bank figures, and manual ones have no computed figures to compare.
+ */
+function assertReconcilable(statement: CardStatement): void {
+	if (!statement.isActive) {
+		throw new BadRequestException("Inactive statements cannot be reconciled");
+	}
+	if (statement.isImported) {
+		throw new BadRequestException("Imported statements already hold the bank figures");
+	}
+	if (!statement.isGenerated) {
+		throw new BadRequestException("Only generated statements can be reconciled");
+	}
+}
+
+/** Start of the local due day (generation's convention), after the cut and before the next cut. */
+function bankDueDate(statement: OwnedStatement, value: string, timeZone: string): Date {
+	const due = parseIsoLocalDate(value);
+	if (!due) {
+		throw new BadRequestException("paymentDueDate must be a valid YYYY-MM-DD date");
+	}
+	const cut = toLocalDate(statement.periodEnd, timeZone);
+	const nextCut = localDateInMonth(cut.year, cut.month + 1, statement.creditCard.cutDay);
+	if (compareLocalDates(due, cut) <= 0 || compareLocalDates(due, nextCut) >= 0) {
+		throw new BadRequestException(
+			"paymentDueDate must be after the statement cut and before the next cut",
+		);
+	}
+	return zonedInstant(due, timeZone);
+}
+
+function computedSnapshot(statement: CardStatement) {
+	return {
+		computedBalance: statement.balance,
+		computedNoInterestPayment: statement.noInterestPayment,
+		computedMinPayment: statement.minPayment,
+		computedPaymentDueDate: statement.paymentDueDate,
+		computedInterestAmount: statement.interestAmount,
+	};
+}
+
+function optionalDecimal(value: number | undefined): Decimal | null {
+	return value === undefined ? null : new Decimal(value);
+}
+
+function toNumber(value: Decimal | null): number | null {
+	return value === null ? null : new Decimal(value).toNumber();
+}
+
+function difference(bank: Decimal, computed: Decimal): number {
+	return new Decimal(bank).sub(computed).toNumber();
+}
+
+/**
+ * Local calendar date of a stored due date. Due dates stored before the
+ * profile-timezone change hold 00:00Z, which is the previous local day west of UTC:
+ * those keep their UTC calendar date.
+ */
+function dueLocalDate(date: Date, timeZone: string): LocalDate {
+	const legacy = date.getTime() % DAY_MS === 0 && wallClockMs(date, timeZone) % DAY_MS !== 0;
+	return legacy
+		? { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() }
+		: toLocalDate(date, timeZone);
+}
+
+function toResponseDto(
+	r: StatementReconciliation,
+	timeZone: string,
+): StatementReconciliationResponseDto {
+	const bankInterest =
+		r.bankInterestAmount === null
+			? null
+			: new Decimal(r.bankInterestAmount).add(r.bankInterestIva ?? 0);
+	return {
+		id: r.id,
+		statementId: r.statementId,
+		bank: {
+			balance: new Decimal(r.bankBalance).toNumber(),
+			noInterestPayment: new Decimal(r.bankNoInterestPayment).toNumber(),
+			minPayment: new Decimal(r.bankMinPayment).toNumber(),
+			paymentDueDate: r.bankPaymentDueDate,
+			interestAmount: toNumber(r.bankInterestAmount),
+			interestIva: toNumber(r.bankInterestIva),
+			fees: toNumber(r.bankFees),
+		},
+		computed: {
+			balance: new Decimal(r.computedBalance).toNumber(),
+			noInterestPayment: new Decimal(r.computedNoInterestPayment).toNumber(),
+			minPayment: new Decimal(r.computedMinPayment).toNumber(),
+			paymentDueDate: r.computedPaymentDueDate,
+			interestAmount: new Decimal(r.computedInterestAmount).toNumber(),
+		},
+		differences: {
+			balance: difference(r.bankBalance, r.computedBalance),
+			noInterestPayment: difference(r.bankNoInterestPayment, r.computedNoInterestPayment),
+			minPayment: difference(r.bankMinPayment, r.computedMinPayment),
+			paymentDueDays:
+				r.computedPaymentDueDate === null
+					? null
+					: compareLocalDates(
+							dueLocalDate(r.bankPaymentDueDate, timeZone),
+							dueLocalDate(r.computedPaymentDueDate, timeZone),
+						) / DAY_MS,
+			interestAmount:
+				bankInterest === null ? null : bankInterest.sub(r.computedInterestAmount).toNumber(),
+		},
+		notes: r.notes,
+		isAdopted: r.adoptedAt !== null,
+		adoptedAt: r.adoptedAt,
+		createdAt: r.createdAt,
+		updatedAt: r.updatedAt,
+	};
+}
