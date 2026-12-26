@@ -10,7 +10,10 @@ import type {
 	PeriodPlan,
 	PreviousStatement,
 } from "./statement-generation.service";
-import { StatementGenerationService } from "./statement-generation.service";
+import {
+	CARD_FOR_GENERATION_INCLUDE,
+	StatementGenerationService,
+} from "./statement-generation.service";
 
 type Decimal = Prisma.Decimal;
 const Decimal = Prisma.Decimal;
@@ -122,7 +125,7 @@ export class StatementBackfillService {
 				...(options.profileId ? { account: { profileId: options.profileId } } : {}),
 			},
 			orderBy: { createdAt: "asc" },
-			include: { account: { select: { profile: { select: { timezone: true } } } } },
+			include: CARD_FOR_GENERATION_INCLUDE,
 		});
 
 		const summary: BackfillSummary = {

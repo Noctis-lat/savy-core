@@ -79,7 +79,7 @@ src/{domain}/
 | TransactionsModule | `src/transactions/` | ✓ Complete | Income/expense/transfer/payment movements |
 | BudgetsModule | `src/budgets/` | ✓ Complete | Informational, category-based budgets: `RECURRING` (period) or `ONE_TIME` (date range), multiple `BudgetItem`s (INCOME and EXPENSE categories, no accounts), per-period progress and lazy `BudgetPeriodSnapshot` history |
 | SavingsGoalsModule | `src/savings-goals/` | ✓ Complete | Savings targets with progress from account balance |
-| CreditCardsModule | `src/credit-cards/` | ✓ Complete | Credit card logic: cut day, payment day, interest calc |
+| CreditCardsModule | `src/credit-cards/` | ✓ Complete | Credit card logic: cut day, payment day, interest calc, credit limit history (`/credit-cards/:id/credit-limit-history`; statements use the limit in force at their cut) |
 | CardStatementsModule | `src/card-statements/` | ✓ Complete | Statement generation: min payment, no-interest payment, interest amount |
 | InstallmentPlansModule | `src/installment-plans/` | ✓ Complete | Active MSI/MSCI plans of a card, early payoff requests and refunds (a full refund cancels the plan) (`/credit-cards/:id/installment-plans`); own module because `CardStatementsModule` imports `CreditCardsModule` |
 | CreditBalanceModule | `src/credit-balance/` | ✓ Complete | Refund of a card's credit balance (saldo a favor) to a DEBIT/CASH account as a `TRANSFER` with no cash-advance fee (`POST /credit-cards/:id/credit-balance/refund`); own module because it needs `TransactionsService` and `StatementGenerationService` |

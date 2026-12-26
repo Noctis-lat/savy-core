@@ -14,6 +14,8 @@ import {
 	zonedInstant,
 } from "../common/utils/timezone.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
+import type { CreditLimitPoint } from "../credit-cards/calculations/credit-limit-at.util";
+import { creditLimitAt } from "../credit-cards/calculations/credit-limit-at.util";
 import type {
 	InstallmentAmortization,
 	InstallmentPlanType,
@@ -50,10 +52,18 @@ const Decimal = Prisma.Decimal;
  */
 const EXCLUDE_INSTALLMENTS = { not: "INSTALLMENT" as const };
 
-/** Includes the owner's timezone: every cycle boundary is a local day of the profile. */
-const ACCOUNT_WITH_TIMEZONE = {
+/**
+ * Card relations generation and the backfill need: the owner's timezone (every cycle
+ * boundary is a local day of the profile) and the credit limit history, loaded once per
+ * run (cut-time figures use the limit in force at each cut, see creditLimitAt).
+ */
+export const CARD_FOR_GENERATION_INCLUDE = {
 	account: { select: { profile: { select: { timezone: true } } } },
-} as const;
+	creditLimitChanges: {
+		orderBy: [{ effectiveAt: "asc" }, { createdAt: "asc" }],
+		select: { creditLimit: true, effectiveAt: true },
+	},
+} satisfies Prisma.CreditCardInclude;
 
 /** Default catch-up limit when env var is not set. */
 const DEFAULT_MAX_CATCH_UP_PERIODS = 12;
@@ -63,7 +73,10 @@ export interface CreditCardForGeneration {
 	accountId: string;
 	cutDay: number;
 	interestRate: Decimal;
+	/** Current limit: fallback of creditLimitAt when the card has no history rows. */
 	creditLimit: Decimal;
+	/** Credit limit history; cut-time figures use the limit in force at the cut. */
+	creditLimitChanges?: CreditLimitPoint[];
 	paymentDueDays: number | null;
 	createdAt: Date;
 	/** Resolved IANA timezone of the owner's profile: cycle days are its local days. */
@@ -242,7 +255,7 @@ export class StatementGenerationService {
 	async generatePending(profileId: string): Promise<void> {
 		const cards = await this.prisma.creditCard.findMany({
 			where: { isActive: true, account: { profileId } },
-			include: ACCOUNT_WITH_TIMEZONE,
+			include: CARD_FOR_GENERATION_INCLUDE,
 		});
 
 		for (const card of cards) {
@@ -262,7 +275,7 @@ export class StatementGenerationService {
 	async generateForAccount(tx: Prisma.TransactionClient, accountId: string): Promise<void> {
 		const card = await tx.creditCard.findFirst({
 			where: { accountId, isActive: true },
-			include: ACCOUNT_WITH_TIMEZONE,
+			include: CARD_FOR_GENERATION_INCLUDE,
 		});
 		if (card) {
 			await this.generateCardPeriods(tx, {
@@ -498,8 +511,9 @@ export class StatementGenerationService {
 	/**
 	 * Computes the frozen figures of one period: balance rollback, average daily
 	 * balance without financed principal, conditional interest + IVA, PNGI, minimum
-	 * payment and due date. Writes nothing; shared by generation and the backfill so
-	 * both use exactly the same math.
+	 * payment (its 1.25% term uses the credit limit in force at the cut) and due date.
+	 * Writes nothing; shared by generation and the backfill so both use exactly the same
+	 * math.
 	 */
 	async computePeriodFigures(
 		tx: Prisma.TransactionClient,
@@ -602,7 +616,9 @@ export class StatementGenerationService {
 				planInputs,
 			),
 			periodInterest: interestTotal,
-			creditLimit: card.creditLimit,
+			// Limit in force at the cut, not the current one: a later change must not alter
+			// the minimum of a cut generated late (or recomputed by the backfill)
+			creditLimit: creditLimitAt(card.creditLimitChanges, period.periodEnd, card.creditLimit),
 		});
 
 		// Cut-time charges are part of this statement's balance: period interest (posted

@@ -4,6 +4,7 @@ import { CreditCalculationService } from "../credit-cards/calculations/credit-ca
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import {
+	CARD_FOR_GENERATION_INCLUDE,
 	type PeriodPlan,
 	periodCharges,
 	StatementGenerationService,
@@ -118,7 +119,12 @@ describe("StatementGenerationService", () => {
 			expect(prisma.$transaction).not.toHaveBeenCalled();
 			expect(tx.creditCard.findFirst).toHaveBeenCalledWith({
 				where: { accountId: "acc-1", isActive: true },
-				include: { account: { select: { profile: { select: { timezone: true } } } } },
+				include: CARD_FOR_GENERATION_INCLUDE,
+			});
+			// The credit limit history is loaded with the card, oldest first
+			expect(CARD_FOR_GENERATION_INCLUDE.creditLimitChanges).toEqual({
+				orderBy: [{ effectiveAt: "asc" }, { createdAt: "asc" }],
+				select: { creditLimit: true, effectiveAt: true },
 			});
 			const data = tx.cardStatement.create.mock.calls[0][0].data;
 			expect(data.isPaid).toBe(true);
@@ -131,6 +137,27 @@ describe("StatementGenerationService", () => {
 			const data = tx.cardStatement.create.mock.calls[0][0].data;
 			expect(data.isPaid).toBe(false);
 			expect(data.remainingBalance.toNumber()).toBe(1000);
+		});
+
+		it("uses the credit limit in force at the cut, not a later one, for the minimum payment", async () => {
+			// Oct 15 cut generated on Oct 16, after the limit dropped on Oct 16 (local)
+			await generateOneCut({
+				...card,
+				creditLimit: new Decimal(5000),
+				creditLimitChanges: [
+					{ creditLimit: new Decimal(20000), effectiveAt: new Date(2026, 8, 20) },
+					{ creditLimit: new Decimal(5000), effectiveAt: new Date(2026, 9, 16) },
+				],
+			});
+			const input = calcService.calculateMinimumPayment.mock.calls[0][0];
+			expect(input.creditLimit.toNumber()).toBe(20000);
+		});
+
+		it("falls back to the card's limit when it has no history", async () => {
+			await generateOneCut({ ...card, creditLimit: new Decimal(7000), creditLimitChanges: [] });
+			expect(calcService.calculateMinimumPayment.mock.calls[0][0].creditLimit.toNumber()).toBe(
+				7000,
+			);
 		});
 
 		it("does nothing for an account without an active credit card", async () => {
