@@ -319,6 +319,31 @@ describe("DashboardService", () => {
 		expect(loan.nextPaymentDue).toBeNull();
 	});
 
+	it("reads only active savings goals, loans and banks, counting only active accounts", async () => {
+		setupFindMany({
+			account: [],
+			transaction: [],
+			savingsGoal: [],
+			creditCard: [],
+			loan: [],
+			bank: [],
+		});
+		budgetsService.getProgressForAll.mockResolvedValue([]);
+
+		await service.getSummary(profile);
+
+		expect(prisma.savingsGoal.findMany).toHaveBeenCalledWith(
+			expect.objectContaining({ where: { profileId: "profile-1", isActive: true } }),
+		);
+		expect(prisma.loan.findMany).toHaveBeenCalledWith({
+			where: { isActive: true, account: { profileId: "profile-1", isActive: true } },
+		});
+		expect(prisma.bank.findMany).toHaveBeenCalledWith({
+			where: { profileId: "profile-1", isActive: true },
+			include: { _count: { select: { accounts: { where: { isActive: true } } } } },
+		});
+	});
+
 	it("maps banks with accountCount from _count", async () => {
 		setupFindMany({
 			account: [],
@@ -587,6 +612,30 @@ describe("DashboardService", () => {
 		expect(summary.netWorth.assets).toBe(10000);
 		expect(summary.netWorth.liabilities).toBe(8000);
 		expect(summary.netWorth.total).toBe(2000);
+	});
+
+	it("treats a negative CREDIT balance (saldo a favor) as an asset, not a liability", async () => {
+		setupFindMany({
+			account: [
+				mockAccount({ id: "a-debit", type: "DEBIT", balance: asDecimal(10000) }),
+				mockAccount({ id: "a-debt", type: "CREDIT", balance: asDecimal(5000) }),
+				mockAccount({ id: "a-favor", type: "CREDIT", balance: asDecimal(-1000) }),
+			],
+			transaction: [],
+			savingsGoal: [],
+			creditCard: [],
+			loan: [],
+			bank: [],
+		});
+		budgetsService.getProgressForAll.mockResolvedValue([]);
+
+		const summary = await service.getSummary(profile);
+
+		// assets = DEBIT 10000 + credit in favor 1000; liabilities = CREDIT debt 5000
+		expect(summary.netWorth.assets).toBe(11000);
+		expect(summary.netWorth.liabilities).toBe(5000);
+		expect(summary.netWorth.total).toBe(6000);
+		expect(summary.netWorth.assets - summary.netWorth.liabilities).toBe(summary.netWorth.total);
 	});
 
 	it("accountsDistribution uses absolute balances with positive CREDIT debt", async () => {

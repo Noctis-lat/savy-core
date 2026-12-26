@@ -185,13 +185,19 @@ export class AccountResponseDto {
 // ─── Financial info DTOs ─────────────────────────────────────────────
 
 export class AccountsInfoDto {
-	@ApiProperty({ example: 12500000, description: "Net worth (assets - liabilities)" })
+	@ApiProperty({
+		example: 12500000,
+		description: "Net worth: liquidity + credit in favor (negative CREDIT/LOAN balances) - debt",
+	})
 	netWorth!: number;
 
-	@ApiProperty({ example: 8000000, description: "Liquidity (DEBIT + CASH balances)" })
+	@ApiProperty({ example: 8000000, description: "Liquidity (signed sum of DEBIT + CASH balances)" })
 	liquidity!: number;
 
-	@ApiProperty({ example: 5500000, description: "Debt (CREDIT + LOAN balances, positive value)" })
+	@ApiProperty({
+		example: 5500000,
+		description: "Debt (sum of positive CREDIT + LOAN balances; credit in favor is excluded)",
+	})
 	debt!: number;
 }
 

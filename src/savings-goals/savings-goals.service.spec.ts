@@ -99,6 +99,7 @@ describe("SavingsGoalsService (findAll filters)", () => {
 		const call = prisma.savingsGoal.findMany.mock.calls[0][0];
 		expect(call.where).toEqual({
 			profileId: "p1",
+			isActive: true,
 			name: { contains: "viaje", mode: "insensitive" },
 		});
 	});
@@ -106,7 +107,42 @@ describe("SavingsGoalsService (findAll filters)", () => {
 	it("does not add a name filter when search is empty", async () => {
 		await service.findAllByProfile("p1", { search: "" });
 		const call = prisma.savingsGoal.findMany.mock.calls[0][0];
-		expect(call.where).toEqual({ profileId: "p1" });
+		expect(call.where).toEqual({ profileId: "p1", isActive: true });
+	});
+
+	it("defaults to active goals only when isActive is omitted", async () => {
+		await service.findAllByProfile("p1");
+		const call = prisma.savingsGoal.findMany.mock.calls[0][0];
+		expect(call.where).toEqual({ profileId: "p1", isActive: true });
+	});
+
+	it("lists archived goals when isActive is false", async () => {
+		await service.findAllByProfile("p1", { isActive: false });
+		const call = prisma.savingsGoal.findMany.mock.calls[0][0];
+		expect(call.where).toEqual({ profileId: "p1", isActive: false });
+	});
+
+	it("computes info over the isActive-filtered set returned by the DB", async () => {
+		prisma.savingsGoal.findMany.mockResolvedValue([
+			{
+				id: "g-archived",
+				profileId: "p1",
+				accountId: "a1",
+				name: "Archived",
+				targetAmount: { toString: () => "100" } as unknown as object,
+				deadline: null,
+				color: null,
+				isActive: false,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+				account: { balance: { toString: () => "40" } as unknown as object },
+			},
+		]);
+		const result = await service.findAllByProfile("p1", { isActive: false });
+		const call = prisma.savingsGoal.findMany.mock.calls[0][0];
+		expect(call.where.isActive).toBe(false);
+		expect(result.info).toEqual({ totalSavingsGoals: 1, totalSaved: 40 });
+		expect(result.savingsGoals[0].isActive).toBe(false);
 	});
 
 	it("paginates in memory and returns pagination metadata", async () => {
@@ -465,6 +501,18 @@ describe("SavingsGoalsService (removePermanent cascade)", () => {
 });
 
 describe("QuerySavingsGoalsDto validation", () => {
+	it("accepts isActive as a boolean string", async () => {
+		const instance = plainToInstance(QuerySavingsGoalsDto, { isActive: "false" });
+		const errors = await validate(instance, { whitelist: true, forbidNonWhitelisted: true });
+		expect(errors).toHaveLength(0);
+	});
+
+	it("rejects a non-boolean isActive value", async () => {
+		const instance = plainToInstance(QuerySavingsGoalsDto, { isActive: "maybe" });
+		const errors = await validate(instance, { whitelist: true, forbidNonWhitelisted: true });
+		expect(errors.some((e) => e.property === "isActive")).toBe(true);
+	});
+
 	it("rejects an invalid sortBy value", async () => {
 		const instance = plainToInstance(QuerySavingsGoalsDto, { sortBy: "bogus" });
 		const errors = await validate(instance, { whitelist: true, forbidNonWhitelisted: true });

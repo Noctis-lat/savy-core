@@ -1,9 +1,9 @@
 import { Injectable } from "@nestjs/common";
 import { type BudgetProgress, BudgetsService } from "../budgets/budgets.service";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
+import { computeNetWorth } from "../common/utils/net-worth.util";
 import type {
 	Account,
-	AccountType,
 	CardStatement,
 	CreditCard,
 	IncomeFrequency,
@@ -31,9 +31,6 @@ import type {
 	RecurringExpensesSummary,
 	SavingsGoalSummary,
 } from "./dto/dashboard.dto";
-
-const ASSET_TYPES: AccountType[] = ["DEBIT", "CASH"];
-const LIABILITY_TYPES: AccountType[] = ["CREDIT", "LOAN"];
 
 /** Multipliers to normalize income frequency to a monthly estimate. BIWEEKLY means two fixed days of the month, so exactly 2 payments per month. */
 const MONTHLY_MULTIPLIER: Record<IncomeFrequency, number> = {
@@ -82,7 +79,7 @@ export class DashboardService {
 			this.fetchRecentTransactions(profileId),
 			this.budgetsService.getProgressForAll(profileId),
 			this.prisma.savingsGoal.findMany({
-				where: { profileId },
+				where: { profileId, isActive: true },
 				include: { account: { select: { balance: true } } },
 			}),
 			this.prisma.creditCard.findMany({
@@ -92,12 +89,14 @@ export class DashboardService {
 					statements: { orderBy: { periodEnd: "desc" }, take: 1 },
 				},
 			}),
+			// Deactivating a loan flips both the loan and its account, so either flag
+			// alone would do; filtering on both keeps the dashboard robust to drift.
 			this.prisma.loan.findMany({
-				where: { account: { profileId } },
+				where: { isActive: true, account: { profileId, isActive: true } },
 			}),
 			this.prisma.bank.findMany({
-				where: { profileId },
-				include: { _count: { select: { accounts: true } } },
+				where: { profileId, isActive: true },
+				include: { _count: { select: { accounts: { where: { isActive: true } } } } },
 			}),
 			this.prisma.incomeSource.findMany({
 				where: { profileId, isActive: true },
@@ -151,23 +150,18 @@ export class DashboardService {
 		});
 	}
 
+	/**
+	 * Sign-aware net worth (see `computeNetWorth`): assets = liquidity + credit in
+	 * favor (negative CREDIT/LOAN balances), liabilities = debt, total = assets - liabilities.
+	 */
 	private computeNetWorth(accounts: Account[], currency: string): NetWorthSummary {
-		let assets = 0;
-		let liabilities = 0;
-
-		for (const account of accounts) {
-			const balance = Number(account.balance);
-			if (ASSET_TYPES.includes(account.type)) {
-				assets += balance;
-			} else if (LIABILITY_TYPES.includes(account.type)) {
-				liabilities += Math.abs(balance);
-			}
-		}
+		const { netWorth, liquidity, debt, creditInFavor } = computeNetWorth(accounts);
+		const assets = new Prisma.Decimal(liquidity).plus(creditInFavor).toNumber();
 
 		return {
-			total: assets - liabilities,
-			assets,
-			liabilities,
+			total: netWorth,
+			assets: assets === 0 ? 0 : assets,
+			liabilities: debt,
 			currency,
 			monthDelta: null,
 		};

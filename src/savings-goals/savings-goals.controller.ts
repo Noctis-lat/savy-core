@@ -36,6 +36,7 @@ export class SavingsGoalsController {
 	@ApiErrorResponse(500, "Internal server error")
 	async findAll(@CurrentUser() profile: Profile, @Query() query: QuerySavingsGoalsDto) {
 		return this.savingsGoalsService.findAllByProfile(profile.id, {
+			isActive: query.isActive === undefined ? undefined : query.isActive === "true",
 			isCompleted: query.isCompleted === undefined ? undefined : query.isCompleted === "true",
 			sortBy: query.sortBy,
 			order: query.order,

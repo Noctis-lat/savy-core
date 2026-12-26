@@ -84,6 +84,37 @@ describe("TransactionsService", () => {
 			description: { contains: "grocery", mode: "insensitive" },
 		});
 	});
+
+	/** findMany calls that fetch the info rows (select type + balance). */
+	const infoCalls = () =>
+		prisma.account.findMany.mock.calls.filter(
+			([args]: [{ select?: Record<string, boolean> }]) => args.select?.balance,
+		);
+
+	it("omits info when includeInfo is not set", async () => {
+		const result = await service.findAllByProfile("p1", {});
+		expect(result.info).toBeUndefined();
+		expect(infoCalls()).toHaveLength(0);
+	});
+
+	it("returns sign-aware info over active accounts when includeInfo is true", async () => {
+		prisma.account.findMany.mockImplementation((args: { select?: Record<string, boolean> }) =>
+			Promise.resolve(
+				args.select?.balance
+					? [
+							{ type: "DEBIT", balance: new Decimal(10000) },
+							{ type: "CREDIT", balance: new Decimal(5000) },
+							{ type: "CREDIT", balance: new Decimal(-1000) },
+							{ type: "LOAN", balance: new Decimal(2000) },
+						]
+					: [{ id: "a-1" }],
+			),
+		);
+		const result = await service.findAllByProfile("p1", { includeInfo: true });
+
+		expect(infoCalls()[0][0].where).toEqual({ profileId: "p1", isActive: true });
+		expect(result.info).toEqual({ liquidity: 10000, debt: 7000, netWorth: 4000 });
+	});
 });
 
 // ─── Over-Limit Validation (T-035) ──────────────────────────────────────

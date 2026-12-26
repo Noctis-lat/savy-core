@@ -1,4 +1,6 @@
 import { Injectable, NotFoundException, UnprocessableEntityException } from "@nestjs/common";
+import type { NetWorthAccount } from "../common/utils/net-worth.util";
+import { computeNetWorth } from "../common/utils/net-worth.util";
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
 import { Prisma } from "../generated/prisma/client";
@@ -8,12 +10,6 @@ import { CreateBankDto, UpdateBankDto } from "./dto/bank.dto";
 
 /** Default offset (natural days) between cut date and payment due date. */
 const DEFAULT_PAYMENT_DUE_DAYS = 20;
-
-interface AccountWithLoan {
-	balance: { toString(): string };
-	type: string;
-	loan?: { remaining: { toString(): string } } | null;
-}
 
 export interface BanksListResult {
 	banks: Array<Record<string, unknown>>;
@@ -98,7 +94,7 @@ export class BanksService {
 			include: {
 				accounts: {
 					where: { isActive: true },
-					include: { loan: true },
+					select: { type: true, balance: true },
 				},
 			},
 		});
@@ -280,61 +276,21 @@ export class BanksService {
 
 	// ─── Private helpers ───────────────────────────────────────────────
 
-	private computeBankKpis(accounts: AccountWithLoan[]): BankKpis {
-		let netWorth = 0;
-		let liquidity = 0;
-		let debt = 0;
+	/**
+	 * Detail KPIs for one bank. The breakdown is consistent with the base KPIs:
+	 * assets = liquidity + creditInFavor, liabilities = debt, so
+	 * assets - liabilities === netWorth. LOAN debt comes from the account balance.
+	 */
+	private computeBankDetailKpis(accounts: ReadonlyArray<NetWorthAccount>): BankDetailKpis {
+		const { netWorth, liquidity, debt, creditInFavor } = computeNetWorth(accounts);
+		const assets = new Prisma.Decimal(liquidity).plus(creditInFavor).toNumber();
 
-		for (const account of accounts) {
-			const balance = Number(account.balance);
-
-			if (account.type === "DEBIT" || account.type === "CASH") {
-				netWorth += balance;
-				if (balance > 0) {
-					liquidity += balance;
-				}
-			} else if (account.type === "CREDIT") {
-				netWorth += -Math.abs(balance);
-				debt += Math.abs(balance);
-			} else if (account.type === "LOAN") {
-				const remaining = account.loan ? Number(account.loan.remaining) : 0;
-				netWorth += -remaining;
-				debt += remaining;
-			}
-		}
-
-		return { netWorth, liquidity, debt };
-	}
-
-	private computeBankDetailKpis(accounts: AccountWithLoan[]): BankDetailKpis {
-		let assets = 0;
-		let liabilities = 0;
-		const base = this.computeBankKpis(accounts);
-
-		for (const account of accounts) {
-			const balance = Number(account.balance);
-
-			if (account.type === "DEBIT" || account.type === "CASH") {
-				if (balance > 0) {
-					assets += balance;
-				} else if (balance < 0) {
-					liabilities += Math.abs(balance);
-				}
-			} else if (account.type === "CREDIT") {
-				// Positive balance = debt; negative = saldo a favor (asset)
-				if (balance > 0) {
-					liabilities += balance;
-				} else if (balance < 0) {
-					assets += Math.abs(balance);
-				}
-			}
-
-			if (account.type === "LOAN" && account.loan) {
-				liabilities += Number(account.loan.remaining);
-			}
-		}
-
-		return { ...base, balanceBreakdown: { assets, liabilities } };
+		return {
+			netWorth,
+			liquidity,
+			debt,
+			balanceBreakdown: { assets: assets === 0 ? 0 : assets, liabilities: debt },
+		};
 	}
 
 	/**
@@ -344,10 +300,11 @@ export class BanksService {
 	private async computeGlobalBankInfo(profileId: string): Promise<BankKpis> {
 		const accounts = await this.prisma.account.findMany({
 			where: { profileId, isActive: true, bankId: { not: null } },
-			select: { type: true, balance: true, loan: { select: { remaining: true } } },
+			select: { type: true, balance: true },
 		});
 
-		return this.computeBankKpis(accounts);
+		const { netWorth, liquidity, debt } = computeNetWorth(accounts);
+		return { netWorth, liquidity, debt };
 	}
 
 	private async findOneBasic(id: string, profileId: string) {
