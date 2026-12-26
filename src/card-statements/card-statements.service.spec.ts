@@ -38,6 +38,7 @@ describe("CardStatementsService (findAll filters)", () => {
 		// Due Sun Nov 1, 2026 in New York (DST ends: a 25h day), stored as local midnight
 		const statement = {
 			id: "stmt-1",
+			balance: new Decimal(5000),
 			minPayment: new Decimal(750),
 			noInterestPayment: new Decimal(5000),
 			paidAmount: new Decimal(0),
@@ -58,6 +59,7 @@ describe("CardStatementsService (findAll filters)", () => {
 	it("adds minPaymentWithInstallments = minPayment + billed mensualidades, as a number", async () => {
 		const statement = {
 			id: "stmt-1",
+			balance: new Decimal(5000),
 			minPayment: new Decimal(750),
 			noInterestPayment: new Decimal(5000),
 			paidAmount: new Decimal(0),
@@ -80,9 +82,33 @@ describe("CardStatementsService (findAll filters)", () => {
 		expect(groupBy.mock.calls[0][0]._sum).toEqual({ amount: true, installmentIva: true });
 	});
 
+	it("adds creditBalance = max(-balance, 0) as a number", async () => {
+		const statement = {
+			id: "stmt-1",
+			balance: new Decimal(-420.35),
+			minPayment: new Decimal(0),
+			noInterestPayment: new Decimal(0),
+			paidAmount: new Decimal(0),
+			paymentDueDate: null,
+		};
+		prisma.cardStatement.findMany.mockResolvedValue([
+			statement,
+			{ ...statement, id: "stmt-2", balance: new Decimal(1500) },
+			{ ...statement, id: "stmt-3", balance: new Decimal(0) },
+		]);
+		Object.assign(prisma, { transaction: { groupBy: jest.fn().mockResolvedValue([]) } });
+
+		const [inFavor, owed, zero] = await service.findAllByProfile("p1");
+
+		expect(inFavor.creditBalance).toBe(420.35);
+		expect(owed.creditBalance).toBe(0);
+		expect(zero.creditBalance).toBe(0);
+	});
+
 	it("adds the IVA billed on top of FRENCH MSCI mensualidades", async () => {
 		const statement = {
 			id: "stmt-1",
+			balance: new Decimal(5000),
 			minPayment: new Decimal(750),
 			noInterestPayment: new Decimal(5000),
 			paidAmount: new Decimal(0),
@@ -106,6 +132,7 @@ describe("CardStatementsService (findAll filters)", () => {
 	it("summarizes the recorded bank figures and omits the raw reconciliation row", async () => {
 		const statement = {
 			id: "stmt-1",
+			balance: new Decimal(5000),
 			minPayment: new Decimal(750),
 			noInterestPayment: new Decimal(5000),
 			paidAmount: new Decimal(0),

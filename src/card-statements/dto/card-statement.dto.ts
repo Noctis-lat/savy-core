@@ -48,8 +48,19 @@ export class CardStatementResponseDto {
 	@ApiProperty({ example: "2026-07-31T23:59:59.999Z", description: "Period end" })
 	periodEnd!: Date;
 
-	@ApiProperty({ example: 15000, description: "Statement balance" })
+	@ApiProperty({
+		example: 15000,
+		description:
+			"Statement balance, signed: negative when the card held a credit balance at the cut",
+	})
 	balance!: number;
+
+	@ApiProperty({
+		example: 0,
+		description:
+			"Credit balance (saldo a favor) at the cut: max(-balance, 0). No interest, minimum payment or late fee applies while it covers the balance",
+	})
+	creditBalance!: number;
 
 	@ApiProperty({ example: 750, description: "Minimum payment (excludes mensualidades)" })
 	minPayment!: number;

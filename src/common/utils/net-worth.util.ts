@@ -64,3 +64,22 @@ export function computeNetWorth(accounts: ReadonlyArray<NetWorthAccount>): NetWo
 		creditInFavor: toAmount(creditInFavor),
 	};
 }
+
+/** Debt and credit in favor of a single liability (CREDIT/LOAN) balance. */
+export interface LiabilityBalanceSplit {
+	/** max(balance, 0): money owed. */
+	debt: number;
+	/** max(-balance, 0): saldo a favor. */
+	creditInFavor: number;
+}
+
+/**
+ * Split one liability balance (positive = owed, negative = saldo a favor) into its
+ * debt and credit in favor, with the same rounding as `computeNetWorth`.
+ */
+export function splitLiabilityBalance(
+	balance: Prisma.Decimal | number | string,
+): LiabilityBalanceSplit {
+	const { debt, creditInFavor } = computeNetWorth([{ type: "CREDIT", balance }]);
+	return { debt, creditInFavor };
+}

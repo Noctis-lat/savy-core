@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { computeNetWorth, splitLiabilityBalance } from "../common/utils/net-worth.util";
 import { resolveTimeZone } from "../common/utils/timezone.util";
 import type { Account, CreditCard } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
@@ -14,12 +15,21 @@ const Decimal = Prisma.Decimal;
 const ACCOUNT_WITH_TIMEZONE = { include: { profile: { select: { timezone: true } } } } as const;
 type AccountWithTimezone = Account & { profile?: { timezone: string } | null };
 
-/** Response shape with computed fields (availableCredit, currentBalance, cycle dates). */
+/**
+ * Response shape with computed fields (availableCredit, currentBalance, debt,
+ * creditBalance, cycle dates).
+ */
 export interface CreditCardWithComputed extends Omit<CreditCard, "paymentDay"> {
 	account?: Account;
 	paymentAccount?: Account | null;
+	/** creditLimit - balance, uncapped: includes the credit balance (saldo a favor). */
 	availableCredit: number;
+	/** Signed account balance: positive = owed, negative = saldo a favor. */
 	currentBalance: number;
+	/** max(balance, 0). */
+	debt: number;
+	/** max(-balance, 0): saldo a favor. */
+	creditBalance: number;
 	nextPaymentDueDate: Date | null;
 	currentCycleCutDate: Date;
 	currentCyclePaymentDueDate: Date;
@@ -30,7 +40,10 @@ export interface CreditCardInfo {
 	totalAvailableCredit: number;
 	totalNoInterestPayment: number;
 	totalMinPayment: number;
+	/** Σ debt of each card: a card in favor never offsets another card's debt. */
 	totalDebt: number;
+	/** Σ creditBalance of each card. */
+	totalCreditBalance: number;
 	total: number;
 }
 
@@ -100,6 +113,7 @@ export class CreditCardsService {
 					totalNoInterestPayment: 0,
 					totalMinPayment: 0,
 					totalDebt: 0,
+					totalCreditBalance: 0,
 					total: 0,
 				},
 				page,
@@ -134,17 +148,19 @@ export class CreditCardsService {
 			CreditCard & { account: AccountWithTimezone; paymentAccount: Account | null }
 		>;
 
-		// Compute info from ALL cards
+		// Compute info from ALL cards. Debt and credit balance are split per card
+		// (computeNetWorth), so a card in favor never offsets another card's debt.
 		let totalAvailableCredit = 0;
-		let totalDebt = 0;
 		let totalNoInterestPayment = 0;
 		let totalMinPayment = 0;
+		const { debt: totalDebt, creditInFavor: totalCreditBalance } = computeNetWorth(
+			cardsWithAccount.map((c) => ({ type: "CREDIT" as const, balance: c.account.balance })),
+		);
 
 		for (const c of cardsWithAccount) {
 			const creditLimit = new Decimal(c.creditLimit.toString());
 			const balance = new Decimal(c.account.balance.toString());
 			totalAvailableCredit += creditLimit.sub(balance).toDecimalPlaces(2).toNumber();
-			totalDebt += balance.toDecimalPlaces(2).toNumber();
 			const stmt = latestUnpaidByCard.get(c.id);
 			if (stmt) {
 				totalNoInterestPayment += Number(stmt.noInterestPayment);
@@ -166,6 +182,7 @@ export class CreditCardsService {
 				totalNoInterestPayment,
 				totalMinPayment,
 				totalDebt,
+				totalCreditBalance,
 				total,
 			},
 			page,
@@ -400,8 +417,10 @@ export class CreditCardsService {
 
 	/**
 	 * Maps a CreditCard + its Account to the response DTO with computed fields.
-	 * - availableCredit = creditLimit - account.balance (number, 2dp)
-	 * - currentBalance = account.balance (number, 2dp)
+	 * - availableCredit = creditLimit - account.balance (number, 2dp, uncapped): a credit
+	 *   balance adds to it because new charges consume the saldo a favor first
+	 * - currentBalance = account.balance (number, 2dp, signed)
+	 * - debt = max(balance, 0), creditBalance = max(-balance, 0)
 	 * - nextPaymentDueDate = latest unpaid statement's paymentDueDate (null if none)
 	 * - currentCycleCutDate = next upcoming cut date from cutDay (always present)
 	 * - currentCyclePaymentDueDate = cutDate + paymentDueDays, adjusted to next business day
@@ -421,6 +440,8 @@ export class CreditCardsService {
 		const balance = new Decimal(account.balance.toString());
 		const availableCredit = creditLimit.sub(balance).toDecimalPlaces(2);
 
+		const { debt, creditInFavor } = splitLiabilityBalance(balance);
+
 		const timeZone = resolveTimeZone(account.profile?.timezone);
 		const cutDate = nextCutDate(card.cutDay, timeZone);
 		const paymentDueDate = this.calculationService.calculatePaymentDueDate(
@@ -439,6 +460,8 @@ export class CreditCardsService {
 			account: accountWithoutProfile,
 			availableCredit: availableCredit.toNumber(),
 			currentBalance: balance.toDecimalPlaces(2).toNumber(),
+			debt,
+			creditBalance: creditInFavor,
 			nextPaymentDueDate: latestUnpaid?.paymentDueDate ?? null,
 			currentCycleCutDate: cutDate,
 			currentCyclePaymentDueDate: paymentDueDate,

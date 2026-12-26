@@ -304,6 +304,31 @@ describe("CreditCardsService — availableCredit computed field", () => {
 		expect(result.nextPaymentDueDate).toBeNull();
 	});
 
+	it.each([
+		{ balance: "3000", debt: 3000, creditBalance: 0, currentBalance: 3000, available: 7000 },
+		{ balance: "0", debt: 0, creditBalance: 0, currentBalance: 0, available: 10000 },
+		{
+			balance: "-1250.5",
+			debt: 0,
+			creditBalance: 1250.5,
+			currentBalance: -1250.5,
+			available: 11250.5,
+		},
+	])(
+		"splits balance $balance into debt $debt and creditBalance $creditBalance",
+		async ({ balance, debt, creditBalance, currentBalance, available }) => {
+			prisma.creditCard.findFirst.mockResolvedValue(
+				makeCard({ account: { id: "acct-1", balance: new Decimal(balance) } }),
+			);
+			const result = await service.findOne("card-1", "p1");
+			expect(result.debt).toBe(debt);
+			expect(result.creditBalance).toBe(creditBalance);
+			// currentBalance stays signed; availableCredit includes the credit balance
+			expect(result.currentBalance).toBe(currentBalance);
+			expect(result.availableCredit).toBe(available);
+		},
+	);
+
 	it("findAll returns availableCredit for each card in the list", async () => {
 		prisma.creditCard.findMany.mockResolvedValue([
 			makeCard({
@@ -359,6 +384,7 @@ describe("CreditCardsService — pagination and info", () => {
 			totalNoInterestPayment: 0,
 			totalMinPayment: 0,
 			totalDebt: 0,
+			totalCreditBalance: 0,
 			total: 0,
 		});
 		expect(result.total).toBe(0);
@@ -399,6 +425,7 @@ describe("CreditCardsService — pagination and info", () => {
 			totalNoInterestPayment: 6500, // 2500 + 4000
 			totalMinPayment: 3250, // 1250 + 2000
 			totalDebt: 8000, // 3000 + 5000
+			totalCreditBalance: 0,
 			total: 2,
 		});
 	});
@@ -420,6 +447,31 @@ describe("CreditCardsService — pagination and info", () => {
 		expect(result.info.totalAvailableCredit).toBe(7000);
 		expect(result.info.totalDebt).toBe(3000);
 		expect(result.info.total).toBe(1);
+	});
+
+	it("sums debt and credit balance per card without netting them", async () => {
+		prisma.creditCard.findMany.mockResolvedValue([
+			makeCard({
+				id: "card-debt",
+				creditLimit: new Decimal(10000),
+				account: { id: "acct-debt", balance: new Decimal(3000) },
+			}),
+			makeCard({
+				id: "card-credit",
+				creditLimit: new Decimal(5000),
+				account: { id: "acct-credit", balance: new Decimal(-800) },
+			}),
+		]);
+		prisma.cardStatement.findMany.mockResolvedValue([]);
+
+		const result = await service.findAllByProfile("p1");
+		expect(result.info.totalDebt).toBe(3000);
+		expect(result.info.totalCreditBalance).toBe(800);
+		expect(result.info.totalAvailableCredit).toBe(12800); // 7000 + 5800
+		expect(result.data.map((c) => [c.debt, c.creditBalance])).toEqual([
+			[3000, 0],
+			[0, 800],
+		]);
 	});
 
 	it("paginates data correctly with page and perPage", async () => {

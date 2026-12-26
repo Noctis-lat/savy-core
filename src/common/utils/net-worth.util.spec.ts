@@ -1,5 +1,5 @@
 import { Prisma } from "../../generated/prisma/client";
-import { computeNetWorth } from "./net-worth.util";
+import { computeNetWorth, splitLiabilityBalance } from "./net-worth.util";
 
 describe("computeNetWorth", () => {
 	it("returns all zeros (never -0) for an empty list", () => {
@@ -71,5 +71,17 @@ describe("computeNetWorth", () => {
 		expect(result.debt).toBe(0.3);
 		expect(result.netWorth).toBe(0);
 		expect(Object.is(result.netWorth, -0)).toBe(false);
+	});
+});
+
+describe("splitLiabilityBalance", () => {
+	it.each([
+		["2500.75", { debt: 2500.75, creditInFavor: 0 }],
+		[0, { debt: 0, creditInFavor: 0 }],
+		[new Prisma.Decimal("-310.4"), { debt: 0, creditInFavor: 310.4 }],
+	])("splits %p", (balance, expected) => {
+		const result = splitLiabilityBalance(balance);
+		expect(result).toEqual(expected);
+		expect(Object.is(result.debt, -0)).toBe(false);
 	});
 });

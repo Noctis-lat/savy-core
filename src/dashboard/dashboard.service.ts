@@ -256,8 +256,6 @@ export class DashboardService {
 		return cards.map((card) => {
 			const creditLimit = Number(card.creditLimit);
 			const latest = card.statements[0];
-			const used = latest ? Number(latest.balance) : Math.abs(Number(card.account.balance));
-			const available = Math.max(0, creditLimit - used);
 
 			// Use paymentDueDate (not periodEnd) for nextPaymentDue — per payment-due-date spec
 			const nextPaymentDue =
@@ -268,11 +266,15 @@ export class DashboardService {
 			const noInterestPayment = latest ? Number(latest.noInterestPayment) : null;
 			const interestAmount = latest ? Number(latest.interestAmount) : null;
 			const paymentDueDate = latest?.paymentDueDate ? latest.paymentDueDate.toISOString() : null;
-			// availableCredit = creditLimit - account.balance (see available-credit spec)
+			// availableCredit = creditLimit - account.balance (see available-credit spec).
+			// Uncapped: negative over limit, limit + saldo a favor with a credit balance.
 			const availableCredit = new Prisma.Decimal(card.creditLimit.toString())
 				.sub(new Prisma.Decimal(card.account.balance.toString()))
 				.toDecimalPlaces(2)
 				.toNumber();
+			// `available` is kept for the frontend contract and equals availableCredit, so
+			// the dashboard and the card endpoints never disagree on the same card.
+			const available = availableCredit;
 
 			return {
 				id: card.id,
