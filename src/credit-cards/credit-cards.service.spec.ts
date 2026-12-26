@@ -817,3 +817,80 @@ describe("CreditCardsService — create and update", () => {
 		expect(prisma.account.update).not.toHaveBeenCalled();
 	});
 });
+
+// ─── cancellation guard (credit balance) ─────────────────────────────────
+
+describe("CreditCardsService — remove with a credit balance", () => {
+	let service: CreditCardsService;
+	let prisma: {
+		creditCard: { findFirst: jest.Mock; update: jest.Mock };
+		account: { update: jest.Mock; delete: jest.Mock };
+		$transaction: jest.Mock;
+	};
+
+	beforeEach(async () => {
+		prisma = {
+			creditCard: { findFirst: jest.fn(), update: jest.fn() },
+			account: { update: jest.fn(), delete: jest.fn() },
+			$transaction: jest.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(prisma)),
+		};
+		const module: TestingModule = await Test.createTestingModule({
+			providers: [
+				CreditCardsService,
+				CreditCalculationService,
+				{ provide: PrismaService, useValue: prisma },
+			],
+		}).compile();
+		service = module.get(CreditCardsService);
+	});
+
+	const withBalance = (balance: string) =>
+		prisma.creditCard.findFirst.mockResolvedValue({
+			id: "card-1",
+			accountId: "acct-1",
+			account: { balance: new Decimal(balance) },
+		});
+
+	it.each(["remove", "removePermanent"] as const)(
+		"%s rejects a card that holds a credit balance",
+		async (method) => {
+			withBalance("-250.5");
+			const call = service[method]("card-1", "p1");
+			await expect(call).rejects.toThrow(BadRequestException);
+			await expect(service[method]("card-1", "p1")).rejects.toThrow(
+				"POST /credit-cards/:id/credit-balance/refund",
+			);
+			expect(prisma.creditCard.update).not.toHaveBeenCalled();
+			expect(prisma.account.update).not.toHaveBeenCalled();
+			expect(prisma.account.delete).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(["0", "1200"])("remove deactivates a card with balance %s", async (balance) => {
+		withBalance(balance);
+		await service.remove("card-1", "p1");
+		expect(prisma.creditCard.update).toHaveBeenCalledWith({
+			where: { id: "card-1" },
+			data: { isActive: false },
+		});
+		expect(prisma.account.update).toHaveBeenCalledWith({
+			where: { id: "acct-1" },
+			data: { isActive: false },
+		});
+	});
+
+	it.each(["0", "1200"])("removePermanent deletes a card with balance %s", async (balance) => {
+		withBalance(balance);
+		await service.removePermanent("card-1", "p1");
+		expect(prisma.account.delete).toHaveBeenCalledWith({ where: { id: "acct-1" } });
+	});
+
+	it("scopes the lookup to the profile and returns 404 when missing", async () => {
+		prisma.creditCard.findFirst.mockResolvedValue(null);
+		await expect(service.remove("card-1", "p1")).rejects.toThrow("Credit card not found");
+		expect(prisma.creditCard.findFirst.mock.calls[0][0].where).toEqual({
+			id: "card-1",
+			account: { profileId: "p1" },
+		});
+	});
+});

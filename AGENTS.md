@@ -82,6 +82,7 @@ src/{domain}/
 | CreditCardsModule | `src/credit-cards/` | ✓ Complete | Credit card logic: cut day, payment day, interest calc |
 | CardStatementsModule | `src/card-statements/` | ✓ Complete | Statement generation: min payment, no-interest payment, interest amount |
 | InstallmentPlansModule | `src/installment-plans/` | ✓ Complete | Active MSI/MSCI plans of a card, early payoff requests and refunds (a full refund cancels the plan) (`/credit-cards/:id/installment-plans`); own module because `CardStatementsModule` imports `CreditCardsModule` |
+| CreditBalanceModule | `src/credit-balance/` | ✓ Complete | Refund of a card's credit balance (saldo a favor) to a DEBIT/CASH account as a `TRANSFER` with no cash-advance fee (`POST /credit-cards/:id/credit-balance/refund`); own module because it needs `TransactionsService` and `StatementGenerationService` |
 | StatementReconciliationModule | `src/statement-reconciliation/` | ✓ Complete | Real bank figures of a generated statement with a snapshot of the computed figures and per-field differences (`/card-statements/:id/reconciliation`); adopt/undo of the bank PNGI, minimum payment and due date on the latest statement (re-applies its payments); the statement balance is never adjusted. Own module because `TransactionsModule` imports `CardStatementsModule` |
 | LoansModule | `src/loans/` | ✓ Complete | Loan tracking |
 | IncomeSourcesModule | `src/income-sources/` | ✓ Complete | Income source CRUD + bulk create, optional INCOME `categoryId` |
