@@ -10,6 +10,7 @@ export interface SavingsGoalWithComputed extends Omit<SavingsGoal, "targetAmount
 }
 
 export interface SavingsGoalsFilters {
+	isActive?: boolean;
 	isCompleted?: boolean;
 	sortBy?: "deadline" | "targetAmount" | "currentAmount";
 	order?: "asc" | "desc";
@@ -44,6 +45,7 @@ export class SavingsGoalsService {
 		profileId: string,
 		filters?: SavingsGoalsFilters,
 	): Promise<SavingsGoalsListResult> {
+		const isActive = filters?.isActive ?? true;
 		const sortBy = filters?.sortBy ?? "deadline";
 		const order = filters?.order ?? "asc";
 		const page = filters?.page ?? 1;
@@ -51,11 +53,12 @@ export class SavingsGoalsService {
 
 		// isCompleted and currentAmount are computed from account.balance, so the
 		// isCompleted filter and currentAmount sort cannot run at the DB layer.
-		// We fetch every goal matching the DB-level filters (profileId + search),
+		// We fetch every goal matching the DB-level filters (profileId + isActive + search),
 		// then filter, sort and paginate in memory. info totals cover the filtered
 		// set (after isCompleted, before pagination), mirroring budgets behaviour.
 		const where: Prisma.SavingsGoalWhereInput = {
 			profileId,
+			isActive,
 			...(filters?.search ? { name: { contains: filters.search, mode: "insensitive" } } : {}),
 		};
 

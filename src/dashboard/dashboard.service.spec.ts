@@ -319,6 +319,31 @@ describe("DashboardService", () => {
 		expect(loan.nextPaymentDue).toBeNull();
 	});
 
+	it("reads only active savings goals, loans and banks, counting only active accounts", async () => {
+		setupFindMany({
+			account: [],
+			transaction: [],
+			savingsGoal: [],
+			creditCard: [],
+			loan: [],
+			bank: [],
+		});
+		budgetsService.getProgressForAll.mockResolvedValue([]);
+
+		await service.getSummary(profile);
+
+		expect(prisma.savingsGoal.findMany).toHaveBeenCalledWith(
+			expect.objectContaining({ where: { profileId: "profile-1", isActive: true } }),
+		);
+		expect(prisma.loan.findMany).toHaveBeenCalledWith({
+			where: { isActive: true, account: { profileId: "profile-1", isActive: true } },
+		});
+		expect(prisma.bank.findMany).toHaveBeenCalledWith({
+			where: { profileId: "profile-1", isActive: true },
+			include: { _count: { select: { accounts: { where: { isActive: true } } } } },
+		});
+	});
+
 	it("maps banks with accountCount from _count", async () => {
 		setupFindMany({
 			account: [],
