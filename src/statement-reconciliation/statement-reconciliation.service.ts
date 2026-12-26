@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { StatementGenerationService } from "../card-statements/statement-generation.service";
 import {
 	compareLocalDates,
 	type LocalDate,
@@ -12,6 +13,7 @@ import {
 import type { CardStatement, StatementReconciliation } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { TransactionsService } from "../transactions/transactions.service";
 import type {
 	StatementReconciliationResponseDto,
 	UpsertStatementReconciliationDto,
@@ -31,10 +33,19 @@ type OwnedStatement = CardStatement & { creditCard: { accountId: string; cutDay:
  * cut and Savy shows the per-field differences against a snapshot of the figures it
  * computed. The statement balance is never adjusted: a balance difference caused by
  * movements is fixed by recording the missing movement.
+ *
+ * Adoption copies the bank PNGI, minimum payment and due date onto the statement, so
+ * they drive its status, the payments applied to it and the next period (interest
+ * trigger, late fee). Only the latest active statement of the card can be adopted or
+ * restored: later cuts were generated from the figures in place.
  */
 @Injectable()
 export class StatementReconciliationService {
-	constructor(private readonly prisma: PrismaService) {}
+	constructor(
+		private readonly prisma: PrismaService,
+		private readonly statementGeneration: StatementGenerationService,
+		private readonly transactions: TransactionsService,
+	) {}
 
 	async findOne(
 		statementId: string,
@@ -85,6 +96,97 @@ export class StatementReconciliationService {
 					});
 			return toResponseDto(saved, zone);
 		});
+	}
+
+	/**
+	 * Adopts the bank PNGI, minimum payment and due date: the statement takes them (its
+	 * balance and interest are untouched) and its payments are re-applied from scratch
+	 * against the new PNGI. The computed snapshot is refreshed from the statement right
+	 * before adoption, so undo restores exactly the figures that were replaced.
+	 */
+	async adopt(
+		statementId: string,
+		profileId: string,
+		timeZone?: string,
+	): Promise<StatementReconciliationResponseDto> {
+		return this.prisma.$transaction(async (tx) => {
+			const { statement, reconciliation } = await this.lockLatest(tx, statementId, profileId);
+			if (reconciliation.adoptedAt) {
+				throw new BadRequestException("The bank figures of this statement are already adopted");
+			}
+			const adopted = await tx.statementReconciliation.update({
+				where: { id: reconciliation.id },
+				data: { ...computedSnapshot(statement), adoptedAt: new Date(Date.now()) },
+			});
+			await tx.cardStatement.update({
+				where: { id: statement.id },
+				data: {
+					noInterestPayment: reconciliation.bankNoInterestPayment,
+					minPayment: reconciliation.bankMinPayment,
+					paymentDueDate: reconciliation.bankPaymentDueDate,
+				},
+			});
+			await this.transactions.reapplyStatementPayments(tx, statement.id);
+			return toResponseDto(adopted, resolveTimeZone(timeZone));
+		});
+	}
+
+	/** Restores the computed PNGI, minimum payment and due date and re-applies the payments. */
+	async undoAdopt(
+		statementId: string,
+		profileId: string,
+		timeZone?: string,
+	): Promise<StatementReconciliationResponseDto> {
+		return this.prisma.$transaction(async (tx) => {
+			const { statement, reconciliation } = await this.lockLatest(tx, statementId, profileId);
+			if (!reconciliation.adoptedAt) {
+				throw new BadRequestException("The bank figures of this statement are not adopted");
+			}
+			await tx.cardStatement.update({
+				where: { id: statement.id },
+				data: {
+					noInterestPayment: reconciliation.computedNoInterestPayment,
+					minPayment: reconciliation.computedMinPayment,
+					paymentDueDate: reconciliation.computedPaymentDueDate,
+				},
+			});
+			const restored = await tx.statementReconciliation.update({
+				where: { id: reconciliation.id },
+				data: { adoptedAt: null },
+			});
+			await this.transactions.reapplyStatementPayments(tx, statement.id);
+			return toResponseDto(restored, resolveTimeZone(timeZone));
+		});
+	}
+
+	/**
+	 * Generates the card's missing statements first, then requires the statement to be
+	 * the latest active one of its card. Locks the card account like every balance-moving
+	 * write, so no payment is applied concurrently while its payments are re-applied.
+	 */
+	private async lockLatest(
+		tx: Prisma.TransactionClient,
+		statementId: string,
+		profileId: string,
+	): Promise<{ statement: CardStatement; reconciliation: StatementReconciliation }> {
+		const owned = await this.findOwnedStatement(tx, statementId, profileId);
+		const accountId = owned.creditCard.accountId;
+		await tx.$queryRaw`SELECT id FROM accounts WHERE id = ${accountId} FOR UPDATE`;
+		await this.statementGeneration.generateForAccount(tx, accountId);
+		const statement = await this.findOwnedStatement(tx, statementId, profileId);
+		assertReconcilable(statement);
+		const latest = await tx.cardStatement.findFirst({
+			where: { creditCardId: statement.creditCardId, isActive: true },
+			orderBy: { periodEnd: "desc" },
+			select: { id: true },
+		});
+		if (latest?.id !== statement.id) {
+			throw new BadRequestException(
+				"Only the latest statement of the card can adopt or restore figures: later cuts were generated from the figures in place",
+			);
+		}
+		const reconciliation = await this.findReconciliation(tx, statementId);
+		return { statement, reconciliation };
 	}
 
 	/** Deletes the bank figures; rejected while they are adopted (undo first). */

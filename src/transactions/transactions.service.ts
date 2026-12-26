@@ -1278,14 +1278,38 @@ export class TransactionsService {
 	}
 
 	/**
+	 * Re-applies every PAYMENT of a statement from scratch after its PNGI changed (e.g.
+	 * the bank figures were adopted): clears the breakdowns applied to it, resets its
+	 * paidAmount to 0 and re-applies, oldest first, the payments of its window with the
+	 * same routine as a new payment. Payments left unapplied because the statement was
+	 * already paid are applied too when the new PNGI leaves room for them.
+	 *
+	 * Only for the latest active statement of the card: older statements' windows end
+	 * at the next cut, whose figures were generated from the old payment application.
+	 */
+	async reapplyStatementPayments(tx: Prisma.TransactionClient, statementId: string): Promise<void> {
+		const statement = await tx.cardStatement.findFirst({ where: { id: statementId } });
+		if (!statement) {
+			return;
+		}
+		await tx.transaction.updateMany({
+			where: { appliedStatementId: statement.id },
+			data: CLEARED_APPLICATION,
+		});
+		await this.setStatementPaidAmount(tx, statement, new Decimal(0));
+		await this.reapplyStatementWindow(tx, statement);
+	}
+
+	/**
 	 * Re-applies, oldest first, the unapplied PAYMENTs dated in a statement's
 	 * window (after its cut, up to the next cut), so application does not depend
-	 * on the order payments were recorded or removed.
+	 * on the order payments were recorded or removed. `excludeId` is a payment being
+	 * removed, never re-applied.
 	 */
 	private async reapplyStatementWindow(
 		tx: Prisma.TransactionClient,
 		statement: { creditCardId: string; periodEnd: Date },
-		excludeId: string,
+		excludeId?: string,
 	): Promise<void> {
 		const next = await tx.cardStatement.findFirst({
 			where: {
@@ -1301,7 +1325,7 @@ export class TransactionsService {
 		}
 		const pending = await tx.transaction.findMany({
 			where: {
-				id: { not: excludeId },
+				...(excludeId ? { id: { not: excludeId } } : {}),
 				type: "PAYMENT",
 				destinationAccountId: card.accountId,
 				appliedStatementId: null,
