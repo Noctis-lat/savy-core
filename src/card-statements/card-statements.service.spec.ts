@@ -102,6 +102,38 @@ describe("CardStatementsService (findAll filters)", () => {
 		// 750 + 2,142.31 mensualidad + 38.40 IVA
 		expect(result.minPaymentWithInstallments).toBe(2930.71);
 	});
+
+	it("summarizes the recorded bank figures and omits the raw reconciliation row", async () => {
+		const statement = {
+			id: "stmt-1",
+			minPayment: new Decimal(750),
+			noInterestPayment: new Decimal(5000),
+			paidAmount: new Decimal(0),
+			paymentDueDate: null,
+		};
+		prisma.cardStatement.findMany.mockResolvedValue([
+			{
+				...statement,
+				reconciliation: {
+					bankBalance: new Decimal("5230.50"),
+					computedBalance: new Decimal(5000),
+					adoptedAt: new Date("2026-11-20T18:00:00.000Z"),
+				},
+			},
+			{ ...statement, id: "stmt-2", reconciliation: null },
+		]);
+		Object.assign(prisma, { transaction: { groupBy: jest.fn().mockResolvedValue([]) } });
+
+		const [reconciled, plain] = await service.findAllByProfile("p1");
+
+		expect(prisma.cardStatement.findMany.mock.calls[0][0].include).toEqual({
+			reconciliation: { select: { bankBalance: true, computedBalance: true, adoptedAt: true } },
+		});
+		expect(reconciled.isReconciled).toBe(true);
+		expect(reconciled.reconciliation).toEqual({ isAdopted: true, balanceDifference: 230.5 });
+		expect(plain.isReconciled).toBe(false);
+		expect(plain.reconciliation).toBeNull();
+	});
 });
 
 describe("CardStatementsService.findTransactions", () => {

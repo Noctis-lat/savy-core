@@ -419,10 +419,47 @@ model CardStatement {
   creditCard   CreditCard   @relation(fields: [creditCardId], references: [id], onDelete: Cascade)
   transactions Transaction[]
   appliedPayments Transaction[] @relation("StatementPayments")
+  reconciliation StatementReconciliation?
 
   @@unique([creditCardId, periodStart])
   @@index([creditCardId, periodEnd])
   @@map("card_statements")
+}
+
+// ─── Statement Reconciliation ─────────────────────────────────────────
+// The real bank statement figures of a generated cut, next to a snapshot of the
+// figures Savy computed. Adoption copies the bank PNGI, minimum payment and due date
+// onto the statement (never its balance); undo restores the computed snapshot.
+model StatementReconciliation {
+  id          String @id @default(uuid())
+  statementId String @unique @map("statement_id")
+
+  // Bank figures (saldo deudor total, PNGI, minimum payment, due date)
+  bankBalance           Decimal  @map("bank_balance") @db.Decimal(12, 2)
+  bankNoInterestPayment Decimal  @map("bank_no_interest_payment") @db.Decimal(12, 2)
+  bankMinPayment        Decimal  @map("bank_min_payment") @db.Decimal(12, 2)
+  bankPaymentDueDate    DateTime @map("bank_payment_due_date")
+  bankInterestAmount    Decimal? @map("bank_interest_amount") @db.Decimal(12, 2)
+  bankInterestIva       Decimal? @map("bank_interest_iva") @db.Decimal(12, 2)
+  bankFees              Decimal? @map("bank_fees") @db.Decimal(12, 2)
+  notes                 String?
+
+  // Statement figures computed by Savy, taken when the bank figures were first recorded
+  computedBalance           Decimal   @map("computed_balance") @db.Decimal(12, 2)
+  computedNoInterestPayment Decimal   @map("computed_no_interest_payment") @db.Decimal(12, 2)
+  computedMinPayment        Decimal   @map("computed_min_payment") @db.Decimal(12, 2)
+  computedPaymentDueDate    DateTime? @map("computed_payment_due_date")
+  computedInterestAmount    Decimal   @map("computed_interest_amount") @db.Decimal(12, 2)
+
+  // Set while the bank PNGI, minimum payment and due date drive the statement
+  adoptedAt DateTime? @map("adopted_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  statement CardStatement @relation(fields: [statementId], references: [id], onDelete: Cascade)
+
+  @@map("statement_reconciliations")
 }
 
 // ─── Installment Plan ─────────────────────────────────────────────────

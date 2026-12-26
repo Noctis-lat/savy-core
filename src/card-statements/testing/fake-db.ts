@@ -17,6 +17,7 @@ export type Model =
 	| "cardStatement"
 	| "transaction"
 	| "installmentPlan"
+	| "statementReconciliation"
 	| "profile";
 export type Row = Record<string, unknown> & { id: string };
 export type Obj = Record<string, unknown>;
@@ -64,6 +65,7 @@ export class FakeDb {
 		cardStatement: [],
 		transaction: [],
 		installmentPlan: [],
+		statementReconciliation: [],
 		profile: [],
 	};
 	private seq = 0;
@@ -137,7 +139,9 @@ export class FakeDb {
 					? { paidAmount: 0, isPaid: false, isActive: true, remainingBalance: null }
 					: model === "installmentPlan"
 						? { importedMonths: 0 }
-						: {};
+						: model === "statementReconciliation"
+							? { adoptedAt: null }
+							: {};
 		const row: Row = {
 			id: `${model}-${this.seq}`,
 			createdAt: new Date(this.seq),

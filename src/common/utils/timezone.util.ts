@@ -114,6 +114,15 @@ export function compareLocalDates(a: LocalDate, b: LocalDate): number {
 	return Date.UTC(a.year, a.month - 1, a.day) - Date.UTC(b.year, b.month - 1, b.day);
 }
 
+/** Parses a `YYYY-MM-DD` calendar date; null when it is malformed or not a real date. */
+export function parseIsoLocalDate(value: string): LocalDate | null {
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+	const [year, month, day] = value.split("-").map(Number);
+	const parsed = { year, month, day };
+	if (!year || month < 1 || month > 12 || day < 1) return null;
+	return compareLocalDates(localDateInMonth(year, month, day), parsed) === 0 ? parsed : null;
+}
+
 /** Day count of a statement period and the 0-based day each instant falls on. */
 export interface PeriodDayCounter {
 	count: number;

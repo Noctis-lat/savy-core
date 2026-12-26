@@ -82,6 +82,7 @@ src/{domain}/
 | CreditCardsModule | `src/credit-cards/` | ✓ Complete | Credit card logic: cut day, payment day, interest calc |
 | CardStatementsModule | `src/card-statements/` | ✓ Complete | Statement generation: min payment, no-interest payment, interest amount |
 | InstallmentPlansModule | `src/installment-plans/` | ✓ Complete | Active MSI/MSCI plans of a card, early payoff requests and refunds (a full refund cancels the plan) (`/credit-cards/:id/installment-plans`); own module because `CardStatementsModule` imports `CreditCardsModule` |
+| StatementReconciliationModule | `src/statement-reconciliation/` | ✓ Complete | Real bank figures of a generated statement with a snapshot of the computed figures and per-field differences (`/card-statements/:id/reconciliation`); the statement balance is never adjusted |
 | LoansModule | `src/loans/` | ✓ Complete | Loan tracking |
 | IncomeSourcesModule | `src/income-sources/` | ✓ Complete | Income source CRUD + bulk create, optional INCOME `categoryId` |
 | IncomeGenerationModule | `src/income-generation/` | ✓ Complete | Hourly cron (`@nestjs/schedule`) that generates INCOME transactions from active income sources in each profile's timezone |

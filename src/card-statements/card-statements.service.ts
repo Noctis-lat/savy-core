@@ -14,11 +14,33 @@ import { computeStatementStatus, type StatementStatus } from "./statement-status
 /** A statement transaction; INSTALLMENT rows carry their plan summary. */
 export type StatementTransaction = Transaction & { installment: InstallmentDetail | null };
 
+/** Reconciliation fields read with every statement, for its summary. */
+const RECONCILIATION_SUMMARY_INCLUDE = {
+	reconciliation: { select: { bankBalance: true, computedBalance: true, adoptedAt: true } },
+} as const;
+
+type StatementWithReconciliation = CardStatement & {
+	reconciliation?: {
+		bankBalance: Prisma.Decimal;
+		computedBalance: Prisma.Decimal;
+		adoptedAt: Date | null;
+	} | null;
+};
+
+/** Summary of the bank figures recorded for a statement (see StatementReconciliationModule). */
+export interface StatementReconciliationSummary {
+	isAdopted: boolean;
+	/** Bank balance − computed balance snapshot. */
+	balanceDifference: number;
+}
+
 /** Response shape with computed fields. */
 export type CardStatementWithComputed = CardStatement & {
 	status: StatementStatus;
 	/** minPayment + the mensualidades billed on this statement (+ IVA of FRENCH MSCI interest). */
 	minPaymentWithInstallments: number;
+	isReconciled: boolean;
+	reconciliation: StatementReconciliationSummary | null;
 };
 
 @Injectable()
@@ -46,6 +68,7 @@ export class CardStatementsService {
 				...(filters?.isPaid !== undefined ? { isPaid: filters.isPaid } : {}),
 			},
 			orderBy: { [sortBy]: order },
+			include: RECONCILIATION_SUMMARY_INCLUDE,
 		});
 		const installments = await this.installmentTotals(statements.map((s) => s.id));
 		return statements.map((s) => this.toResponseDto(s, installments.get(s.id), timeZone));
@@ -59,12 +82,13 @@ export class CardStatementsService {
 		return this.withInstallments(await this.findOwned(id, profileId), timeZone);
 	}
 
-	private async findOwned(id: string, profileId: string): Promise<CardStatement> {
+	private async findOwned(id: string, profileId: string): Promise<StatementWithReconciliation> {
 		const statement = await this.prisma.cardStatement.findFirst({
 			where: {
 				id,
 				creditCard: { account: { profileId } },
 			},
+			include: RECONCILIATION_SUMMARY_INCLUDE,
 		});
 		if (!statement) {
 			throw new NotFoundException("Card statement not found");
@@ -158,6 +182,7 @@ export class CardStatementsService {
 		const statement = await this.prisma.cardStatement.update({
 			where: { id },
 			data: dto,
+			include: RECONCILIATION_SUMMARY_INCLUDE,
 		});
 		return this.withInstallments(statement, timeZone);
 	}
@@ -176,6 +201,7 @@ export class CardStatementsService {
 		const statement = await this.prisma.cardStatement.update({
 			where: { id },
 			data: { isActive: true },
+			include: RECONCILIATION_SUMMARY_INCLUDE,
 		});
 		return this.withInstallments(statement, timeZone);
 	}
@@ -225,7 +251,7 @@ export class CardStatementsService {
 	}
 
 	private async withInstallments(
-		statement: CardStatement,
+		statement: StatementWithReconciliation,
 		timeZone?: string,
 	): Promise<CardStatementWithComputed> {
 		const installments = await this.installmentTotals([statement.id]);
@@ -233,12 +259,21 @@ export class CardStatementsService {
 	}
 
 	private toResponseDto(
-		statement: CardStatement,
+		{ reconciliation, ...statement }: StatementWithReconciliation,
 		installments: Prisma.Decimal = new Prisma.Decimal(0),
 		timeZone?: string,
 	): CardStatementWithComputed {
 		return {
 			...statement,
+			isReconciled: Boolean(reconciliation),
+			reconciliation: reconciliation
+				? {
+						isAdopted: reconciliation.adoptedAt !== null,
+						balanceDifference: new Prisma.Decimal(reconciliation.bankBalance)
+							.sub(reconciliation.computedBalance)
+							.toNumber(),
+					}
+				: null,
 			// The due day ends at local midnight of the owner's profile timezone
 			status: computeStatementStatus(statement, new Date(), resolveTimeZone(timeZone)),
 			minPaymentWithInstallments: new Prisma.Decimal(statement.minPayment)

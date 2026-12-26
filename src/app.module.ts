@@ -22,6 +22,7 @@ import { PrismaModule } from "./prisma/prisma.module";
 import { ProfilesModule } from "./profiles/profiles.module";
 import { RecurringExpensesModule } from "./recurring-expenses/recurring-expenses.module";
 import { SavingsGoalsModule } from "./savings-goals/savings-goals.module";
+import { StatementReconciliationModule } from "./statement-reconciliation/statement-reconciliation.module";
 import { TransactionsModule } from "./transactions/transactions.module";
 
 @Module({
@@ -51,6 +52,7 @@ import { TransactionsModule } from "./transactions/transactions.module";
 		CreditCardsModule,
 		CardStatementsModule,
 		InstallmentPlansModule,
+		StatementReconciliationModule,
 		LoansModule,
 		DashboardModule,
 		RecurringExpensesModule,
