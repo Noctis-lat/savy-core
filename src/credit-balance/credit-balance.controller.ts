@@ -19,7 +19,7 @@ export class CreditBalanceController {
 	@Post("refund")
 	@ApiOperation({
 		summary:
-			"Refund the card's credit balance (saldo a favor) to a DEBIT or CASH account: a TRANSFER out of the card with no cash-advance fee",
+			"Refund the card's credit balance (saldo a favor) to a DEBIT or CASH account: a TRANSFER out of the card, dated now, with no cash-advance fee or interest",
 	})
 	@ApiSuccessResponse(
 		201,
@@ -28,7 +28,7 @@ export class CreditBalanceController {
 	)
 	@ApiErrorResponse(
 		400,
-		"Amount above the credit balance, destination not an active DEBIT/CASH account, date after today or on or before the last cut, or inactive card",
+		"Amount above the credit balance, destination not an active DEBIT/CASH account, inactive card, or a non-whitelisted field such as date (the refund is always dated now)",
 	)
 	@ApiErrorResponse(401, "Unauthorized")
 	@ApiErrorResponse(404, "Credit card or destination account not found")

@@ -474,6 +474,43 @@ describe("CreditCardsService — pagination and info", () => {
 		]);
 	});
 
+	it("sums totals as decimals: no float drift (0.1 + 0.2)", async () => {
+		prisma.creditCard.findMany.mockResolvedValue([
+			makeCard({
+				id: "card-a",
+				creditLimit: new Decimal("0.3"),
+				account: { id: "acct-a", balance: new Decimal("0.2") },
+			}),
+			makeCard({
+				id: "card-b",
+				creditLimit: new Decimal("0.5"),
+				account: { id: "acct-b", balance: new Decimal("0.3") },
+			}),
+		]);
+		prisma.cardStatement.findMany.mockResolvedValue([
+			{
+				creditCardId: "card-a",
+				paymentDueDate: null,
+				noInterestPayment: new Decimal("0.1"),
+				minPayment: new Decimal("0.1"),
+			},
+			{
+				creditCardId: "card-b",
+				paymentDueDate: null,
+				noInterestPayment: new Decimal("0.2"),
+				minPayment: new Decimal("0.2"),
+			},
+		]);
+		// In float: 0.1 + 0.2 = 0.30000000000000004
+		expect(0.1 + 0.2).not.toBe(0.3);
+
+		const result = await service.findAllByProfile("p1");
+		expect(result.info.totalAvailableCredit).toBe(0.3); // 0.1 + 0.2
+		expect(result.info.totalNoInterestPayment).toBe(0.3);
+		expect(result.info.totalMinPayment).toBe(0.3);
+		expect(result.info.totalDebt).toBe(0.5);
+	});
+
 	it("paginates data correctly with page and perPage", async () => {
 		const cards = Array.from({ length: 5 }, (_, i) =>
 			makeCard({
@@ -822,17 +859,36 @@ describe("CreditCardsService — create and update", () => {
 
 describe("CreditCardsService — remove with a credit balance", () => {
 	let service: CreditCardsService;
+	let calls: string[];
 	let prisma: {
 		creditCard: { findFirst: jest.Mock; update: jest.Mock };
-		account: { update: jest.Mock; delete: jest.Mock };
+		account: { findUniqueOrThrow: jest.Mock; update: jest.Mock; delete: jest.Mock };
+		$queryRaw: jest.Mock;
 		$transaction: jest.Mock;
 	};
 
 	beforeEach(async () => {
+		calls = [];
+		const track = (name: string) => async () => {
+			calls.push(name);
+		};
 		prisma = {
-			creditCard: { findFirst: jest.fn(), update: jest.fn() },
-			account: { update: jest.fn(), delete: jest.fn() },
-			$transaction: jest.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(prisma)),
+			creditCard: { findFirst: jest.fn(track("find-card")), update: jest.fn(track("update-card")) },
+			account: {
+				findUniqueOrThrow: jest.fn(track("read-balance")),
+				update: jest.fn(track("update-account")),
+				delete: jest.fn(track("delete-account")),
+			},
+			$queryRaw: jest.fn(async (sql: TemplateStringsArray, ...values: unknown[]) => {
+				calls.push(`lock:${sql.join("?")}:${values.join(",")}`);
+				return [];
+			}),
+			$transaction: jest.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+				calls.push("begin");
+				const result = await fn(prisma);
+				calls.push("commit");
+				return result;
+			}),
 		};
 		const module: TestingModule = await Test.createTestingModule({
 			providers: [
@@ -844,12 +900,18 @@ describe("CreditCardsService — remove with a credit balance", () => {
 		service = module.get(CreditCardsService);
 	});
 
-	const withBalance = (balance: string) =>
-		prisma.creditCard.findFirst.mockResolvedValue({
-			id: "card-1",
-			accountId: "acct-1",
-			account: { balance: new Decimal(balance) },
+	const withBalance = (balance: string) => {
+		prisma.creditCard.findFirst.mockImplementation(async () => {
+			calls.push("find-card");
+			return { id: "card-1", accountId: "acct-1" };
 		});
+		prisma.account.findUniqueOrThrow.mockImplementation(async () => {
+			calls.push("read-balance");
+			return { balance: new Decimal(balance) };
+		});
+	};
+
+	const LOCK = "lock:SELECT id FROM accounts WHERE id = ? FOR UPDATE:acct-1";
 
 	it.each(["remove", "removePermanent"] as const)(
 		"%s rejects a card that holds a credit balance",
@@ -865,6 +927,30 @@ describe("CreditCardsService — remove with a credit balance", () => {
 			expect(prisma.account.delete).not.toHaveBeenCalled();
 		},
 	);
+
+	it("remove locks the card account before the check and deactivates in the same transaction", async () => {
+		withBalance("0");
+		await service.remove("card-1", "p1");
+		expect(calls).toEqual([
+			"begin",
+			"find-card",
+			LOCK,
+			"read-balance",
+			"update-card",
+			"update-account",
+			"commit",
+		]);
+		expect(prisma.account.findUniqueOrThrow).toHaveBeenCalledWith({
+			where: { id: "acct-1" },
+			select: { balance: true },
+		});
+	});
+
+	it("removePermanent locks the card account before the check and deletes in the same transaction", async () => {
+		withBalance("1200");
+		await service.removePermanent("card-1", "p1");
+		expect(calls).toEqual(["begin", "find-card", LOCK, "read-balance", "delete-account", "commit"]);
+	});
 
 	it.each(["0", "1200"])("remove deactivates a card with balance %s", async (balance) => {
 		withBalance(balance);
@@ -885,12 +971,13 @@ describe("CreditCardsService — remove with a credit balance", () => {
 		expect(prisma.account.delete).toHaveBeenCalledWith({ where: { id: "acct-1" } });
 	});
 
-	it("scopes the lookup to the profile and returns 404 when missing", async () => {
+	it("scopes the lookup to the profile and returns 404 when missing, without locking", async () => {
 		prisma.creditCard.findFirst.mockResolvedValue(null);
 		await expect(service.remove("card-1", "p1")).rejects.toThrow("Credit card not found");
 		expect(prisma.creditCard.findFirst.mock.calls[0][0].where).toEqual({
 			id: "card-1",
 			account: { profileId: "p1" },
 		});
+		expect(prisma.$queryRaw).not.toHaveBeenCalled();
 	});
 });

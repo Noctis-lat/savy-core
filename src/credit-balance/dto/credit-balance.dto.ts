@@ -1,14 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
-import {
-	IsDateString,
-	IsNotEmpty,
-	IsNumber,
-	IsOptional,
-	IsPositive,
-	IsString,
-	MaxLength,
-} from "class-validator";
+import { IsNotEmpty, IsNumber, IsOptional, IsPositive, IsString, MaxLength } from "class-validator";
 
 export class RefundCreditBalanceDto {
 	@ApiProperty({
@@ -28,15 +20,6 @@ export class RefundCreditBalanceDto {
 	@IsString()
 	@IsNotEmpty()
 	destinationAccountId!: string;
-
-	@ApiPropertyOptional({
-		example: "2026-12-26T12:00:00.000Z",
-		description:
-			"Refund date (defaults to now). After the last statement cut and not after today in the profile timezone",
-	})
-	@IsOptional()
-	@IsDateString()
-	date?: string;
 
 	@ApiPropertyOptional({
 		example: "Credit balance refund",
@@ -72,7 +55,11 @@ export class CreditBalanceRefundTransactionDto {
 	})
 	description!: string | null;
 
-	@ApiProperty({ example: "2026-12-26T12:00:00.000Z", description: "Refund date" })
+	@ApiProperty({
+		example: "2026-12-26T12:00:00.000Z",
+		description:
+			"Refund date: always the instant of the request (1 ms after the card's latest movement if that one is not earlier)",
+	})
 	date!: Date;
 
 	@ApiProperty({ example: "2026-12-26T12:00:05.000Z", description: "Creation date" })

@@ -1,7 +1,9 @@
+import { BadRequestException, ValidationPipe } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import type { Profile } from "../generated/prisma/client";
 import { CreditBalanceController } from "./credit-balance.controller";
 import { CreditBalanceService } from "./credit-balance.service";
+import { RefundCreditBalanceDto } from "./dto/credit-balance.dto";
 
 describe("CreditBalanceController", () => {
 	let controller: CreditBalanceController;
@@ -26,5 +28,22 @@ describe("CreditBalanceController", () => {
 			card: { id: "card-1" },
 		});
 		expect(service.refund).toHaveBeenCalledWith("card-1", "profile-1", dto);
+	});
+
+	it("answers 400 to a body with a date: the refund is always dated now", async () => {
+		// Same options as the global ValidationPipe in main.ts
+		const pipe = new ValidationPipe({
+			whitelist: true,
+			forbidNonWhitelisted: true,
+			transform: true,
+			transformOptions: { enableImplicitConversion: true },
+		});
+		const metadata = { type: "body" as const, metatype: RefundCreditBalanceDto };
+
+		const body = { amount: 500, destinationAccountId: "acct-debit" };
+		await expect(pipe.transform(body, metadata)).resolves.toBeInstanceOf(RefundCreditBalanceDto);
+		await expect(
+			pipe.transform({ ...body, date: "2026-12-20T12:00:00.000Z" }, metadata),
+		).rejects.toThrow(BadRequestException);
 	});
 });

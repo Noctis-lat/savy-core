@@ -83,7 +83,6 @@ function makeFakeDb(cardBalance: number) {
 	};
 	const transactions: FakeTransaction[] = [];
 	const calls: string[] = [];
-	let lastCut: { periodEnd: Date } | null = null;
 
 	const tx = {
 		$queryRaw: jest.fn(async (sql: TemplateStringsArray, ...values: unknown[]) => {
@@ -147,9 +146,20 @@ function makeFakeDb(cardBalance: number) {
 				transactions.push(row);
 				return row;
 			}),
-		},
-		cardStatement: {
-			findFirst: jest.fn(async () => lastCut),
+			// Latest movement of the card (the refund date lookup)
+			findFirst: jest.fn(async (args: { where: { OR: Array<Record<string, string>> } }) => {
+				calls.push("latest-movement");
+				const own = transactions.filter((t) =>
+					args.where.OR.some(
+						(c) =>
+							(c.accountId !== undefined && t.accountId === c.accountId) ||
+							(c.destinationAccountId !== undefined &&
+								t.destinationAccountId === c.destinationAccountId),
+					),
+				);
+				own.sort((a, b) => b.date.getTime() - a.date.getTime());
+				return own[0] ? { date: own[0].date } : null;
+			}),
 		},
 		category: { findFirst: jest.fn() },
 	};
@@ -163,8 +173,21 @@ function makeFakeDb(cardBalance: number) {
 		card,
 		transactions,
 		calls,
-		setLastCut: (periodEnd: Date) => {
-			lastCut = { periodEnd };
+		/** Seeds an existing card movement (no balance effect). */
+		seedMovement: (date: Date, over: Partial<FakeTransaction> = {}) => {
+			transactions.push({
+				id: `seed-${transactions.length + 1}`,
+				accountId: "acct-debit",
+				destinationAccountId: CARD_ACCOUNT,
+				type: "PAYMENT",
+				amount: new Decimal(100),
+				description: null,
+				date,
+				commissionType: null,
+				parentTransactionId: null,
+				createdAt: NOW,
+				...over,
+			});
 		},
 	};
 }
@@ -285,6 +308,7 @@ describe("CreditBalanceService.refund", () => {
 		expect(db.calls).toEqual([
 			`lock:SELECT id FROM accounts WHERE id = ? FOR UPDATE:${CARD_ACCOUNT}`,
 			"generate",
+			"latest-movement",
 			"read-balance",
 		]);
 		expect(db.transactions).toHaveLength(0);
@@ -342,39 +366,48 @@ describe("CreditBalanceService.refund", () => {
 		).rejects.toThrow(NotFoundException);
 	});
 
-	it("rejects a date after today in the profile timezone and accepts later today", async () => {
+	it("dates the refund at the current instant when every card movement is earlier", async () => {
 		await setup(-1000);
+		db.seedMovement(new Date(NOW.getTime() - 1));
+		// A movement of another account dated later does not move the refund
+		db.seedMovement(new Date(NOW.getTime() + 60_000), {
+			accountId: "acct-debit",
+			destinationAccountId: "acct-other-card",
+		});
 
-		await expect(
-			service.refund("card-1", PROFILE, {
-				amount: 100,
-				destinationAccountId: "acct-debit",
-				date: "2026-12-27T06:30:00.000Z", // Dec 27 00:30 in Mexico City
-			}),
-		).rejects.toThrow("cannot be after today");
-
-		// Dec 26 23:30 in Mexico City: still today
-		await service.refund("card-1", PROFILE, {
+		const result = await service.refund("card-1", PROFILE, {
 			amount: 100,
 			destinationAccountId: "acct-debit",
-			date: "2026-12-27T05:30:00.000Z",
 		});
-		expect(db.transactions[0].date).toEqual(new Date("2026-12-27T05:30:00.000Z"));
+
+		expect(result.transaction.date).toEqual(NOW);
 	});
 
-	it("rejects a date on or before the last statement cut", async () => {
-		await setup(-1000);
-		db.setLastCut(new Date("2026-12-16T05:59:59.999Z"));
+	it.each([
+		["at the same instant", 0, 1],
+		["dated later today", 3_600_000, 3_600_001],
+	])(
+		"dates the refund 1 ms after a card movement %s",
+		async (_label, movementOffset, refundOffset) => {
+			await setup(-1000);
+			db.seedMovement(new Date(NOW.getTime() + movementOffset));
+			// The card as origin also counts (e.g. an earlier refund of the same instant)
+			db.seedMovement(new Date(NOW.getTime() - 5), {
+				accountId: CARD_ACCOUNT,
+				destinationAccountId: "acct-cash",
+				type: "TRANSFER",
+			});
 
-		await expect(
-			service.refund("card-1", PROFILE, {
+			const result = await service.refund("card-1", PROFILE, {
 				amount: 100,
 				destinationAccountId: "acct-debit",
-				date: "2026-12-15T18:00:00.000Z",
-			}),
-		).rejects.toThrow("after the last statement cut");
-		expect(db.transactions).toHaveLength(0);
-	});
+			});
+
+			const expected = new Date(NOW.getTime() + refundOffset);
+			expect(result.transaction.date).toEqual(expected);
+			expect(db.transactions.at(-1)?.date).toEqual(expected);
+		},
+	);
 });
 
 describe("RefundCreditBalanceDto validation", () => {
@@ -391,10 +424,21 @@ describe("RefundCreditBalanceDto validation", () => {
 		expect(await errorsOf({ amount: 1.005, destinationAccountId: "acct-1" })).toEqual(["amount"]);
 	});
 
-	it("requires a destination and validates the date", async () => {
+	it("requires a destination", async () => {
 		expect(await errorsOf({ amount: 1 })).toEqual(["destinationAccountId"]);
-		expect(await errorsOf({ amount: 1, destinationAccountId: "a", date: "tomorrow" })).toEqual([
-			"date",
+	});
+
+	it("rejects a date: the refund is always dated now (forbidNonWhitelisted → 400)", async () => {
+		const errors = await validate(
+			plainToInstance(RefundCreditBalanceDto, {
+				amount: 1,
+				destinationAccountId: "a",
+				date: "2026-12-20T12:00:00.000Z",
+			}),
+			{ whitelist: true, forbidNonWhitelisted: true },
+		);
+		expect(errors.map((e) => [e.property, Object.keys(e.constraints ?? {})])).toEqual([
+			["date", ["whitelistValidation"]],
 		]);
 	});
 });
