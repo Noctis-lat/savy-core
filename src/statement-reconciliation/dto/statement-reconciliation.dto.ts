@@ -1,8 +1,11 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
-import { IsNumber, IsOptional, IsString, Matches, MaxLength, Min } from "class-validator";
+import { IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min } from "class-validator";
 
 const LOCAL_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Largest amount a Decimal(12, 2) column holds. */
+export const RECONCILIATION_MAX_AMOUNT = 9999999999.99;
 
 /** Max length of the free-text notes of a reconciliation. */
 export const RECONCILIATION_NOTES_MAX_LENGTH = 500;
@@ -18,6 +21,8 @@ export class UpsertStatementReconciliationDto {
 	})
 	@Type(() => Number)
 	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(-RECONCILIATION_MAX_AMOUNT)
+	@Max(RECONCILIATION_MAX_AMOUNT)
 	balance!: number;
 
 	@ApiProperty({
@@ -27,12 +32,17 @@ export class UpsertStatementReconciliationDto {
 	@Type(() => Number)
 	@IsNumber({ maxDecimalPlaces: 2 })
 	@Min(0)
+	@Max(RECONCILIATION_MAX_AMOUNT)
 	noInterestPayment!: number;
 
-	@ApiProperty({ example: 650, description: "Minimum payment on the bank statement" })
+	@ApiProperty({
+		example: 650,
+		description: "Minimum payment on the bank statement (at most the PNGI)",
+	})
 	@Type(() => Number)
 	@IsNumber({ maxDecimalPlaces: 2 })
 	@Min(0)
+	@Max(RECONCILIATION_MAX_AMOUNT)
 	minPayment!: number;
 
 	@ApiProperty({
@@ -51,16 +61,18 @@ export class UpsertStatementReconciliationDto {
 	@Type(() => Number)
 	@IsNumber({ maxDecimalPlaces: 2 })
 	@Min(0)
+	@Max(RECONCILIATION_MAX_AMOUNT)
 	interestAmount?: number;
 
 	@ApiPropertyOptional({
 		example: 15.82,
-		description: "IVA on the interest charged on the bank statement",
+		description: "IVA on the interest charged on the bank statement (requires interestAmount)",
 	})
 	@IsOptional()
 	@Type(() => Number)
 	@IsNumber({ maxDecimalPlaces: 2 })
 	@Min(0)
+	@Max(RECONCILIATION_MAX_AMOUNT)
 	interestIva?: number;
 
 	@ApiPropertyOptional({
@@ -71,6 +83,7 @@ export class UpsertStatementReconciliationDto {
 	@Type(() => Number)
 	@IsNumber({ maxDecimalPlaces: 2 })
 	@Min(0)
+	@Max(RECONCILIATION_MAX_AMOUNT)
 	fees?: number;
 
 	@ApiPropertyOptional({

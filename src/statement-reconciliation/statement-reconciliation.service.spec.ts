@@ -15,6 +15,14 @@ import { StatementReconciliationService } from "./statement-reconciliation.servi
 const Decimal = Prisma.Decimal;
 type Decimal = Prisma.Decimal;
 type Tx = Prisma.TransactionClient;
+type FakeClient = {
+	$queryRaw: (...args: unknown[]) => Promise<unknown>;
+	$transaction: (cb: (tx: unknown) => Promise<unknown>) => Promise<unknown>;
+	statementReconciliation: Record<
+		"findUnique" | "create",
+		(...args: unknown[]) => Promise<unknown>
+	>;
+};
 
 /**
  * Statement reconciliation over the in-memory Prisma fake, with statements generated
@@ -37,6 +45,7 @@ async function buildHarness(db: FakeDb) {
 		generation: moduleRef.get(StatementGenerationService),
 		backfill: moduleRef.get(StatementBackfillService),
 		transactions: moduleRef.get(TransactionsService),
+		prisma: moduleRef.get(PrismaService) as unknown as FakeClient,
 	};
 }
 
@@ -215,11 +224,140 @@ describe("StatementReconciliationService (record bank figures)", () => {
 	});
 
 	it.each([
+		["before the cut", "2026-10-10"],
 		["on the cut", "2026-10-15"],
 		["on the next cut", "2026-11-15"],
+		["after the next cut", "2026-11-20"],
 		["not a real date", "2026-02-30"],
 	])("rejects a due date %s", async (_label, paymentDueDate) => {
 		await expect(upsert({ ...bankFigures, paymentDueDate })).rejects.toThrow(BadRequestException);
+		expect(db.tables.statementReconciliation).toHaveLength(0);
+	});
+
+	it.each([
+		["the day after the cut", "2026-10-16", new Date(2026, 9, 16)],
+		["the day before the next cut", "2026-11-14", new Date(2026, 10, 14)],
+	])("accepts a due date on %s", async (_label, paymentDueDate, stored) => {
+		const result = await upsert({ ...bankFigures, paymentDueDate });
+
+		expect(result.bank.paymentDueDate).toEqual(stored);
+	});
+
+	describe("due date bound with a later statement", () => {
+		const cutDay = (day: number) => {
+			db.tables.creditCard[0].cutDay = day;
+		};
+
+		it("uses the next statement's cut, not the card's current cut day", async () => {
+			// The Nov 15 cut exists; the card's cut day changes afterwards
+			await generateAt(db, h, card.accountId, new Date(2026, 10, 16));
+			expect(db.tables.cardStatement).toHaveLength(2);
+
+			// Cut day 25 would allow up to Nov 24: the Nov 15 statement bounds it
+			cutDay(25);
+			await expect(upsert({ ...bankFigures, paymentDueDate: "2026-11-20" })).rejects.toThrow(
+				BadRequestException,
+			);
+			await expect(upsert({ ...bankFigures, paymentDueDate: "2026-11-15" })).rejects.toThrow(
+				BadRequestException,
+			);
+
+			// Cut day 10 would reject Nov 12: before the Nov 15 statement it is valid
+			cutDay(10);
+			const result = await upsert({ ...bankFigures, paymentDueDate: "2026-11-12" });
+			expect(result.bank.paymentDueDate).toEqual(new Date(2026, 10, 12));
+		});
+
+		it("ignores an inactive later statement and falls back to the card's cut day", async () => {
+			await generateAt(db, h, card.accountId, new Date(2026, 10, 16));
+			db.tables.cardStatement[1].isActive = false;
+			cutDay(10);
+
+			// Computed next cut: Nov 10
+			await expect(upsert({ ...bankFigures, paymentDueDate: "2026-11-12" })).rejects.toThrow(
+				BadRequestException,
+			);
+			await expect(upsert({ ...bankFigures, paymentDueDate: "2026-11-09" })).resolves.toMatchObject(
+				{ statementId: statement.id },
+			);
+		});
+	});
+
+	it("rejects a minimum payment above the PNGI and accepts one equal to it", async () => {
+		await expect(upsert({ ...bankFigures, minPayment: 3400.01 })).rejects.toThrow(
+			"minPayment cannot exceed noInterestPayment",
+		);
+		expect(db.tables.statementReconciliation).toHaveLength(0);
+
+		const result = await upsert({ ...bankFigures, minPayment: 3400 });
+		expect(result.bank.minPayment).toBe(3400);
+	});
+
+	it("rejects IVA on interest without the interest, and accepts interest without IVA", async () => {
+		await expect(upsert({ ...bankFigures, interestAmount: undefined })).rejects.toThrow(
+			"interestIva requires interestAmount",
+		);
+		expect(db.tables.statementReconciliation).toHaveLength(0);
+
+		const result = await upsert({ ...bankFigures, interestIva: undefined });
+		expect(result.bank).toMatchObject({ interestAmount: 10, interestIva: null });
+		expect(result.differences.interestAmount).toBe(10);
+	});
+
+	it("locks the card account before reading adoptedAt on PUT and DELETE", async () => {
+		await upsert();
+		const lock = jest.spyOn(h.prisma, "$queryRaw");
+		const read = jest.spyOn(h.prisma.statementReconciliation, "findUnique");
+
+		await upsert();
+		await h.reconciliation.remove(statement.id, PROFILE_ID);
+
+		// One lock per request, on the card account, each before its reconciliation read
+		expect(lock.mock.calls.map((call) => call[1])).toEqual([card.accountId, card.accountId]);
+		expect(read).toHaveBeenCalledTimes(2);
+		for (const i of [0, 1]) {
+			expect(lock.mock.invocationCallOrder[i]).toBeLessThan(read.mock.invocationCallOrder[i]);
+		}
+		expect(lock.mock.invocationCallOrder[1]).toBeGreaterThan(read.mock.invocationCallOrder[0]);
+	});
+
+	it("retries a first PUT that lost the create race (P2002) as a replace", async () => {
+		// The row a concurrent first PUT commits, with its own figures and snapshot
+		await upsert({ ...bankFigures, balance: 3500, notes: "concurrent" });
+		const concurrent = { ...db.tables.statementReconciliation[0] };
+		db.tables.statementReconciliation = [];
+		const run = h.prisma.$transaction;
+		jest.spyOn(h.prisma, "$transaction").mockImplementationOnce(async (cb) => {
+			try {
+				return await run(cb);
+			} finally {
+				// It commits between this request's read and its create
+				db.tables.statementReconciliation.push({ ...concurrent });
+			}
+		});
+		const create = jest
+			.spyOn(h.prisma.statementReconciliation, "create")
+			.mockRejectedValueOnce(
+				Object.assign(new Error("Unique constraint failed"), { code: "P2002" }),
+			);
+
+		const result = await upsert();
+
+		expect(create).toHaveBeenCalledTimes(1);
+		expect(result.id).toBe(concurrent.id);
+		expect(result.bank.balance).toBe(3650);
+		expect(result.notes).toBe("Bank charged a fee");
+		expect(db.tables.statementReconciliation).toHaveLength(1);
+	});
+
+	it("does not retry other write errors", async () => {
+		const create = jest
+			.spyOn(h.prisma.statementReconciliation, "create")
+			.mockRejectedValueOnce(new Error("connection lost"));
+
+		await expect(upsert()).rejects.toThrow("connection lost");
+		expect(create).toHaveBeenCalledTimes(1);
+		expect(db.tables.statementReconciliation).toHaveLength(0);
 	});
 
 	it("rejects replacing or deleting adopted figures (undo first)", async () => {
@@ -410,6 +548,49 @@ describe("StatementReconciliationService (adopt the bank figures)", () => {
 			expect(fees.map((f) => money(f.amount))).toEqual(["116.00"]);
 			// Due day of the adopted date (Nov 5), not the computed one (Nov 4)
 			expect(fees[0].date).toEqual(new Date(2026, 10, 5, 23, 59, 59, 999));
+		});
+
+		/**
+		 * UNPAID_PORTION card: 3,500 billed at the Oct 15 cut, 1,000 paid on Nov 5 (after
+		 * the computed due date, Nov 4). Returns the interest of the Nov 15 cut.
+		 */
+		async function unpaidPortionInterest(adoptedDueDate?: string): Promise<Decimal> {
+			const fresh = new FakeDb();
+			const c = seedCard(fresh, "card-u");
+			fresh.tables.creditCard[0].partialPngiInterestMode = "UNPAID_PORTION";
+			const fh = await buildHarness(fresh);
+			fresh.expense(c.accountId, 1000, new Date(2026, 8, 20));
+			fresh.expense(c.accountId, 2500, new Date(2026, 9, 1));
+			await generateAt(fresh, fh, c.accountId, new Date(2026, 9, 16));
+			const [first] = fresh.tables.cardStatement;
+			await pay(fresh, fh, c.accountId, 1000, new Date(2026, 10, 5, 12));
+			if (adoptedDueDate) {
+				await fh.reconciliation.upsert(
+					first.id,
+					PROFILE_ID,
+					{
+						balance: 3500,
+						noInterestPayment: 3500,
+						minPayment: 250,
+						paymentDueDate: adoptedDueDate,
+					},
+					PROCESS_TZ,
+				);
+				await at(DURING_CYCLE, () => fh.reconciliation.adopt(first.id, PROFILE_ID, PROCESS_TZ));
+			}
+			await generateAt(fresh, fh, c.accountId, NEXT_CUT_READ);
+			return new Decimal(fresh.tables.cardStatement[1].interestAmount as Decimal);
+		}
+
+		it("UNPAID_PORTION shifts the payments made by the adopted due date", async () => {
+			// Computed due date (Nov 4): the Nov 5 payment is late and is not shifted
+			const computed = await unpaidPortionInterest();
+			// Adopted due date (Nov 6): the same payment is on time and counts from day 0
+			const adopted = await unpaidPortionInterest("2026-11-06");
+
+			expect(computed.gt(0)).toBe(true);
+			expect(adopted.gt(0)).toBe(true);
+			expect(adopted.lt(computed)).toBe(true);
 		});
 	});
 
