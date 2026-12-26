@@ -2,6 +2,7 @@ import { Body, Controller, Delete, Get, Param, Patch, Post, Query } from "@nestj
 import { ApiBearerAuth, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { CurrentUser } from "../auth/current-user.decorator";
 import {
+	ApiArraySuccessResponse,
 	ApiErrorResponse,
 	ApiMessageResponse,
 	ApiSuccessResponse,
@@ -12,6 +13,7 @@ import {
 	CreateCreditCardDto,
 	CreditCardListResponseDto,
 	CreditCardResponseDto,
+	CreditLimitChangeResponseDto,
 	QueryCreditCardsDto,
 	UpdateCreditCardDto,
 } from "./dto/credit-card.dto";
@@ -53,6 +55,23 @@ export class CreditCardsController {
 		return this.creditCardsService.findOne(id, profile.id);
 	}
 
+	@Get(":id/credit-limit-history")
+	@ApiOperation({
+		summary:
+			"Credit limit history of a credit card, oldest first: each limit with the instant it took effect",
+	})
+	@ApiArraySuccessResponse(
+		200,
+		CreditLimitChangeResponseDto,
+		"Returns the credit limit changes ordered by effectiveAt ascending",
+	)
+	@ApiErrorResponse(401, "Unauthorized")
+	@ApiErrorResponse(404, "Credit card not found")
+	@ApiErrorResponse(500, "Internal server error")
+	async findCreditLimitHistory(@Param("id") id: string, @CurrentUser() profile: Profile) {
+		return this.creditCardsService.findCreditLimitHistory(id, profile.id);
+	}
+
 	@Get("account/:accountId")
 	@ApiOperation({ summary: "Get the credit card linked to a given account ID" })
 	@ApiSuccessResponse(
@@ -81,7 +100,10 @@ export class CreditCardsController {
 	@Patch(":id")
 	@ApiOperation({ summary: "Update a credit card by ID" })
 	@ApiSuccessResponse(200, CreditCardResponseDto, "Returns the updated credit card")
-	@ApiErrorResponse(400, "Validation error or invalid request data")
+	@ApiErrorResponse(
+		400,
+		"Validation error, or creditLimitEffectiveDate without a changed creditLimit, in the future, or not after the latest generated cut and the latest recorded change",
+	)
 	@ApiErrorResponse(401, "Unauthorized")
 	@ApiErrorResponse(404, "Credit card not found")
 	@ApiErrorResponse(500, "Internal server error")

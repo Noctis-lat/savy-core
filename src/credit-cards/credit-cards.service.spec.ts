@@ -1,7 +1,8 @@
-import { BadRequestException } from "@nestjs/common";
+import { BadRequestException, NotFoundException } from "@nestjs/common";
 import { Test, type TestingModule } from "@nestjs/testing";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
+import { zonedInstant } from "../common/utils/timezone.util";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { CreditCalculationService } from "./calculations/credit-calculation.service";
@@ -563,6 +564,7 @@ describe("CreditCardsService — create and update", () => {
 			update: jest.Mock;
 		};
 		cardStatement: { findFirst: jest.Mock };
+		creditLimitChange: { create: jest.Mock; findFirst: jest.Mock; findMany: jest.Mock };
 		$transaction: jest.Mock;
 	};
 
@@ -590,6 +592,11 @@ describe("CreditCardsService — create and update", () => {
 				),
 			},
 			cardStatement: { findFirst: jest.fn().mockResolvedValue(null) },
+			creditLimitChange: {
+				create: jest.fn().mockResolvedValue({}),
+				findFirst: jest.fn().mockResolvedValue(null),
+				findMany: jest.fn().mockResolvedValue([]),
+			},
 			$transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
 		};
 		const module: TestingModule = await Test.createTestingModule({
@@ -627,6 +634,8 @@ describe("CreditCardsService — create and update", () => {
 			cutDay: 5,
 			paymentDueDays: 20,
 			interestRate: 0.36,
+			// The credit limit history starts with the initial limit, effective at creation
+			creditLimitChanges: { create: { creditLimit: 50000, effectiveAt: new Date(2026, 0, 1, 12) } },
 		});
 		expect(data).not.toHaveProperty("paymentDay");
 	});
@@ -849,9 +858,130 @@ describe("CreditCardsService — create and update", () => {
 	});
 
 	it("update does not touch the account when identity fields are absent", async () => {
-		await service.update("card-1", "p1", { creditLimit: 20000 });
+		await service.update("card-1", "p1", { interestRate: 0.4 });
 		expect(prisma.$transaction).not.toHaveBeenCalled();
 		expect(prisma.account.update).not.toHaveBeenCalled();
+	});
+
+	describe("credit limit history", () => {
+		const TZ = "America/Mexico_City";
+		const lastCut = zonedInstant({ year: 2025, month: 12, day: 15 }, TZ, 23, 59, 59, 999);
+
+		beforeEach(() => {
+			prisma.account.findFirst.mockResolvedValue({ profile: { timezone: TZ } });
+			// Latest generated statement (the latest unpaid lookup after the update is unpaid too)
+			prisma.cardStatement.findFirst.mockResolvedValue({ periodEnd: lastCut });
+		});
+
+		it("records a changed limit effective now, in the same transaction as the update", async () => {
+			const updated = await service.update("card-1", "p1", { creditLimit: 5000 });
+			expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+			expect(prisma.creditCard.update.mock.calls[0][0].data).toEqual({ creditLimit: 5000 });
+			expect(prisma.creditLimitChange.create).toHaveBeenCalledWith({
+				data: { creditCardId: "card-1", creditLimit: 5000, effectiveAt: new Date(2026, 0, 1, 12) },
+			});
+			// "Now" figures keep using the current limit: 5000 - balance 3000
+			expect(updated.availableCredit).toBe(2000);
+		});
+
+		it("does not record an unchanged limit", async () => {
+			await service.update("card-1", "p1", { creditLimit: 10000 });
+			expect(prisma.creditLimitChange.create).not.toHaveBeenCalled();
+			expect(prisma.$transaction).not.toHaveBeenCalled();
+		});
+
+		it("backdates a change to the local midnight of creditLimitEffectiveDate", async () => {
+			await service.update("card-1", "p1", {
+				creditLimit: 15000,
+				creditLimitEffectiveDate: "2025-12-20",
+			});
+			expect(prisma.creditCard.update.mock.calls[0][0].data).toEqual({ creditLimit: 15000 });
+			expect(prisma.creditLimitChange.create).toHaveBeenCalledWith({
+				data: {
+					creditCardId: "card-1",
+					creditLimit: 15000,
+					effectiveAt: zonedInstant({ year: 2025, month: 12, day: 20 }, TZ),
+				},
+			});
+			expect(prisma.cardStatement.findFirst).toHaveBeenCalledWith({
+				where: { creditCardId: "card-1", isActive: true },
+				orderBy: { periodEnd: "desc" },
+				select: { periodEnd: true },
+			});
+		});
+
+		it.each([
+			["on the latest generated cut", "2025-12-15", {}],
+			["before the latest generated cut", "2025-11-30", {}],
+			["in the future", "2026-01-02", {}],
+			[
+				"on or before the latest recorded change",
+				"2025-12-20",
+				{ latestChange: zonedInstant({ year: 2025, month: 12, day: 20 }, TZ) },
+			],
+		])("rejects a backdate %s", async (_, date, { latestChange }: { latestChange?: Date }) => {
+			if (latestChange) {
+				prisma.creditLimitChange.findFirst.mockResolvedValue({ effectiveAt: latestChange });
+			}
+			await expect(
+				service.update("card-1", "p1", { creditLimit: 5000, creditLimitEffectiveDate: date }),
+			).rejects.toThrow(BadRequestException);
+			expect(prisma.creditCard.update).not.toHaveBeenCalled();
+			expect(prisma.creditLimitChange.create).not.toHaveBeenCalled();
+		});
+
+		it("rejects creditLimitEffectiveDate without a changed limit", async () => {
+			for (const dto of [
+				{ creditLimitEffectiveDate: "2025-12-20" },
+				{ creditLimit: 10000, creditLimitEffectiveDate: "2025-12-20" },
+			]) {
+				await expect(service.update("card-1", "p1", dto)).rejects.toThrow(BadRequestException);
+			}
+			expect(prisma.creditCard.update).not.toHaveBeenCalled();
+		});
+
+		it("validates creditLimitEffectiveDate as YYYY-MM-DD", async () => {
+			for (const [value, valid] of [
+				["2025-12-20", true],
+				["2025-12-20T00:00:00Z", false],
+				["20/12/2025", false],
+			] as const) {
+				const errors = await validate(
+					plainToInstance(UpdateCreditCardDto, { creditLimitEffectiveDate: value }),
+				);
+				expect(errors.length === 0).toBe(valid);
+			}
+		});
+
+		it("lists the history of an owned card oldest first, with numeric limits", async () => {
+			const first = new Date("2026-01-01T06:00:00.000Z");
+			const second = new Date("2026-03-01T06:00:00.000Z");
+			prisma.creditLimitChange.findMany.mockResolvedValue([
+				{ id: "c1", creditLimit: new Decimal(10000), effectiveAt: first },
+				{ id: "c2", creditLimit: new Decimal("7500.50"), effectiveAt: second },
+			]);
+			await expect(service.findCreditLimitHistory("card-1", "p1")).resolves.toEqual([
+				{ creditLimit: 10000, effectiveAt: first },
+				{ creditLimit: 7500.5, effectiveAt: second },
+			]);
+			expect(prisma.creditCard.findFirst.mock.calls[0][0].where).toEqual({
+				id: "card-1",
+				account: { profileId: "p1" },
+			});
+			expect(prisma.creditLimitChange.findMany).toHaveBeenCalledWith({
+				where: { creditCardId: "card-1" },
+				orderBy: [{ effectiveAt: "asc" }, { createdAt: "asc" }],
+				select: { creditLimit: true, effectiveAt: true },
+			});
+		});
+
+		it("returns 404 for the history of a card the user does not own", async () => {
+			prisma.creditCard.findFirst.mockResolvedValue(null);
+			await expect(service.findCreditLimitHistory("card-x", "p1")).rejects.toThrow(
+				NotFoundException,
+			);
+			expect(prisma.creditLimitChange.findMany).not.toHaveBeenCalled();
+		});
 	});
 });
 

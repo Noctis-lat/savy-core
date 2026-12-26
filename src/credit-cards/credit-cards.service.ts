@@ -1,6 +1,12 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { computeNetWorth, splitLiabilityBalance } from "../common/utils/net-worth.util";
-import { resolveTimeZone } from "../common/utils/timezone.util";
+import {
+	compareLocalDates,
+	parseIsoLocalDate,
+	resolveTimeZone,
+	toLocalDate,
+	zonedInstant,
+} from "../common/utils/timezone.util";
 import type { Account, CreditCard } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
@@ -279,6 +285,32 @@ export class CreditCardsService {
 		return this.toResponseDto(card, card.account, null);
 	}
 
+	/**
+	 * Credit limit history of an owned card, oldest first. Each row is the limit in force
+	 * from its effectiveAt until the next row.
+	 */
+	async findCreditLimitHistory(
+		id: string,
+		profileId: string,
+	): Promise<Array<{ creditLimit: number; effectiveAt: Date }>> {
+		const card = await this.prisma.creditCard.findFirst({
+			where: { id, account: { profileId } },
+			select: { id: true },
+		});
+		if (!card) {
+			throw new NotFoundException("Credit card not found");
+		}
+		const changes = await this.prisma.creditLimitChange.findMany({
+			where: { creditCardId: id },
+			orderBy: [{ effectiveAt: "asc" }, { createdAt: "asc" }],
+			select: { creditLimit: true, effectiveAt: true },
+		});
+		return changes.map((c) => ({
+			creditLimit: new Decimal(c.creditLimit).toNumber(),
+			effectiveAt: c.effectiveAt,
+		}));
+	}
+
 	private createCard(
 		tx: Prisma.TransactionClient,
 		dto: CreateCreditCardDto,
@@ -306,6 +338,10 @@ export class CreditCardsService {
 					? { partialPngiInterestMode: dto.partialPngiInterestMode }
 					: {}),
 				...(dto.paymentAccountId ? { paymentAccountId: dto.paymentAccountId } : {}),
+				// The credit limit history starts with the initial limit, effective at creation
+				creditLimitChanges: {
+					create: { creditLimit: dto.creditLimit, effectiveAt: new Date(Date.now()) },
+				},
 			},
 			include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 		});
@@ -317,23 +353,30 @@ export class CreditCardsService {
 		dto: UpdateCreditCardDto,
 	): Promise<CreditCardWithComputed> {
 		const existing = await this.findOne(id, profileId);
-		const { paymentDay, name, color, icon, paymentAccountId, ...rest } = dto;
+		const { paymentDay, name, color, icon, paymentAccountId, creditLimitEffectiveDate, ...rest } =
+			dto;
 		this.validateAnnualFee(
 			dto.annualFee !== undefined ? dto.annualFee : existing.annualFee,
 			dto.annualFeeMonth !== undefined ? dto.annualFeeMonth : existing.annualFeeMonth,
 		);
 
+		const limitChanged =
+			dto.creditLimit !== undefined && !new Decimal(dto.creditLimit).eq(existing.creditLimit);
+		if (creditLimitEffectiveDate !== undefined && !limitChanged) {
+			throw new BadRequestException(
+				"creditLimitEffectiveDate requires a creditLimit different from the current one",
+			);
+		}
+		const needsTimeZone = paymentDay !== undefined || creditLimitEffectiveDate !== undefined;
+		const timeZone = needsTimeZone ? await this.ownerTimeZone(existing.accountId) : null;
+
 		const data: Prisma.CreditCardUpdateInput = { ...rest };
 		// paymentDay recomputes the offset; a cut-day-only change keeps the offset as-is.
-		if (paymentDay !== undefined) {
-			const owner = await this.prisma.account.findFirst({
-				where: { id: existing.accountId },
-				select: { profile: { select: { timezone: true } } },
-			});
+		if (paymentDay !== undefined && timeZone) {
 			data.paymentDueDays = calculatePaymentDueDays(
 				dto.cutDay ?? existing.cutDay,
 				paymentDay,
-				resolveTimeZone(owner?.profile?.timezone),
+				timeZone,
 			);
 		}
 		// paymentAccountId: null clears it, a string sets it (with ownership validation)
@@ -352,22 +395,34 @@ export class CreditCardsService {
 			...(icon !== undefined ? { icon } : {}),
 		};
 
+		const hasIdentity = Object.keys(identity).length > 0;
 		let updated: CreditCard & { account: AccountWithTimezone; paymentAccount: Account | null };
-		if (Object.keys(identity).length === 0) {
+		if (!hasIdentity && !limitChanged) {
 			updated = await this.prisma.creditCard.update({
 				where: { id },
 				data,
 				include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 			});
 		} else {
-			// Entity-superior: identity changes sync one-way card -> account, atomically.
+			// Entity-superior: identity changes sync one-way card -> account, atomically. A
+			// changed limit is recorded in the history in the same transaction.
 			updated = await this.prisma.$transaction(async (tx) => {
+				const effectiveAt = limitChanged
+					? await this.creditLimitEffectiveAt(tx, id, creditLimitEffectiveDate, timeZone)
+					: null;
 				const card = await tx.creditCard.update({
 					where: { id },
 					data: { ...data, ...identity },
 					include: { account: ACCOUNT_WITH_TIMEZONE, paymentAccount: true },
 				});
-				await tx.account.update({ where: { id: existing.accountId }, data: identity });
+				if (hasIdentity) {
+					await tx.account.update({ where: { id: existing.accountId }, data: identity });
+				}
+				if (effectiveAt && dto.creditLimit !== undefined) {
+					await tx.creditLimitChange.create({
+						data: { creditCardId: id, creditLimit: dto.creditLimit, effectiveAt },
+					});
+				}
 				return card;
 			});
 		}
@@ -500,6 +555,62 @@ export class CreditCardsService {
 			currentCycleCutDate: cutDate,
 			currentCyclePaymentDueDate: paymentDueDate,
 		};
+	}
+
+	/** IANA timezone of the card owner's profile: local days are days of that zone. */
+	private async ownerTimeZone(accountId: string): Promise<string> {
+		const owner = await this.prisma.account.findFirst({
+			where: { id: accountId },
+			select: { profile: { select: { timezone: true } } },
+		});
+		return resolveTimeZone(owner?.profile?.timezone);
+	}
+
+	/**
+	 * Instant a changed credit limit takes effect: now, or the local midnight of
+	 * `localDate` (YYYY-MM-DD in the owner's timezone) to record a change made earlier.
+	 * A backdated change must not be in the future and must be after the latest generated
+	 * statement's cut (its frozen minimum payment used the limit in force then) and after
+	 * the latest recorded change (otherwise that later row would shadow it).
+	 */
+	private async creditLimitEffectiveAt(
+		tx: Prisma.TransactionClient,
+		creditCardId: string,
+		localDate: string | undefined,
+		timeZone: string | null,
+	): Promise<Date> {
+		if (localDate === undefined || !timeZone) {
+			return new Date(Date.now());
+		}
+		const day = parseIsoLocalDate(localDate);
+		if (!day) {
+			throw new BadRequestException("creditLimitEffectiveDate must be a valid YYYY-MM-DD date");
+		}
+		if (compareLocalDates(day, toLocalDate(new Date(Date.now()), timeZone)) > 0) {
+			throw new BadRequestException("creditLimitEffectiveDate cannot be in the future");
+		}
+		const effectiveAt = zonedInstant(day, timeZone);
+		const lastStatement = await tx.cardStatement.findFirst({
+			where: { creditCardId, isActive: true },
+			orderBy: { periodEnd: "desc" },
+			select: { periodEnd: true },
+		});
+		if (lastStatement && effectiveAt.getTime() <= lastStatement.periodEnd.getTime()) {
+			throw new BadRequestException(
+				"creditLimitEffectiveDate must be after the cut of the latest generated statement",
+			);
+		}
+		const lastChange = await tx.creditLimitChange.findFirst({
+			where: { creditCardId },
+			orderBy: { effectiveAt: "desc" },
+			select: { effectiveAt: true },
+		});
+		if (lastChange && effectiveAt.getTime() <= lastChange.effectiveAt.getTime()) {
+			throw new BadRequestException(
+				"creditLimitEffectiveDate must be after the latest recorded credit limit change",
+			);
+		}
+		return effectiveAt;
 	}
 
 	/** A card with an annual fee must say in which month's cut it is charged. */

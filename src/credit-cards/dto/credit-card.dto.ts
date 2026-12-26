@@ -302,12 +302,25 @@ export class CreateCreditCardDto {
 }
 
 export class UpdateCreditCardDto {
-	@ApiPropertyOptional({ example: 50000, description: "Credit limit" })
+	@ApiPropertyOptional({
+		example: 50000,
+		description:
+			"Credit limit. A different value is recorded in the credit limit history, effective now or at creditLimitEffectiveDate. Statements generated afterwards use the limit in force at their cut",
+	})
 	@IsOptional()
 	@Type(() => Number)
 	@IsNumber()
 	@Min(0)
 	creditLimit?: number;
+
+	@ApiPropertyOptional({
+		example: "2026-12-01",
+		description:
+			"Local day (YYYY-MM-DD, profile timezone) the new creditLimit took effect, to record a change made earlier. Only with a creditLimit different from the current one; it must not be in the future and must be after the latest generated statement's cut and the latest recorded change, so frozen statements never contradict the history. Defaults to now",
+	})
+	@IsOptional()
+	@Matches(LOCAL_DATE, { message: "creditLimitEffectiveDate must be YYYY-MM-DD" })
+	creditLimitEffectiveDate?: string;
 
 	@ApiPropertyOptional({
 		example: 15,
@@ -692,4 +705,16 @@ export class QueryCreditCardsDto {
 	@Min(1)
 	@Max(100)
 	perPage?: number;
+}
+
+export class CreditLimitChangeResponseDto {
+	@ApiProperty({ example: 50000, description: "Credit limit in force from effectiveAt" })
+	creditLimit!: number;
+
+	@ApiProperty({
+		example: "2026-12-01T06:00:00.000Z",
+		description:
+			"Instant the limit took effect. Statements whose cut is at or after it (and before the next change) use this limit for their cut-time figures",
+	})
+	effectiveAt!: Date;
 }

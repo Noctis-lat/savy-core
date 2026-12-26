@@ -384,8 +384,26 @@ model CreditCard {
   account    Account         @relation(fields: [accountId], references: [id], onDelete: Cascade)
   paymentAccount Account?    @relation("CreditCardPaymentAccount", fields: [paymentAccountId], references: [id], onDelete: SetNull)
   statements CardStatement[]
+  creditLimitChanges CreditLimitChange[]
 
   @@map("credit_cards")
+}
+
+// ─── Credit Limit Change ──────────────────────────────────────────────
+// History of a card's credit limit: one row per value with the instant it took
+// effect. Cut-time figures (the 1.25% minimum payment term) use the limit in force
+// at the cut; "now" figures (available credit, over-limit check) use creditLimit.
+model CreditLimitChange {
+  id           String   @id @default(uuid())
+  creditCardId String   @map("credit_card_id")
+  creditLimit  Decimal  @map("credit_limit") @db.Decimal(12, 2)
+  effectiveAt  DateTime @map("effective_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  creditCard CreditCard @relation(fields: [creditCardId], references: [id], onDelete: Cascade)
+
+  @@index([creditCardId, effectiveAt])
+  @@map("credit_limit_changes")
 }
 
 // ─── Card Statement ──────────────────────────────────────────────────
