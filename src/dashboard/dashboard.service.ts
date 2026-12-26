@@ -35,16 +35,16 @@ import type {
 const ASSET_TYPES: AccountType[] = ["DEBIT", "CASH"];
 const LIABILITY_TYPES: AccountType[] = ["CREDIT", "LOAN"];
 
-/** Multipliers to normalize income frequency to a monthly estimate. */
+/** Multipliers to normalize income frequency to a monthly estimate. BIWEEKLY means two fixed days of the month, so exactly 2 payments per month. */
 const MONTHLY_MULTIPLIER: Record<IncomeFrequency, number> = {
 	WEEKLY: 4.33,
-	BIWEEKLY: 2.17,
+	BIWEEKLY: 2,
 	MONTHLY: 1,
 };
 
 const RECURRING_MONTHLY_MULTIPLIER: Record<RecurringExpenseFrequency, number> = {
 	WEEKLY: 4.33,
-	BIWEEKLY: 2.17,
+	BIWEEKLY: 2,
 	MONTHLY: 1,
 	YEARLY: 1 / 12,
 };

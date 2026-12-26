@@ -608,4 +608,29 @@ describe("DashboardService", () => {
 		const credit = summary.accountsDistribution.find((d) => d.type === "CREDIT");
 		expect(credit?.totalBalance).toBe(4000);
 	});
+
+	it("estimates BIWEEKLY income and expenses as exactly 2 payments per month", async () => {
+		setupFindMany({
+			account: [],
+			transaction: [],
+			savingsGoal: [],
+			creditCard: [],
+			loan: [],
+			bank: [],
+			incomeSource: [
+				{ id: "i-1", name: "Salary", amount: asDecimal(10000), frequency: "BIWEEKLY" },
+				{ id: "i-2", name: "Rent", amount: asDecimal(3000), frequency: "MONTHLY" },
+			],
+			recurringExpense: [
+				{ id: "r-1", name: "Gym", amount: asDecimal(500), frequency: "BIWEEKLY" },
+				{ id: "r-2", name: "Domain", amount: asDecimal(1200), frequency: "YEARLY" },
+			],
+		});
+		budgetsService.getProgressForAll.mockResolvedValue([]);
+
+		const summary = await service.getSummary(profile);
+
+		expect(summary.incomeSources.estimatedMonthlyTotal).toBe(23000);
+		expect(summary.recurringExpenses.estimatedMonthlyTotal).toBe(1100);
+	});
 });
