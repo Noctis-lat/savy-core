@@ -39,13 +39,14 @@ export interface BankDetailKpis extends BankKpis {
 export class BalanceBreakdownDto {
 	@ApiProperty({
 		example: 18000000,
-		description: "Total assets in integer cents (positive balances across all accounts)",
+		description:
+			"Total assets as a decimal amount in the profile currency (liquidity + credit in favor)",
 	})
 	assets!: number;
 
 	@ApiProperty({
 		example: 5500000,
-		description: "Total liabilities in integer cents (negative balances + loan remaining)",
+		description: "Total liabilities as a decimal amount in the profile currency (equals debt)",
 	})
 	liabilities!: number;
 }
@@ -54,26 +55,31 @@ export class BalanceBreakdownDto {
 export class BankInfoDto {
 	@ApiProperty({
 		example: 12500000,
-		description: "Net worth in integer cents (assets - liabilities)",
+		description: "Net worth as a decimal amount in the profile currency (assets - liabilities)",
 	})
 	netWorth!: number;
 
 	@ApiProperty({
 		example: 8000000,
-		description: "Liquidity in integer cents (DEBIT + CASH accounts with positive balance)",
+		description:
+			"Liquidity as a decimal amount in the profile currency (signed sum of DEBIT + CASH balances)",
 	})
 	liquidity!: number;
 
 	@ApiProperty({
 		example: 5500000,
-		description: "Total debt in integer cents (credit utilized + loan remaining)",
+		description:
+			"Total debt as a decimal amount in the profile currency (positive CREDIT + LOAN balances)",
 	})
 	debt!: number;
 }
 
 /** Info block for the single bank detail endpoint (includes balance breakdown). */
 export class BankDetailInfoDto extends BankInfoDto {
-	@ApiProperty({ type: BalanceBreakdownDto, description: "Balance breakdown in cents" })
+	@ApiProperty({
+		type: BalanceBreakdownDto,
+		description: "Balance breakdown as decimal amounts in the profile currency",
+	})
 	balanceBreakdown!: BalanceBreakdownDto;
 }
 

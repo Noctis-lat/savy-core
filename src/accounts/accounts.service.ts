@@ -4,6 +4,7 @@ import {
 	NotFoundException,
 	UnprocessableEntityException,
 } from "@nestjs/common";
+import { computeNetWorth } from "../common/utils/net-worth.util";
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
 import type {
@@ -22,12 +23,6 @@ const INFO_WHERE = (profileId: string): Prisma.AccountWhereInput => ({
 	profileId,
 	isActive: true,
 });
-
-/** Account types that represent money you HAVE (positive balance = asset). */
-const ASSET_TYPES: AccountType[] = ["DEBIT", "CASH"];
-
-/** Account types that represent money you OWE (positive balance = liability). */
-const LIABILITY_TYPES: AccountType[] = ["CREDIT", "LOAN"];
 
 export interface AccountGroup {
 	key: string;
@@ -411,33 +406,17 @@ export class AccountsService {
 	/**
 	 * Compute financial summary across ALL active accounts for the profile.
 	 * Ignores page/type/bankId filters — always reflects the full financial picture.
-	 *
-	 * - assets:   sum of balances for DEBIT + CASH accounts
-	 * - liabilities: sum of balances for CREDIT + LOAN accounts (positive value)
-	 * - liquidity: same as assets (cash-equivalent accounts)
-	 * - debt:     same as liabilities
-	 * - netWorth: assets - liabilities
+	 * Sign-aware per account (see `computeNetWorth`): a negative CREDIT/LOAN
+	 * balance is credit in the user's favor and adds to netWorth, never to debt.
 	 */
 	private async computeFinancialInfo(profileId: string): Promise<AccountsInfoDto> {
-		const aggregated = await this.prisma.account.groupBy({
-			by: ["type"],
+		const accounts = await this.prisma.account.findMany({
 			where: INFO_WHERE(profileId),
-			_sum: { balance: true },
+			select: { type: true, balance: true },
 		});
 
-		const sumFor = (types: AccountType[]): number =>
-			aggregated
-				.filter((row) => types.includes(row.type))
-				.reduce((acc, row) => acc + Number(row._sum.balance ?? 0), 0);
-
-		const assets = sumFor(ASSET_TYPES);
-		const liabilities = Math.abs(sumFor(LIABILITY_TYPES));
-
-		return {
-			netWorth: assets - liabilities,
-			liquidity: assets,
-			debt: liabilities,
-		};
+		const { netWorth, liquidity, debt } = computeNetWorth(accounts);
+		return { netWorth, liquidity, debt };
 	}
 
 	private async validateBankOwnership(bankId: string, profileId: string): Promise<void> {

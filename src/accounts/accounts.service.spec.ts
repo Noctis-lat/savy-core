@@ -9,7 +9,7 @@ import { CreateAccountDto, QueryAccountsDto } from "./dto/account.dto";
 describe("AccountsService", () => {
 	let service: AccountsService;
 	let prisma: {
-		account: { findMany: jest.Mock; count: jest.Mock; groupBy: jest.Mock };
+		account: { findMany: jest.Mock; count: jest.Mock };
 	};
 
 	beforeEach(async () => {
@@ -17,7 +17,6 @@ describe("AccountsService", () => {
 			account: {
 				findMany: jest.fn().mockResolvedValue([]),
 				count: jest.fn().mockResolvedValue(0),
-				groupBy: jest.fn().mockResolvedValue([]),
 			},
 		};
 		const module: TestingModule = await Test.createTestingModule({
@@ -122,34 +121,56 @@ describe("AccountsService", () => {
 		);
 	});
 
+	/** Route the info query (select type/balance) to `infoRows`; the list query gets []. */
+	const mockInfoRows = (infoRows: Array<{ type: string; balance: number }>) => {
+		prisma.account.findMany.mockImplementation((args: { select?: Record<string, boolean> }) =>
+			Promise.resolve(args.select?.balance ? infoRows : []),
+		);
+	};
+
+	const infoCalls = () =>
+		prisma.account.findMany.mock.calls.filter(
+			([args]: [{ select?: Record<string, boolean> }]) => args.select?.balance,
+		);
+
 	it("does not compute info when includeInfo is falsy", async () => {
 		await service.findAllByProfile("p1", { includeInfo: false });
-		expect(prisma.account.groupBy).not.toHaveBeenCalled();
+		expect(infoCalls()).toHaveLength(0);
 	});
 
-	it("computes financial info when includeInfo is true", async () => {
-		prisma.account.groupBy.mockResolvedValue([
-			{ type: "DEBIT", _sum: { balance: 8000000 } },
-			{ type: "CASH", _sum: { balance: 2000000 } },
-			{ type: "CREDIT", _sum: { balance: 3000000 } },
-			{ type: "LOAN", _sum: { balance: 2500000 } },
+	it("computes financial info per account over active accounts when includeInfo is true", async () => {
+		mockInfoRows([
+			{ type: "DEBIT", balance: 8000000 },
+			{ type: "CASH", balance: 2000000 },
+			{ type: "CREDIT", balance: 3000000 },
+			{ type: "LOAN", balance: 2500000 },
 		]);
 		const result = await service.findAllByProfile("p1", { includeInfo: true });
-		expect(prisma.account.groupBy).toHaveBeenCalled();
-		expect(result.info).toBeDefined();
-		expect(result.info?.liquidity).toBe(10000000);
-		expect(result.info?.debt).toBe(5500000);
-		expect(result.info?.netWorth).toBe(4500000);
+		expect(infoCalls()).toHaveLength(1);
+		expect(infoCalls()[0][0].where).toEqual({ profileId: "p1", isActive: true });
+		expect(result.info).toEqual({ liquidity: 10000000, debt: 5500000, netWorth: 4500000 });
 	});
 
-	it("normalizes negative liability balances with Math.abs", async () => {
-		prisma.account.groupBy.mockResolvedValue([
-			{ type: "DEBIT", _sum: { balance: 206000 } },
-			{ type: "CREDIT", _sum: { balance: -11700 } },
+	it("treats a negative card balance as credit in favor, not debt", async () => {
+		mockInfoRows([
+			{ type: "DEBIT", balance: 206000 },
+			{ type: "CREDIT", balance: -11700 },
 		]);
 		const result = await service.findAllByProfile("p1", { includeInfo: true });
-		expect(result.info?.debt).toBe(11700);
-		expect(result.info?.netWorth).toBe(194300);
+		expect(result.info?.debt).toBe(0);
+		expect(result.info?.liquidity).toBe(206000);
+		expect(result.info?.netWorth).toBe(217700);
+	});
+
+	it("does not net a card in favor against a card with debt", async () => {
+		mockInfoRows([
+			{ type: "DEBIT", balance: 10000 },
+			{ type: "CREDIT", balance: 5000 },
+			{ type: "CREDIT", balance: -1000 },
+		]);
+		const result = await service.findAllByProfile("p1", { includeInfo: true });
+		expect(result.info?.debt).toBe(5000);
+		expect(result.info?.netWorth).toBe(6000);
 	});
 });
 

@@ -589,6 +589,30 @@ describe("DashboardService", () => {
 		expect(summary.netWorth.total).toBe(2000);
 	});
 
+	it("treats a negative CREDIT balance (saldo a favor) as an asset, not a liability", async () => {
+		setupFindMany({
+			account: [
+				mockAccount({ id: "a-debit", type: "DEBIT", balance: asDecimal(10000) }),
+				mockAccount({ id: "a-debt", type: "CREDIT", balance: asDecimal(5000) }),
+				mockAccount({ id: "a-favor", type: "CREDIT", balance: asDecimal(-1000) }),
+			],
+			transaction: [],
+			savingsGoal: [],
+			creditCard: [],
+			loan: [],
+			bank: [],
+		});
+		budgetsService.getProgressForAll.mockResolvedValue([]);
+
+		const summary = await service.getSummary(profile);
+
+		// assets = DEBIT 10000 + credit in favor 1000; liabilities = CREDIT debt 5000
+		expect(summary.netWorth.assets).toBe(11000);
+		expect(summary.netWorth.liabilities).toBe(5000);
+		expect(summary.netWorth.total).toBe(6000);
+		expect(summary.netWorth.assets - summary.netWorth.liabilities).toBe(summary.netWorth.total);
+	});
+
 	it("accountsDistribution uses absolute balances with positive CREDIT debt", async () => {
 		setupFindMany({
 			account: [
