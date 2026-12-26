@@ -393,6 +393,8 @@ model CreditCard {
 // History of a card's credit limit: one row per value with the instant it took
 // effect. Cut-time figures (the 1.25% minimum payment term) use the limit in force
 // at the cut; "now" figures (available credit, over-limit check) use creditLimit.
+// A cut before the first row uses the earliest row (the limit recorded at creation:
+// the limit before it is unknown).
 model CreditLimitChange {
   id           String   @id @default(uuid())
   creditCardId String   @map("credit_card_id")

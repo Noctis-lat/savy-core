@@ -76,7 +76,7 @@ export interface CreditCardForGeneration {
 	/** Current limit: fallback of creditLimitAt when the card has no history rows. */
 	creditLimit: Decimal;
 	/** Credit limit history; cut-time figures use the limit in force at the cut. */
-	creditLimitChanges?: CreditLimitPoint[];
+	creditLimitChanges: CreditLimitPoint[];
 	paymentDueDays: number | null;
 	createdAt: Date;
 	/** Resolved IANA timezone of the owner's profile: cycle days are its local days. */

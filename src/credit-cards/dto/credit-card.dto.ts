@@ -195,7 +195,7 @@ export class CreateCreditCardDto {
 
 	@ApiProperty({ example: 50000, description: "Credit limit" })
 	@Type(() => Number)
-	@IsNumber()
+	@IsNumber({ maxDecimalPlaces: 2 })
 	@Min(0)
 	creditLimit!: number;
 
@@ -309,7 +309,7 @@ export class UpdateCreditCardDto {
 	})
 	@IsOptional()
 	@Type(() => Number)
-	@IsNumber()
+	@IsNumber({ maxDecimalPlaces: 2 })
 	@Min(0)
 	creditLimit?: number;
 

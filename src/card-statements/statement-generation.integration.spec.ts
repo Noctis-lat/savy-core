@@ -390,6 +390,7 @@ async function buildHarness(
 		cutDay,
 		interestRate: new Decimal(rate),
 		creditLimit: new Decimal(creditLimit),
+		creditLimitChanges: [],
 		paymentDueDays: 20,
 		createdAt: new Date(2000, 0, 1),
 		account: { profile: { timezone: timeZone } },

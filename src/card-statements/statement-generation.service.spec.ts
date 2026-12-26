@@ -5,6 +5,7 @@ import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import {
 	CARD_FOR_GENERATION_INCLUDE,
+	type CreditCardForGeneration,
 	type PeriodPlan,
 	periodCharges,
 	StatementGenerationService,
@@ -151,6 +152,14 @@ describe("StatementGenerationService", () => {
 			});
 			const input = calcService.calculateMinimumPayment.mock.calls[0][0];
 			expect(input.creditLimit.toNumber()).toBe(20000);
+		});
+
+		it("requires the credit limit history on the generation card type", () => {
+			// A card loaded without CARD_FOR_GENERATION_INCLUDE lacks the history: compile error
+			const loaded = {} as Omit<CreditCardForGeneration, "creditLimitChanges">;
+			// @ts-expect-error creditLimitChanges is required
+			const card: CreditCardForGeneration = loaded;
+			expect(card).toBe(loaded);
 		});
 
 		it("falls back to the card's limit when it has no history", async () => {
