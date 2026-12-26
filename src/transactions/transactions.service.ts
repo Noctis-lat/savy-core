@@ -6,9 +6,9 @@ import {
 } from "@nestjs/common";
 import { drawnFromCreditLine, isCashAdvance } from "../card-statements/card-debt-delta.util";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
-import { computeNetWorth } from "../common/utils/net-worth.util";
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
+import { computePreviousRange, effectiveRangeEnd } from "../common/utils/period-comparison.util";
 import { endOfLocalDay, resolveTimeZone, toLocalDate } from "../common/utils/timezone.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import type {
@@ -58,6 +58,29 @@ function appliedTotal(b: AppliedBreakdown): Decimal {
 		.add(b.appliedInterest)
 		.add(b.appliedPrincipal)
 		.add(b.appliedInstallments);
+}
+
+/** Decimal → number rounded to 2 decimals, never `-0`. */
+function toMoney(value: Decimal): number {
+	return value.toDecimalPlaces(2).toNumber() || 0;
+}
+
+function toCashFlowNumbers(totals: {
+	totalIncome: Decimal;
+	totalExpenses: Decimal;
+	netFlow: Decimal;
+}): { totalIncome: number; totalExpenses: number; netFlow: number } {
+	return {
+		totalIncome: toMoney(totals.totalIncome),
+		totalExpenses: toMoney(totals.totalExpenses),
+		netFlow: toMoney(totals.netFlow),
+	};
+}
+
+/** ((current − previous) / |previous|) × 100 rounded to 2 decimals; null when previous is 0. */
+function percentChange(current: Decimal, previous: Decimal): number | null {
+	if (previous.isZero()) return null;
+	return toMoney(current.sub(previous).div(previous.abs()).mul(100));
 }
 
 @Injectable()
@@ -132,22 +155,27 @@ export class TransactionsService {
 			scopedAccountIds = ownedAccountIds.filter((id) => bankAccountIds.includes(id));
 		}
 
+		// Every filter except the date range; the KPIs reuse them with their own ranges.
+		const filterConditions: Prisma.TransactionWhereInput[] = [
+			{
+				OR: [
+					{ accountId: { in: scopedAccountIds } },
+					{ destinationAccountId: { in: scopedAccountIds } },
+				],
+			},
+			filters.accountId
+				? {
+						OR: [{ accountId: filters.accountId }, { destinationAccountId: filters.accountId }],
+					}
+				: {},
+			filters.type ? { type: filters.type } : {},
+			filters.categoryId ? { categoryId: filters.categoryId } : {},
+			filters.search ? { description: { contains: filters.search, mode: "insensitive" } } : {},
+		];
+
 		const where: Prisma.TransactionWhereInput = {
 			AND: [
-				{
-					OR: [
-						{ accountId: { in: scopedAccountIds } },
-						{ destinationAccountId: { in: scopedAccountIds } },
-					],
-				},
-				filters.accountId
-					? {
-							OR: [{ accountId: filters.accountId }, { destinationAccountId: filters.accountId }],
-						}
-					: {},
-				filters.type ? { type: filters.type } : {},
-				filters.categoryId ? { categoryId: filters.categoryId } : {},
-				filters.search ? { description: { contains: filters.search, mode: "insensitive" } } : {},
+				...filterConditions,
 				from || to
 					? {
 							date: {
@@ -171,7 +199,14 @@ export class TransactionsService {
 				orderBy: { [sortBy]: order },
 			}),
 			this.prisma.transaction.count({ where }),
-			filters.includeInfo ? this.computeFinancialInfo(profileId) : Promise.resolve(undefined),
+			filters.includeInfo
+				? this.computeCashFlowInfo(filterConditions, {
+						period: filters.period,
+						from,
+						to,
+						subtractRefunds: !filters.type,
+					})
+				: Promise.resolve(undefined),
 		];
 
 		const [data, total, info] = await Promise.all(promises);
@@ -710,20 +745,109 @@ export class TransactionsService {
 		}
 	}
 
-	// ── Financial info ────────────────────────────────────────────────
+	// ── Cash-flow info ────────────────────────────────────────────────
 
 	/**
-	 * Financial summary across ALL active accounts of the profile, sign-aware per
-	 * account (see `computeNetWorth`). Same scope as the accounts list info.
+	 * Cash-flow KPIs over the same filters as the list, plus the same KPIs over the
+	 * previous period (see `computePreviousRange`). The current KPI range ends at
+	 * `min(to, now)` so an in-progress period is compared "up to now".
 	 */
-	private async computeFinancialInfo(profileId: string): Promise<TransactionsInfoDto> {
-		const accounts = await this.prisma.account.findMany({
-			where: { profileId, isActive: true },
-			select: { type: true, balance: true },
+	private async computeCashFlowInfo(
+		filterConditions: Prisma.TransactionWhereInput[],
+		range: { period?: string; from?: Date; to?: Date; subtractRefunds: boolean },
+	): Promise<TransactionsInfoDto> {
+		const now = new Date();
+		const previous = computePreviousRange({
+			period: range.period,
+			start: range.from,
+			end: range.to,
+			now,
 		});
 
-		const { netWorth, liquidity, debt } = computeNetWorth(accounts);
-		return { netWorth, liquidity, debt };
+		let currentDate: Prisma.DateTimeFilter | undefined;
+		if (range.from && range.to && previous) {
+			currentDate = { gte: range.from, lte: effectiveRangeEnd(range.from, range.to, now) };
+		} else if (range.from || range.to) {
+			currentDate = {
+				...(range.from ? { gte: range.from } : {}),
+				...(range.to ? { lte: range.to } : {}),
+			};
+		}
+
+		const previousDate: Prisma.DateTimeFilter | undefined = previous
+			? {
+					gte: previous.from,
+					...(previous.toInclusive ? { lte: previous.to } : { lt: previous.to }),
+				}
+			: undefined;
+
+		const [current, prev] = await Promise.all([
+			this.sumCashFlow(filterConditions, currentDate, range.subtractRefunds),
+			previous && previousDate
+				? this.sumCashFlow(filterConditions, previousDate, range.subtractRefunds)
+				: Promise.resolve(null),
+		]);
+
+		return {
+			...toCashFlowNumbers(current),
+			comparison:
+				previous && prev
+					? {
+							from: previous.from,
+							to: previous.to,
+							...toCashFlowNumbers(prev),
+							change: {
+								totalIncome: percentChange(current.totalIncome, prev.totalIncome),
+								totalExpenses: percentChange(current.totalExpenses, prev.totalExpenses),
+								netFlow: percentChange(current.netFlow, prev.netFlow),
+							},
+						}
+					: null,
+		};
+	}
+
+	/**
+	 * Counting rules:
+	 * - income   = Σ INCOME, excluding installment plan refunds (`refundedPlanId` set).
+	 * - expenses = Σ EXPENSE (cash advance fee rows included) − Σ plan refunds.
+	 * - TRANSFER, PAYMENT and INSTALLMENT never count (an INSTALLMENT row bills a
+	 *   purchase already counted in full as an EXPENSE).
+	 *
+	 * The user's filters are AND-composed with each bucket. Refunds only reduce
+	 * expenses when there is no type filter: with `type=EXPENSE` refunds are not part
+	 * of the filtered set, and with `type=INCOME` there are no expenses to reduce
+	 * (subtracting would produce negative expenses), so expenses stay 0 and refunds
+	 * are simply left out of income. Amounts are stored positive for every type.
+	 */
+	private async sumCashFlow(
+		filterConditions: Prisma.TransactionWhereInput[],
+		date: Prisma.DateTimeFilter | undefined,
+		subtractRefunds: boolean,
+	): Promise<{ totalIncome: Decimal; totalExpenses: Decimal; netFlow: Decimal }> {
+		const base: Prisma.TransactionWhereInput[] = [...filterConditions, date ? { date } : {}];
+
+		const [groups, refunds] = await Promise.all([
+			this.prisma.transaction.groupBy({
+				by: ["type"],
+				where: {
+					AND: [...base, { type: { in: ["INCOME", "EXPENSE"] } }, { refundedPlanId: null }],
+				},
+				_sum: { amount: true },
+			}),
+			subtractRefunds
+				? this.prisma.transaction.aggregate({
+						where: { AND: [...base, { type: "INCOME" }, { refundedPlanId: { not: null } }] },
+						_sum: { amount: true },
+					})
+				: Promise.resolve(null),
+		]);
+
+		const sumOf = (type: TransactionType): Decimal =>
+			new Decimal(groups.find((g) => g.type === type)?._sum.amount ?? 0);
+
+		const totalIncome = sumOf("INCOME");
+		const totalExpenses = sumOf("EXPENSE").sub(refunds?._sum.amount ?? 0);
+		return { totalIncome, totalExpenses, netFlow: totalIncome.sub(totalExpenses) };
 	}
 
 	// ── Balance helpers ────────────────────────────────────────────────
