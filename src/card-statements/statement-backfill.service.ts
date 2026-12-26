@@ -97,6 +97,12 @@ function cancelledBy(plan: { status: string; cancelledAt: Date | null }, cut: Da
  * principal, Banxico minimum payment) and re-applies card payments with the stored
  * breakdown. Statements are updated in place, never deleted. Idempotent: a second
  * run over the same data changes nothing.
+ *
+ * Imported statements and statements with adopted bank figures (see
+ * StatementReconciliationModule) are not recomputed and act as the previous statement
+ * with their stored figures. A reconciliation that is not adopted does not freeze the
+ * statement: it is recomputed normally and the reconciliation keeps the computed
+ * snapshot taken when the bank figures were recorded.
  */
 @Injectable()
 export class StatementBackfillService {
@@ -179,12 +185,25 @@ export class StatementBackfillService {
 
 		const where = { creditCardId: card.id, isActive: true };
 		const before = await tx.cardStatement.findMany({ where, orderBy: { periodEnd: "asc" } });
+		const adopted = new Set(
+			(
+				await tx.statementReconciliation.findMany({
+					where: { statementId: { in: before.map((s) => s.id) }, adoptedAt: { not: null } },
+					select: { statementId: true },
+				})
+			).map((r) => r.statementId),
+		);
 
 		let interestDelta = new Decimal(0);
 		let previous: PreviousStatement | null = null;
 		for (const statement of before) {
 			if (statement.isImported) {
 				await this.resetImportedPaidAmount(tx, statement);
+				previous = statement;
+				continue;
+			}
+			if (adopted.has(statement.id)) {
+				await this.resetAdoptedPaidAmount(tx, statement);
 				previous = statement;
 				continue;
 			}
@@ -467,6 +486,23 @@ export class StatementBackfillService {
 				remainingBalance: Decimal.max(pngi.sub(paid), 0),
 				isPaid: paid.gte(pngi),
 			},
+		});
+	}
+
+	/**
+	 * A statement with adopted bank figures keeps them (PNGI, minimum payment and due
+	 * date from the bank, balance and interest as generated, INTEREST_CHARGE row
+	 * untouched): its figures are not recomputed. Only its payments are re-applied by
+	 * reapplyPayments, so its paidAmount starts from 0 (none was paid outside Savy).
+	 */
+	private async resetAdoptedPaidAmount(
+		tx: Prisma.TransactionClient,
+		statement: CardStatement,
+	): Promise<void> {
+		const pngi = new Decimal(statement.noInterestPayment);
+		await tx.cardStatement.update({
+			where: { id: statement.id },
+			data: { paidAmount: 0, remainingBalance: pngi, isPaid: pngi.lte(0) },
 		});
 	}
 

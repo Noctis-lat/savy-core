@@ -8,7 +8,13 @@ import { StatementReconciliationService } from "./statement-reconciliation.servi
 
 describe("StatementReconciliationController", () => {
 	let controller: StatementReconciliationController;
-	let service: { findOne: jest.Mock; upsert: jest.Mock; remove: jest.Mock };
+	let service: {
+		findOne: jest.Mock;
+		upsert: jest.Mock;
+		remove: jest.Mock;
+		adopt: jest.Mock;
+		undoAdopt: jest.Mock;
+	};
 	const profile = { id: "profile-1", timezone: "America/Mexico_City" } as Profile;
 	const dto = {
 		balance: 100,
@@ -22,6 +28,8 @@ describe("StatementReconciliationController", () => {
 			findOne: jest.fn().mockResolvedValue({ id: "rec-1" }),
 			upsert: jest.fn().mockResolvedValue({ id: "rec-1" }),
 			remove: jest.fn().mockResolvedValue(undefined),
+			adopt: jest.fn().mockResolvedValue({ id: "rec-1", isAdopted: true }),
+			undoAdopt: jest.fn().mockResolvedValue({ id: "rec-1", isAdopted: false }),
 		};
 		const moduleRef = await Test.createTestingModule({
 			controllers: [StatementReconciliationController],
@@ -38,6 +46,13 @@ describe("StatementReconciliationController", () => {
 	it("records the bank figures in the profile timezone", async () => {
 		await controller.upsert("stmt-1", profile, dto);
 		expect(service.upsert).toHaveBeenCalledWith("stmt-1", "profile-1", dto, "America/Mexico_City");
+	});
+
+	it("adopts and restores the bank figures in the profile timezone", async () => {
+		await controller.adopt("stmt-1", profile);
+		await controller.undoAdopt("stmt-1", profile);
+		expect(service.adopt).toHaveBeenCalledWith("stmt-1", "profile-1", "America/Mexico_City");
+		expect(service.undoAdopt).toHaveBeenCalledWith("stmt-1", "profile-1", "America/Mexico_City");
 	});
 
 	it("deletes the reconciliation and returns a message", async () => {

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Put } from "@nestjs/common";
+import { Body, Controller, Delete, Get, HttpCode, Param, Post, Put } from "@nestjs/common";
 import { ApiBearerAuth, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { CurrentUser } from "../auth/current-user.decorator";
 import {
@@ -59,6 +59,47 @@ export class StatementReconciliationController {
 		@Body() dto: UpsertStatementReconciliationDto,
 	) {
 		return this.reconciliationService.upsert(id, profile.id, dto, profile.timezone);
+	}
+
+	@Post("adopt")
+	@HttpCode(200)
+	@ApiOperation({
+		summary:
+			"Adopt the bank PNGI, minimum payment and due date on the latest statement of the card (its balance is not adjusted); its payments are re-applied",
+	})
+	@ApiSuccessResponse(
+		200,
+		StatementReconciliationResponseDto,
+		"Returns the reconciliation with isAdopted = true",
+	)
+	@ApiErrorResponse(
+		400,
+		"Not the latest active statement of the card, statement not reconcilable or figures already adopted",
+	)
+	@ApiErrorResponse(401, "Unauthorized")
+	@ApiErrorResponse(404, "Card statement or reconciliation not found")
+	@ApiErrorResponse(500, "Internal server error")
+	async adopt(@Param("id") id: string, @CurrentUser() profile: Profile) {
+		return this.reconciliationService.adopt(id, profile.id, profile.timezone);
+	}
+
+	@Post("undo-adopt")
+	@HttpCode(200)
+	@ApiOperation({
+		summary:
+			"Restore the computed PNGI, minimum payment and due date on the latest statement of the card; its payments are re-applied",
+	})
+	@ApiSuccessResponse(
+		200,
+		StatementReconciliationResponseDto,
+		"Returns the reconciliation with isAdopted = false",
+	)
+	@ApiErrorResponse(400, "Not the latest active statement of the card or figures not adopted")
+	@ApiErrorResponse(401, "Unauthorized")
+	@ApiErrorResponse(404, "Card statement or reconciliation not found")
+	@ApiErrorResponse(500, "Internal server error")
+	async undoAdopt(@Param("id") id: string, @CurrentUser() profile: Profile) {
+		return this.reconciliationService.undoAdopt(id, profile.id, profile.timezone);
 	}
 
 	@Delete()
