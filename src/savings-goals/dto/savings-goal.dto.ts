@@ -158,6 +158,14 @@ export class SavingsGoalResponseDto {
 
 export class QuerySavingsGoalsDto {
 	@ApiPropertyOptional({
+		example: "true",
+		description: 'Filter by active state ("true"/"false"). Defaults to true.',
+	})
+	@IsOptional()
+	@IsBooleanString()
+	isActive?: string;
+
+	@ApiPropertyOptional({
 		example: "false",
 		description:
 			'Filter by completed state (accepts "true"/"false"). Computed from account balance vs target.',

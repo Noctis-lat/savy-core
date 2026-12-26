@@ -82,7 +82,7 @@ export class DashboardService {
 			this.fetchRecentTransactions(profileId),
 			this.budgetsService.getProgressForAll(profileId),
 			this.prisma.savingsGoal.findMany({
-				where: { profileId },
+				where: { profileId, isActive: true },
 				include: { account: { select: { balance: true } } },
 			}),
 			this.prisma.creditCard.findMany({
@@ -92,12 +92,14 @@ export class DashboardService {
 					statements: { orderBy: { periodEnd: "desc" }, take: 1 },
 				},
 			}),
+			// Deactivating a loan flips both the loan and its account, so either flag
+			// alone would do; filtering on both keeps the dashboard robust to drift.
 			this.prisma.loan.findMany({
-				where: { account: { profileId } },
+				where: { isActive: true, account: { profileId, isActive: true } },
 			}),
 			this.prisma.bank.findMany({
-				where: { profileId },
-				include: { _count: { select: { accounts: true } } },
+				where: { profileId, isActive: true },
+				include: { _count: { select: { accounts: { where: { isActive: true } } } } },
 			}),
 			this.prisma.incomeSource.findMany({
 				where: { profileId, isActive: true },
