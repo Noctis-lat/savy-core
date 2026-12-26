@@ -1,7 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
 import { splitLiabilityBalance } from "../common/utils/net-worth.util";
-import { endOfLocalDay, resolveTimeZone, toLocalDate } from "../common/utils/timezone.util";
 import type { Transaction } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
@@ -45,6 +44,11 @@ export class CreditBalanceService {
 	 * Generates the card's missing statements and locks the card account row first, so
 	 * interest or fees of a passed cut are posted and the balance cannot change before
 	 * the transfer is applied.
+	 *
+	 * The refund is always dated at the current instant (never backdated): the open
+	 * period then holds every card movement before it, so the balance right before the
+	 * refund in the statement daily walk is the balance checked here and the refund
+	 * accrues no cash-advance interest.
 	 */
 	async refund(
 		cardId: string,
@@ -54,13 +58,7 @@ export class CreditBalanceService {
 		return this.prisma.$transaction(async (tx) => {
 			const card = await tx.creditCard.findFirst({
 				where: { id: cardId, account: { profileId } },
-				select: {
-					id: true,
-					accountId: true,
-					isActive: true,
-					creditLimit: true,
-					account: { select: { profile: { select: { timezone: true } } } },
-				},
+				select: { id: true, accountId: true, isActive: true, creditLimit: true },
 			});
 			if (!card) {
 				throw new NotFoundException("Credit card not found");
@@ -75,11 +73,7 @@ export class CreditBalanceService {
 			await tx.$queryRaw`SELECT id FROM accounts WHERE id = ${card.accountId} FOR UPDATE`;
 			await this.statementGeneration.generateForAccount(tx, card.accountId);
 
-			const now = new Date(Date.now());
-			const date = dto.date ? new Date(dto.date) : now;
-			const timeZone = resolveTimeZone(card.account.profile?.timezone);
-			await this.assertRefundDate(tx, card.id, date, now, timeZone);
-
+			const date = await this.refundDate(tx, card.accountId);
 			const before = await tx.account.findUniqueOrThrow({
 				where: { id: card.accountId },
 				select: { balance: true },
@@ -134,30 +128,21 @@ export class CreditBalanceService {
 	}
 
 	/**
-	 * The refund lands in the open period: after the last generated cut (frozen
-	 * statements never change) and not after the end of today in the profile timezone.
+	 * The current instant, or 1 ms after the latest movement of the card when that one
+	 * is not earlier (same-instant writes, or a movement dated later today): the walk
+	 * only counts movements at an earlier instant as "before" the refund.
 	 */
-	private async assertRefundDate(
-		tx: Prisma.TransactionClient,
-		cardId: string,
-		date: Date,
-		now: Date,
-		timeZone: string,
-	): Promise<void> {
-		const endOfToday = endOfLocalDay(toLocalDate(now, timeZone), timeZone);
-		if (date.getTime() > endOfToday.getTime()) {
-			throw new BadRequestException("The refund date cannot be after today");
-		}
-		const lastCut = await tx.cardStatement.findFirst({
-			where: { creditCardId: cardId, isActive: true },
-			orderBy: { periodEnd: "desc" },
-			select: { periodEnd: true },
+	private async refundDate(tx: Prisma.TransactionClient, cardAccountId: string): Promise<Date> {
+		const now = new Date(Date.now());
+		const latest = await tx.transaction.findFirst({
+			where: { OR: [{ accountId: cardAccountId }, { destinationAccountId: cardAccountId }] },
+			orderBy: { date: "desc" },
+			select: { date: true },
 		});
-		if (lastCut && date.getTime() <= lastCut.periodEnd.getTime()) {
-			throw new BadRequestException(
-				`The refund date must be after the last statement cut (${lastCut.periodEnd.toISOString()})`,
-			);
+		if (latest && latest.date.getTime() >= now.getTime()) {
+			return new Date(latest.date.getTime() + 1);
 		}
+		return now;
 	}
 }
 

@@ -11,6 +11,12 @@ import { importOpeningStatement } from "./opening-statement";
 
 const Decimal = Prisma.Decimal;
 
+/** Decimal total as a 2-decimal number, normalizing -0 to 0. */
+function toAmount(value: Prisma.Decimal): number {
+	const rounded = value.toDecimalPlaces(2).toNumber();
+	return rounded === 0 ? 0 : rounded;
+}
+
 /** Card account plus its profile timezone: cycle dates are local dates of the profile. */
 const ACCOUNT_WITH_TIMEZONE = { include: { profile: { select: { timezone: true } } } } as const;
 type AccountWithTimezone = Account & { profile?: { timezone: string } | null };
@@ -150,9 +156,10 @@ export class CreditCardsService {
 
 		// Compute info from ALL cards. Debt and credit balance are split per card
 		// (computeNetWorth), so a card in favor never offsets another card's debt.
-		let totalAvailableCredit = 0;
-		let totalNoInterestPayment = 0;
-		let totalMinPayment = 0;
+		// Summed as Decimal and converted once, so float drift never reaches the response.
+		let totalAvailableCredit = new Decimal(0);
+		let totalNoInterestPayment = new Decimal(0);
+		let totalMinPayment = new Decimal(0);
 		const { debt: totalDebt, creditInFavor: totalCreditBalance } = computeNetWorth(
 			cardsWithAccount.map((c) => ({ type: "CREDIT" as const, balance: c.account.balance })),
 		);
@@ -160,11 +167,11 @@ export class CreditCardsService {
 		for (const c of cardsWithAccount) {
 			const creditLimit = new Decimal(c.creditLimit.toString());
 			const balance = new Decimal(c.account.balance.toString());
-			totalAvailableCredit += creditLimit.sub(balance).toDecimalPlaces(2).toNumber();
+			totalAvailableCredit = totalAvailableCredit.add(creditLimit.sub(balance));
 			const stmt = latestUnpaidByCard.get(c.id);
 			if (stmt) {
-				totalNoInterestPayment += Number(stmt.noInterestPayment);
-				totalMinPayment += Number(stmt.minPayment);
+				totalNoInterestPayment = totalNoInterestPayment.add(stmt.noInterestPayment.toString());
+				totalMinPayment = totalMinPayment.add(stmt.minPayment.toString());
 			}
 		}
 
@@ -178,9 +185,9 @@ export class CreditCardsService {
 		return {
 			data,
 			info: {
-				totalAvailableCredit,
-				totalNoInterestPayment,
-				totalMinPayment,
+				totalAvailableCredit: toAmount(totalAvailableCredit),
+				totalNoInterestPayment: toAmount(totalNoInterestPayment),
+				totalMinPayment: toAmount(totalMinPayment),
 				totalDebt,
 				totalCreditBalance,
 				total,
@@ -375,11 +382,11 @@ export class CreditCardsService {
 	}
 
 	async remove(id: string, profileId: string): Promise<void> {
-		const card = await this.findClosable(id, profileId);
 		// Entity-superior: the card controls its linked account. Deactivating the
 		// card also deactivates the account atomically, so the user's financial
 		// picture stops including both, but the historical transactions remain.
 		await this.prisma.$transaction(async (tx) => {
+			const card = await this.findClosable(tx, id, profileId);
 			await tx.creditCard.update({ where: { id }, data: { isActive: false } });
 			await tx.account.update({ where: { id: card.accountId }, data: { isActive: false } });
 		});
@@ -397,39 +404,49 @@ export class CreditCardsService {
 	}
 
 	async removePermanent(id: string, profileId: string): Promise<void> {
-		const card = await this.findClosable(id, profileId);
 		// Cascade: deleting the account removes the credit card, its statements
 		// and every transaction that originated on it (onDelete: Cascade).
-		await this.prisma.account.delete({ where: { id: card.accountId } });
+		await this.prisma.$transaction(async (tx) => {
+			const card = await this.findClosable(tx, id, profileId);
+			await tx.account.delete({ where: { id: card.accountId } });
+		});
 	}
 
 	/**
 	 * Loads the owned card and rejects closing it (deactivate or delete) while it holds
 	 * a credit balance (saldo a favor): that money belongs to the user and must be
-	 * refunded first. Uses the current account balance without generating pending
-	 * statements (CardStatementsModule imports this module): generation only posts
-	 * charges, so the current credit balance is never below the real one and a card in
-	 * favor is never closed by mistake.
+	 * refunded first. Runs inside the closing transaction and locks the card account row
+	 * before reading its balance, so a concurrent payment or refund cannot change the
+	 * credit balance between the check and the close. Uses the current balance without
+	 * generating pending statements (CardStatementsModule imports this module):
+	 * generation only posts charges, so the current credit balance is never below the
+	 * real one and a card in favor is never closed by mistake.
 	 */
 	private async findClosable(
+		tx: Prisma.TransactionClient,
 		id: string,
 		profileId: string,
 	): Promise<{ id: string; accountId: string }> {
-		const card = await this.prisma.creditCard.findFirst({
+		const card = await tx.creditCard.findFirst({
 			where: { id, account: { profileId } },
-			select: { id: true, accountId: true, account: { select: { balance: true } } },
+			select: { id: true, accountId: true },
 		});
 		if (!card) {
 			throw new NotFoundException("Credit card not found");
 		}
-		const { creditInFavor } = splitLiabilityBalance(card.account.balance);
+		await tx.$queryRaw`SELECT id FROM accounts WHERE id = ${card.accountId} FOR UPDATE`;
+		const { balance } = await tx.account.findUniqueOrThrow({
+			where: { id: card.accountId },
+			select: { balance: true },
+		});
+		const { creditInFavor } = splitLiabilityBalance(balance);
 		if (creditInFavor > 0) {
 			throw new BadRequestException(
 				`This card holds a credit balance of ${new Decimal(creditInFavor).toFixed(2)}. ` +
 					"Refund it first with POST /credit-cards/:id/credit-balance/refund",
 			);
 		}
-		return { id: card.id, accountId: card.accountId };
+		return card;
 	}
 
 	/**

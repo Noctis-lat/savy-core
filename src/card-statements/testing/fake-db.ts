@@ -163,6 +163,7 @@ export class FakeDb {
 				this.find(model, args),
 			findFirst: async (args?: { where?: Obj; orderBy?: Obj | Obj[]; include?: Obj }) =>
 				this.find(model, args)[0] ?? null,
+			findUniqueOrThrow: async ({ where }: { where: Obj }) => ({ ...byId(where) }),
 			findUnique: async ({ where }: { where: Obj }) =>
 				this.find(model, {
 					where: isObj(where.creditCardId_periodStart) ? where.creditCardId_periodStart : where,
