@@ -1,8 +1,11 @@
 import { BadRequestException, NotFoundException } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
+import { plainToInstance } from "class-transformer";
+import { validate } from "class-validator";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { CreateInstallmentPlanRefundDto } from "./dto/installment-plan.dto";
 import { InstallmentPlansService } from "./installment-plans.service";
 
 const Decimal = Prisma.Decimal;
@@ -530,5 +533,20 @@ describe("InstallmentPlansService", () => {
 
 			expect(tx.transaction.create).toHaveBeenCalledTimes(1);
 		});
+	});
+});
+
+describe("CreateInstallmentPlanRefundDto validation", () => {
+	const errorsOf = async (body: object) =>
+		(await validate(plainToInstance(CreateInstallmentPlanRefundDto, body))).map((e) => e.property);
+
+	it("accepts a positive amount of integer cents", async () => {
+		expect(await errorsOf({ amount: 1200000 })).toEqual([]);
+	});
+
+	it("rejects a zero, negative or fractional amount of cents", async () => {
+		expect(await errorsOf({ amount: 0 })).toEqual(["amount"]);
+		expect(await errorsOf({ amount: -100 })).toEqual(["amount"]);
+		expect(await errorsOf({ amount: 1000.5 })).toEqual(["amount"]);
 	});
 });

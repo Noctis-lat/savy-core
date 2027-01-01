@@ -727,11 +727,13 @@ describe("CreditCardsService — create and update", () => {
 		).resolves.toBeDefined();
 
 		for (const [dto, valid] of [
-			[{ annualFee: 650.5, lateFee: 0 }, true],
+			// Fees are integer cents
+			[{ annualFee: 65050, lateFee: 0 }, true],
 			[{ annualFee: null }, false],
 			[{ lateFee: null }, false],
 			[{ annualFeeMonth: null }, true],
-			[{ annualFee: 650.555 }, false],
+			[{ annualFee: 650.5 }, false],
+			[{ lateFee: 400.5 }, false],
 			[{ lateFee: -1 }, false],
 			[{ annualFeeMonth: 13 }, false],
 			[{ annualFeeMonth: 0 }, false],
@@ -973,7 +975,7 @@ describe("CreditCardsService — create and update", () => {
 			});
 		});
 
-		it("answers 400 for a credit limit with more than 2 decimals on create and update", async () => {
+		it("answers 400 for a credit limit that is not integer cents on create and update", async () => {
 			// Same options as the global pipe in main.ts
 			const pipe = new ValidationPipe({
 				whitelist: true,
@@ -996,7 +998,10 @@ describe("CreditCardsService — create and update", () => {
 				).rejects.toThrow(BadRequestException);
 				await expect(
 					pipe.transform({ ...body, creditLimit: 5000.12 }, { type: "body", metatype }),
-				).resolves.toMatchObject({ creditLimit: 5000.12 });
+				).rejects.toThrow(BadRequestException);
+				await expect(
+					pipe.transform({ ...body, creditLimit: 500012 }, { type: "body", metatype }),
+				).resolves.toMatchObject({ creditLimit: 500012 });
 			}
 		});
 
@@ -1222,5 +1227,82 @@ describe("CreditCardsService — remove with a credit balance", () => {
 			account: { profileId: "p1" },
 		});
 		expect(prisma.$queryRaw).not.toHaveBeenCalled();
+	});
+});
+
+// ─── DTO money validation (integer cents) ───────────────────────────────
+
+describe("Credit card DTOs: money is integer cents", () => {
+	const propertiesOf = (errors: Awaited<ReturnType<typeof validate>>): string[] =>
+		errors.flatMap((e) => (e.children?.length ? propertiesOf(e.children) : [e.property]));
+	const errorsOf = async (
+		metatype: new () => CreateCreditCardDto | UpdateCreditCardDto,
+		body: object,
+	) => propertiesOf(await validate(plainToInstance(metatype, body) as object));
+
+	const card = {
+		accountId: "acct-1",
+		creditLimit: 5000000,
+		cutDay: 5,
+		paymentDay: 25,
+		// Rates keep their decimals
+		interestRate: 0.3649,
+		cashAdvanceFeeRate: 0.0655,
+		annualFee: 65000,
+		annualFeeMonth: 3,
+		lateFee: 40000,
+	};
+	const lastStatement = {
+		cutDate: "2026-12-05",
+		statementBalance: 1200000,
+		noInterestPayment: 1150000,
+		minPayment: 60000,
+		paidAmount: 500000,
+		installmentPlans: [
+			{
+				description: "TV",
+				type: "MSCI",
+				originalAmount: 1200000,
+				totalMonths: 6,
+				billedMonths: 1,
+				monthlyAmount: 214231,
+				interestRate: 0.2449,
+			},
+		],
+	};
+
+	it("accepts integer cents and rates with 4 decimals", async () => {
+		expect(await errorsOf(CreateCreditCardDto, { ...card, lastStatement })).toEqual([]);
+		expect(await errorsOf(UpdateCreditCardDto, { creditLimit: 500012, lateFee: 0 })).toEqual([]);
+	});
+
+	it.each(["creditLimit", "annualFee", "lateFee"])(
+		"rejects a fractional %s on create and update",
+		async (field) => {
+			expect(await errorsOf(CreateCreditCardDto, { ...card, [field]: 5000.5 })).toEqual([field]);
+			expect(await errorsOf(UpdateCreditCardDto, { [field]: 5000.5 })).toEqual([field]);
+		},
+	);
+
+	it.each(["statementBalance", "noInterestPayment", "minPayment", "paidAmount"])(
+		"rejects a fractional lastStatement.%s",
+		async (field) => {
+			const body = { ...card, lastStatement: { ...lastStatement, [field]: 1000.5 } };
+			expect(await errorsOf(CreateCreditCardDto, body)).toEqual([field]);
+		},
+	);
+
+	it.each([
+		["originalAmount", 1200000.5],
+		["monthlyAmount", 214230.97],
+		["originalAmount", 0],
+		["monthlyAmount", 0],
+	])("rejects an imported plan %s of %p", async (field, value) => {
+		const [plan] = lastStatement.installmentPlans;
+		const body = {
+			...card,
+			lastStatement: { ...lastStatement, installmentPlans: [{ ...plan, [field]: value }] },
+		};
+		expect(await errorsOf(CreateCreditCardDto, body)).toEqual([field]);
 	});
 });

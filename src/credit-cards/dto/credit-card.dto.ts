@@ -20,7 +20,7 @@ import {
 } from "class-validator";
 
 const ANNUAL_FEE_DESCRIPTION =
-	"Annual fee (anualidad) before IVA. Charged once a year plus 16% IVA at the cut that falls in annualFeeMonth. Requires annualFeeMonth when greater than 0";
+	"Annual fee (anualidad) in integer cents, before IVA. Charged once a year plus 16% IVA at the cut that falls in annualFeeMonth. Requires annualFeeMonth when greater than 0";
 const ANNUAL_FEE_MONTH_DESCRIPTION =
 	"Month (1-12) whose cut charges the annual fee, as set in the card agreement";
 const AUTO_PAY_OFF_PLANS_DESCRIPTION =
@@ -28,7 +28,7 @@ const AUTO_PAY_OFF_PLANS_DESCRIPTION =
 const PARTIAL_PNGI_INTEREST_MODE_DESCRIPTION =
 	"How interest is computed when the previous statement's PNGI (pago para no generar intereses) was not fully paid by its due date. WHOLE_BALANCE (default): interest accrues on every daily balance of the period. UNPAID_PORTION: payments made on time toward the previous PNGI count as if made on the first day of the period, so interest accrues only on the unpaid portion plus new charges from their posting date. UNPAID_PORTION is an inference (no Mexican primary source documents the exact formula); it equals WHOLE_BALANCE when nothing is paid on time, and no interest is charged in either mode when the PNGI is fully paid on time. Changing it affects statements generated afterwards; running the card statement backfill recomputes every past statement with the card's current mode";
 const LATE_FEE_DESCRIPTION =
-	"Late payment fee before IVA, charged at most once per period when the minimum payment is not covered by the due date. By law (Banxico C-22/2010) it is capped at the unpaid portion of the minimum payment, plus 16% IVA";
+	"Late payment fee in integer cents, before IVA, charged at most once per period when the minimum payment is not covered by the due date. By law (Banxico C-22/2010) it is capped at the unpaid portion of the minimum payment, plus 16% IVA";
 
 enum CreditCardSortBy {
 	createdAt = "createdAt",
@@ -59,10 +59,10 @@ export class ImportedInstallmentPlanDto {
 	@IsIn(["MSI", "MSCI"])
 	type!: "MSI" | "MSCI";
 
-	@ApiProperty({ example: 12000, description: "Original purchase amount" })
+	@ApiProperty({ example: 1200000, description: "Original purchase amount in integer cents" })
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
-	@Min(0.01)
+	@IsInt()
+	@Min(1)
 	originalAmount!: number;
 
 	@ApiProperty({ example: 12, description: "Total number of installments (1-48)" })
@@ -83,14 +83,14 @@ export class ImportedInstallmentPlanDto {
 	billedMonths!: number;
 
 	@ApiPropertyOptional({
-		example: 1000,
+		example: 100000,
 		description:
-			"Monthly installment without IVA, as on the statement. Defaults to originalAmount / totalMonths (MSI) or the French fixed payment used for MSCI purchases (annual rate / 12)",
+			"Monthly installment without IVA in integer cents, as on the statement. Defaults to originalAmount / totalMonths (MSI) or the French fixed payment used for MSCI purchases (annual rate / 12)",
 	})
 	@IsOptional()
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
-	@Min(0.01)
+	@IsInt()
+	@Min(1)
 	monthlyAmount?: number;
 
 	@ApiPropertyOptional({
@@ -121,24 +121,27 @@ export class OpeningStatementDto {
 	cutDate!: string;
 
 	@ApiProperty({
-		example: 12000,
+		example: 1200000,
 		description:
-			"Total debt at the cut (saldo deudor total): revolving debt plus the principal of installment plans not billed yet",
+			"Total debt at the cut (saldo deudor total) in integer cents: revolving debt plus the principal of installment plans not billed yet",
 	})
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	statementBalance!: number;
 
-	@ApiProperty({ example: 11500, description: "Payment to avoid interest (PNGI)" })
+	@ApiProperty({
+		example: 1150000,
+		description: "Payment to avoid interest (PNGI) in integer cents",
+	})
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	noInterestPayment!: number;
 
-	@ApiProperty({ example: 600, description: "Minimum payment" })
+	@ApiProperty({ example: 60000, description: "Minimum payment in integer cents" })
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	minPayment!: number;
 
@@ -152,13 +155,13 @@ export class OpeningStatementDto {
 	paymentDueDate?: string;
 
 	@ApiPropertyOptional({
-		example: 5000,
+		example: 500000,
 		default: 0,
-		description: "Amount already paid toward this statement since the cut",
+		description: "Amount already paid toward this statement since the cut, in integer cents",
 	})
 	@IsOptional()
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	paidAmount?: number;
 
@@ -193,9 +196,9 @@ export class CreateCreditCardDto {
 	@IsNotEmpty()
 	accountId!: string;
 
-	@ApiProperty({ example: 50000, description: "Credit limit" })
+	@ApiProperty({ example: 5000000, description: "Credit limit in integer cents" })
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	creditLimit!: number;
 
@@ -236,11 +239,11 @@ export class CreateCreditCardDto {
 	@Max(0.2)
 	cashAdvanceFeeRate?: number;
 
-	@ApiPropertyOptional({ example: 650, default: 0, description: ANNUAL_FEE_DESCRIPTION })
+	@ApiPropertyOptional({ example: 65000, default: 0, description: ANNUAL_FEE_DESCRIPTION })
 	// null is rejected: the column is NOT NULL (send 0 to clear the fee)
 	@ValidateIf((_, value) => value !== undefined)
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	annualFee?: number;
 
@@ -252,11 +255,11 @@ export class CreateCreditCardDto {
 	@Max(12)
 	annualFeeMonth?: number;
 
-	@ApiPropertyOptional({ example: 400, default: 0, description: LATE_FEE_DESCRIPTION })
+	@ApiPropertyOptional({ example: 40000, default: 0, description: LATE_FEE_DESCRIPTION })
 	// null is rejected: the column is NOT NULL (send 0 to clear the fee)
 	@ValidateIf((_, value) => value !== undefined)
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	lateFee?: number;
 
@@ -303,13 +306,13 @@ export class CreateCreditCardDto {
 
 export class UpdateCreditCardDto {
 	@ApiPropertyOptional({
-		example: 50000,
+		example: 5000000,
 		description:
-			"Credit limit. A different value is recorded in the credit limit history, effective now or at creditLimitEffectiveDate. Statements generated afterwards use the limit in force at their cut",
+			"Credit limit in integer cents. A different value is recorded in the credit limit history, effective now or at creditLimitEffectiveDate. Statements generated afterwards use the limit in force at their cut",
 	})
 	@IsOptional()
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	creditLimit?: number;
 
@@ -366,11 +369,11 @@ export class UpdateCreditCardDto {
 	@Max(0.2)
 	cashAdvanceFeeRate?: number;
 
-	@ApiPropertyOptional({ example: 650, default: 0, description: ANNUAL_FEE_DESCRIPTION })
+	@ApiPropertyOptional({ example: 65000, default: 0, description: ANNUAL_FEE_DESCRIPTION })
 	// null is rejected: the column is NOT NULL (send 0 to clear the fee)
 	@ValidateIf((_, value) => value !== undefined)
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	annualFee?: number;
 
@@ -386,11 +389,11 @@ export class UpdateCreditCardDto {
 	@Max(12)
 	annualFeeMonth?: number | null;
 
-	@ApiPropertyOptional({ example: 400, default: 0, description: LATE_FEE_DESCRIPTION })
+	@ApiPropertyOptional({ example: 40000, default: 0, description: LATE_FEE_DESCRIPTION })
 	// null is rejected: the column is NOT NULL (send 0 to clear the fee)
 	@ValidateIf((_, value) => value !== undefined)
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	lateFee?: number;
 
@@ -473,7 +476,7 @@ export class CreditCardResponseDto {
 	@ApiPropertyOptional({ example: "credit-card", description: "Card icon", nullable: true })
 	icon!: string | null;
 
-	@ApiProperty({ example: 50000, description: "Credit limit" })
+	@ApiProperty({ example: 5000000, description: "Credit limit in integer cents" })
 	creditLimit!: number;
 
 	@ApiProperty({ example: 15, description: "Cut day of the month" })
@@ -497,13 +500,13 @@ export class CreditCardResponseDto {
 	})
 	cashAdvanceFeeRate!: number;
 
-	@ApiProperty({ example: 650, description: ANNUAL_FEE_DESCRIPTION })
+	@ApiProperty({ example: 65000, description: ANNUAL_FEE_DESCRIPTION })
 	annualFee!: number;
 
 	@ApiPropertyOptional({ example: 3, nullable: true, description: ANNUAL_FEE_MONTH_DESCRIPTION })
 	annualFeeMonth!: number | null;
 
-	@ApiProperty({ example: 400, description: LATE_FEE_DESCRIPTION })
+	@ApiProperty({ example: 40000, description: LATE_FEE_DESCRIPTION })
 	lateFee!: number;
 
 	@ApiProperty({ example: true, description: AUTO_PAY_OFF_PLANS_DESCRIPTION })
@@ -517,20 +520,20 @@ export class CreditCardResponseDto {
 	partialPngiInterestMode!: PartialPngiInterestMode;
 
 	@ApiProperty({
-		example: 7000.0,
+		example: 700000,
 		description:
 			"Available credit: creditLimit - account.balance, uncapped. Negative when over limit. With a credit balance (saldo a favor) it is the limit plus the credit balance, because new charges consume the credit balance first",
 	})
 	availableCredit!: number;
 
 	@ApiProperty({
-		example: 3000.0,
+		example: 300000,
 		description:
 			"Current account balance, signed (mapped from account.balance): positive = amount owed, negative = credit balance (saldo a favor)",
 	})
 	currentBalance!: number;
 
-	@ApiProperty({ example: 3000.0, description: "Amount owed on the card: max(balance, 0)" })
+	@ApiProperty({ example: 300000, description: "Amount owed on the card: max(balance, 0)" })
 	debt!: number;
 
 	@ApiProperty({
@@ -568,33 +571,33 @@ export class CreditCardResponseDto {
 
 export class CreditCardInfoDto {
 	@ApiProperty({
-		example: 47000,
+		example: 4700000,
 		description: "Total available credit: sum of each card's availableCredit",
 	})
 	totalAvailableCredit!: number;
 
 	@ApiProperty({
-		example: 3000,
+		example: 300000,
 		description:
 			"Sum of 'pago para no generar intereses' from latest unpaid statement of each card",
 	})
 	totalNoInterestPayment!: number;
 
 	@ApiProperty({
-		example: 1500,
+		example: 150000,
 		description: "Sum of minimum payments from latest unpaid statement of each card",
 	})
 	totalMinPayment!: number;
 
 	@ApiProperty({
-		example: 53000,
+		example: 5300000,
 		description:
 			"Total debt: sum of each card's debt (max(balance, 0)). A card's credit balance never offsets another card's debt",
 	})
 	totalDebt!: number;
 
 	@ApiProperty({
-		example: 800,
+		example: 80000,
 		description: "Sum of each card's credit balance (saldo a favor, max(-balance, 0))",
 	})
 	totalCreditBalance!: number;
@@ -708,7 +711,10 @@ export class QueryCreditCardsDto {
 }
 
 export class CreditLimitChangeResponseDto {
-	@ApiProperty({ example: 50000, description: "Credit limit in force from effectiveAt" })
+	@ApiProperty({
+		example: 5000000,
+		description: "Credit limit in force from effectiveAt, in integer cents",
+	})
 	creditLimit!: number;
 
 	@ApiProperty({

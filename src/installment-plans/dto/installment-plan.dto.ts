@@ -1,13 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
-import {
-	IsDateString,
-	IsNumber,
-	IsOptional,
-	IsPositive,
-	IsString,
-	MaxLength,
-} from "class-validator";
+import { IsDateString, IsInt, IsOptional, IsPositive, IsString, MaxLength } from "class-validator";
 
 export class InstallmentPlanResponseDto {
 	@ApiProperty({ example: "plan-uuid", description: "Installment plan ID" })
@@ -30,7 +23,10 @@ export class InstallmentPlanResponseDto {
 	@ApiProperty({ example: "2026-10-05T18:00:00.000Z", description: "Date of the purchase" })
 	purchaseDate!: Date;
 
-	@ApiProperty({ example: 12000, description: "Amount of the purchase (financed principal)" })
+	@ApiProperty({
+		example: 1200000,
+		description: "Amount of the purchase (financed principal), in integer cents",
+	})
 	purchaseAmount!: number;
 
 	@ApiProperty({
@@ -68,7 +64,10 @@ export class InstallmentPlanResponseDto {
 	@ApiProperty({ example: 9, description: "Installments not billed yet" })
 	remainingInstallments!: number;
 
-	@ApiProperty({ example: 1134.72, description: "Mensualidad of the plan (IVA apart)" })
+	@ApiProperty({
+		example: 113472,
+		description: "Mensualidad of the plan (IVA apart), in integer cents",
+	})
 	monthlyAmount!: number;
 
 	@ApiProperty({
@@ -80,7 +79,7 @@ export class InstallmentPlanResponseDto {
 	interestRate!: number | null;
 
 	@ApiProperty({
-		example: 9161.42,
+		example: 916142,
 		description:
 			"Principal not billed yet: the amount billed at the next cut when the payoff is requested (unaccrued MSCI interest is not charged)",
 	})
@@ -114,12 +113,12 @@ export class InstallmentPlanResponseDto {
 
 export class CreateInstallmentPlanRefundDto {
 	@ApiProperty({
-		example: 12000,
+		example: 1200000,
 		description:
-			"Refunded amount (> 0, 2 decimals). Cumulative refunds cannot exceed the purchase amount; reaching it cancels the plan",
+			"Refunded amount in cents (integer > 0). Cumulative refunds cannot exceed the purchase amount; reaching it cancels the plan",
 	})
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@IsPositive()
 	amount!: number;
 
@@ -152,7 +151,7 @@ export class InstallmentPlanRefundDto {
 	@ApiProperty({ example: "INCOME", enum: ["INCOME"], description: "Always INCOME" })
 	type!: string;
 
-	@ApiProperty({ example: 12000, description: "Refunded amount" })
+	@ApiProperty({ example: 1200000, description: "Refunded amount in integer cents" })
 	amount!: number;
 
 	@ApiProperty({

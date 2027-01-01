@@ -77,15 +77,25 @@ describe("UpsertStatementReconciliationDto validation", () => {
 		expect(await errorsOf(valid)).toEqual([]);
 	});
 
-	it("rejects malformed dates, negative payments, more than 2 decimals and long notes", async () => {
+	it("rejects malformed dates, negative payments, fractional cents and long notes", async () => {
 		expect(await errorsOf({ ...valid, paymentDueDate: "05/11/2026" })).toEqual(["paymentDueDate"]);
 		expect(await errorsOf({ ...valid, noInterestPayment: -1 })).toEqual(["noInterestPayment"]);
 		expect(await errorsOf({ ...valid, fees: 1.234 })).toEqual(["fees"]);
+		for (const field of [
+			"balance",
+			"noInterestPayment",
+			"minPayment",
+			"interestAmount",
+			"interestIva",
+			"fees",
+		]) {
+			expect(await errorsOf({ ...valid, [field]: 1523.5 })).toEqual([field]);
+		}
 		expect(await errorsOf({ ...valid, notes: "x".repeat(501) })).toEqual(["notes"]);
 	});
 
-	it("bounds every amount to what Decimal(12, 2) holds", async () => {
-		const max = 9999999999.99;
+	it("bounds every amount to the integer cents a Decimal(12, 2) holds", async () => {
+		const max = 9999999999;
 		const atBound = {
 			balance: -max,
 			noInterestPayment: max,

@@ -1,11 +1,14 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
-import { IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min } from "class-validator";
+import { IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from "class-validator";
 
 const LOCAL_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
-/** Largest amount a Decimal(12, 2) column holds. */
-export const RECONCILIATION_MAX_AMOUNT = 9999999999.99;
+/**
+ * Largest amount of integer cents a Decimal(12, 2) column holds: amounts are stored
+ * as whole cents, so the two decimal places are always zero.
+ */
+export const RECONCILIATION_MAX_AMOUNT = 9999999999;
 
 /** Max length of the free-text notes of a reconciliation. */
 export const RECONCILIATION_NOTES_MAX_LENGTH = 500;
@@ -16,31 +19,32 @@ export const RECONCILIATION_NOTES_MAX_LENGTH = 500;
  */
 export class UpsertStatementReconciliationDto {
 	@ApiProperty({
-		example: 15230.5,
-		description: "Total debt at the cut on the bank statement (saldo deudor total)",
+		example: 1523050,
+		description:
+			"Total debt at the cut on the bank statement (saldo deudor total), in integer cents",
 	})
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(-RECONCILIATION_MAX_AMOUNT)
 	@Max(RECONCILIATION_MAX_AMOUNT)
 	balance!: number;
 
 	@ApiProperty({
-		example: 9800,
-		description: "Payment to avoid interest on the bank statement (PNGI)",
+		example: 980000,
+		description: "Payment to avoid interest on the bank statement (PNGI), in integer cents",
 	})
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	@Max(RECONCILIATION_MAX_AMOUNT)
 	noInterestPayment!: number;
 
 	@ApiProperty({
-		example: 650,
-		description: "Minimum payment on the bank statement (at most the PNGI)",
+		example: 65000,
+		description: "Minimum payment on the bank statement (at most the PNGI), in integer cents",
 	})
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	@Max(RECONCILIATION_MAX_AMOUNT)
 	minPayment!: number;
@@ -54,34 +58,35 @@ export class UpsertStatementReconciliationDto {
 	paymentDueDate!: string;
 
 	@ApiPropertyOptional({
-		example: 98.9,
-		description: "Interest charged on the bank statement, before IVA",
+		example: 9890,
+		description: "Interest charged on the bank statement, before IVA, in integer cents",
 	})
 	@IsOptional()
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	@Max(RECONCILIATION_MAX_AMOUNT)
 	interestAmount?: number;
 
 	@ApiPropertyOptional({
-		example: 15.82,
-		description: "IVA on the interest charged on the bank statement (requires interestAmount)",
+		example: 1582,
+		description:
+			"IVA on the interest charged on the bank statement (requires interestAmount), in integer cents",
 	})
 	@IsOptional()
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	@Max(RECONCILIATION_MAX_AMOUNT)
 	interestIva?: number;
 
 	@ApiPropertyOptional({
-		example: 406,
-		description: "Fees (comisiones) charged on the bank statement, IVA included",
+		example: 40600,
+		description: "Fees (comisiones) charged on the bank statement, IVA included, in integer cents",
 	})
 	@IsOptional()
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@Min(0)
 	@Max(RECONCILIATION_MAX_AMOUNT)
 	fees?: number;
@@ -97,13 +102,13 @@ export class UpsertStatementReconciliationDto {
 }
 
 export class ReconciliationBankFiguresDto {
-	@ApiProperty({ example: 15230.5, description: "Total debt at the cut (saldo deudor total)" })
+	@ApiProperty({ example: 1523050, description: "Total debt at the cut (saldo deudor total)" })
 	balance!: number;
 
-	@ApiProperty({ example: 9800, description: "Payment to avoid interest (PNGI)" })
+	@ApiProperty({ example: 980000, description: "Payment to avoid interest (PNGI)" })
 	noInterestPayment!: number;
 
-	@ApiProperty({ example: 650, description: "Minimum payment" })
+	@ApiProperty({ example: 65000, description: "Minimum payment" })
 	minPayment!: number;
 
 	@ApiProperty({
@@ -113,7 +118,7 @@ export class ReconciliationBankFiguresDto {
 	paymentDueDate!: Date;
 
 	@ApiProperty({
-		example: 98.9,
+		example: 9890,
 		nullable: true,
 		type: Number,
 		description: "Interest before IVA (null when not entered)",
@@ -121,7 +126,7 @@ export class ReconciliationBankFiguresDto {
 	interestAmount!: number | null;
 
 	@ApiProperty({
-		example: 15.82,
+		example: 1582,
 		nullable: true,
 		type: Number,
 		description: "IVA on the interest (null when not entered)",
@@ -129,7 +134,7 @@ export class ReconciliationBankFiguresDto {
 	interestIva!: number | null;
 
 	@ApiProperty({
-		example: 406,
+		example: 40600,
 		nullable: true,
 		type: Number,
 		description: "Fees, IVA included (null when not entered)",
@@ -138,13 +143,13 @@ export class ReconciliationBankFiguresDto {
 }
 
 export class ReconciliationComputedFiguresDto {
-	@ApiProperty({ example: 15000, description: "Statement balance computed by Savy" })
+	@ApiProperty({ example: 1500000, description: "Statement balance computed by Savy" })
 	balance!: number;
 
-	@ApiProperty({ example: 9750, description: "PNGI computed by Savy" })
+	@ApiProperty({ example: 975000, description: "PNGI computed by Savy" })
 	noInterestPayment!: number;
 
-	@ApiProperty({ example: 600, description: "Minimum payment computed by Savy" })
+	@ApiProperty({ example: 60000, description: "Minimum payment computed by Savy" })
 	minPayment!: number;
 
 	@ApiProperty({
@@ -155,18 +160,18 @@ export class ReconciliationComputedFiguresDto {
 	})
 	paymentDueDate!: Date | null;
 
-	@ApiProperty({ example: 114.72, description: "Interest computed by Savy (IVA included)" })
+	@ApiProperty({ example: 11472, description: "Interest computed by Savy (IVA included)" })
 	interestAmount!: number;
 }
 
 export class ReconciliationDifferencesDto {
-	@ApiProperty({ example: 230.5, description: "Bank balance − computed balance" })
+	@ApiProperty({ example: 23050, description: "Bank balance − computed balance" })
 	balance!: number;
 
-	@ApiProperty({ example: 50, description: "Bank PNGI − computed PNGI" })
+	@ApiProperty({ example: 5000, description: "Bank PNGI − computed PNGI" })
 	noInterestPayment!: number;
 
-	@ApiProperty({ example: 50, description: "Bank minimum payment − computed minimum payment" })
+	@ApiProperty({ example: 5000, description: "Bank minimum payment − computed minimum payment" })
 	minPayment!: number;
 
 	@ApiProperty({
