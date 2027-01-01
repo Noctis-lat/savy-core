@@ -1,4 +1,5 @@
 import { Injectable } from "@nestjs/common";
+import { roundMoney } from "../../common/utils/money.util";
 import {
 	addLocalDays,
 	periodDayCounter,
@@ -24,9 +25,6 @@ const MIN_PAYMENT_REVOLVING_PERCENT = new Decimal(0.015);
 
 /** Formula (b): percentage of credit limit (floor) */
 const MIN_PAYMENT_CREDIT_LIMIT_PERCENT = new Decimal(0.0125);
-
-/** Decimal places for money rounding (final result only) */
-const MONEY_DECIMAL_PLACES = 2;
 
 interface InterestInput {
 	averageDailyBalance: Decimal;
@@ -138,24 +136,21 @@ export class CreditCalculationService {
 
 	/**
 	 * Cash advance commission, charged once at the moment of the advance:
-	 * amount × feeRate + 16% IVA, rounded to cents.
+	 * amount × feeRate + 16% IVA, rounded to whole cents.
 	 */
 	calculateCashAdvanceFee(amount: Decimal | number, feeRate: Decimal | number): Decimal {
-		return new Decimal(amount)
-			.mul(feeRate)
-			.mul(IVA_RATE.add(1))
-			.toDecimalPlaces(MONEY_DECIMAL_PLACES);
+		return roundMoney(new Decimal(amount).mul(feeRate).mul(IVA_RATE.add(1)));
 	}
 
 	/** Fixed commission (annual fee, late payment fee) plus 16% IVA; only the total is rounded. */
 	calculateCommissionWithIva(amount: Decimal | number): Decimal {
-		return new Decimal(amount).mul(IVA_RATE.add(1)).toDecimalPlaces(MONEY_DECIMAL_PLACES);
+		return roundMoney(new Decimal(amount).mul(IVA_RATE.add(1)));
 	}
 
 	/**
 	 * Ordinary interest on cash advances, which have no grace period: each advance
 	 * accrues amount × annualRate / 360 for each of its `days`. Like calculateInterest,
-	 * only the IVA-inclusive total is rounded to cents.
+	 * only the IVA-inclusive total is rounded to whole cents.
 	 */
 	calculateCashAdvanceInterest(
 		advances: Array<{ amount: Decimal; days: number }>,
@@ -166,7 +161,7 @@ export class CreditCalculationService {
 			.mul(annualRate)
 			.div(DAYS_PER_YEAR);
 		const iva = preIva.mul(IVA_RATE);
-		return { preIva, iva, total: preIva.add(iva).toDecimalPlaces(MONEY_DECIMAL_PLACES) };
+		return { preIva, iva, total: roundMoney(preIva.add(iva)) };
 	}
 
 	/**
@@ -222,8 +217,8 @@ export class CreditCalculationService {
 		// Greater of the two, capped at what is revolving plus interest
 		const capped = Decimal.min(Decimal.max(formulaA, formulaB), owed);
 
-		// Round to 2 decimal places (no intermediate rounding until final result)
-		return capped.toDecimalPlaces(MONEY_DECIMAL_PLACES);
+		// Round to whole cents (no intermediate rounding until final result)
+		return roundMoney(capped);
 	}
 
 	/**

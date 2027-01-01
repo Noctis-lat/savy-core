@@ -627,25 +627,27 @@ describe("Statement math (integration)", () => {
 
 	// Period Sep 16 – Oct 15 (30 days). Day convention: day 1 = Sep 16, a movement
 	// applies on its own day, so day 10 = Sep 25 and day 20 = Oct 5.
+	// Amounts in integer cents
 	it("reference scenario: interest is part of balance, PNGI and minimum payment", async () => {
-		const store = new FakeStore(new Decimal(10000));
-		// PNGI 10000: the 4000 paid before the due date does not cover it
-		store.seedUnpaidStatement(seedStart, seedEnd, 10000);
-		store.addPayment(4000, new Date(2026, 8, 25)); // day 10
-		store.addExpense(2000, new Date(2026, 9, 5)); // day 20
-		const { service } = await buildHarness(store, 15, "0.60", 30000);
+		const store = new FakeStore(new Decimal(1000000));
+		// PNGI 1,000,000: the 400,000 paid before the due date does not cover it
+		store.seedUnpaidStatement(seedStart, seedEnd, 1000000);
+		store.addPayment(400000, new Date(2026, 8, 25)); // day 10
+		store.addExpense(200000, new Date(2026, 9, 5)); // day 20
+		const { service } = await buildHarness(store, 15, "0.60", 3000000);
 
 		await generateAt(service, new Date(2026, 9, 16));
 
 		const s = latest(store);
-		// ADB = (9 × 10000 + 10 × 6000 + 11 × 8000) / 30 = 7933.33 → 396.67 + IVA = 460.13
-		expect(s.interestAmount.toFixed(2)).toBe("460.13");
-		// Principal at cut 8000 + interest
-		expect(s.balance.toFixed(2)).toBe("8460.13");
-		expect(s.noInterestPayment.toFixed(2)).toBe("8460.13");
-		// max(1.5% × 8000 + 460.13, 1.25% × 30000 = 375)
-		expect(s.minPayment.toFixed(2)).toBe("580.13");
-		expect(store.accountBalance.toFixed(2)).toBe("8460.13");
+		// ADB = (9 × 1000000 + 10 × 600000 + 11 × 800000) / 30 = 793333.33
+		// → 39666.67 + IVA = 46013.33
+		expect(s.interestAmount.toFixed(2)).toBe("46013.33");
+		// Principal at cut 800,000 + interest
+		expect(s.balance.toFixed(2)).toBe("846013.33");
+		expect(s.noInterestPayment.toFixed(2)).toBe("846013.33");
+		// max(1.5% × 800000 + 46013.33, 1.25% × 3000000 = 37500) = 58013.33 → 58013 cents
+		expect(s.minPayment.toFixed(2)).toBe("58013.00");
+		expect(store.accountBalance.toFixed(2)).toBe("846013.33");
 	});
 
 	it("counts cash advances and refunds when reconstructing the opening balance", async () => {
@@ -677,57 +679,57 @@ describe("Statement math (integration)", () => {
 		expect(store.transactions.filter((t) => t.statementId === s.id)).toHaveLength(3);
 	});
 
-	// Cash advance of 2000 on day 4 (Sep 20): 26 days to the Oct 15 cut, both inclusive
+	// Cash advance of 200,000 cents on day 4 (Sep 20): 26 days to the Oct 15 cut, both inclusive
 	const cashAdvance = (store: FakeStore) =>
 		store.addMovement(
 			"TRANSFER",
 			CARD_ACCOUNT_ID,
 			DEBIT_ACCOUNT_ID,
-			2000,
+			200000,
 			new Date(2026, 8, 20, 12),
-			2000,
+			200000,
 		);
 
 	it("charges cash advance interest without grace when the previous PNGI was paid on time", async () => {
-		const store = new FakeStore(new Decimal(1000));
-		store.seedUnpaidStatement(seedStart, seedEnd, 1000);
-		store.addPayment(1000, new Date(2026, 8, 18, 12)); // covers the PNGI before the due date
+		const store = new FakeStore(new Decimal(100000));
+		store.seedUnpaidStatement(seedStart, seedEnd, 100000);
+		store.addPayment(100000, new Date(2026, 8, 18, 12)); // covers the PNGI before the due date
 		cashAdvance(store);
-		// Its fee (2000 × 6.5% + IVA), a commission linked to the statement for the payment waterfall
-		const fee = store.addExpense(150.8, new Date(2026, 8, 20, 12), "CASH_ADVANCE");
-		const { service } = await buildHarness(store, 15, "0.60", 30000);
+		// Its fee (200000 × 6.5% + IVA), a commission linked to the statement for the payment waterfall
+		const fee = store.addExpense(15080, new Date(2026, 8, 20, 12), "CASH_ADVANCE");
+		const { service } = await buildHarness(store, 15, "0.60", 3000000);
 
 		await generateAt(service, new Date(2026, 9, 16));
 
 		const s = latest(store);
-		// 2000 × 0.60 / 360 × 26 = 86.6667 × 1.16 = 100.5333, only the total is rounded
-		expect(s.interestAmount.toFixed(2)).toBe("100.53");
-		expect(s.balance.toFixed(2)).toBe("2251.33");
+		// 200000 × 0.60 / 360 × 26 = 8666.67 × 1.16 = 10053.33, only the total is rounded
+		expect(s.interestAmount.toNumber()).toBe(10053);
+		expect(s.balance.toNumber()).toBe(225133);
 		expect(fee.statementId).toBe(s.id);
 	});
 
 	it("charges cash advance interest only on the part beyond a saldo a favor", async () => {
-		const store = new FakeStore(new Decimal(-1000));
+		const store = new FakeStore(new Decimal(-100000));
 		store.seedUnpaidStatement(seedStart, seedEnd, 0); // nothing owed → no ADB interest
 		cashAdvance(store);
-		const { service } = await buildHarness(store, 15, "0.60", 30000);
+		const { service } = await buildHarness(store, 15, "0.60", 3000000);
 
 		await generateAt(service, new Date(2026, 9, 16));
 
-		// 1000 drawn from the line × 0.60 / 360 × 26 × 1.16 = 50.2667
-		expect(latest(store).interestAmount.toFixed(2)).toBe("50.27");
+		// 100000 drawn from the line × 0.60 / 360 × 26 × 1.16 = 5026.67 → 5027
+		expect(latest(store).interestAmount.toNumber()).toBe(5027);
 	});
 
 	it("does not add cash advance interest on top of the ADB interest when the PNGI was unpaid", async () => {
-		const store = new FakeStore(new Decimal(1000));
-		store.seedUnpaidStatement(seedStart, seedEnd, 1000);
+		const store = new FakeStore(new Decimal(100000));
+		store.seedUnpaidStatement(seedStart, seedEnd, 100000);
 		cashAdvance(store);
-		const { service } = await buildHarness(store, 15, "0.60", 30000);
+		const { service } = await buildHarness(store, 15, "0.60", 3000000);
 
 		await generateAt(service, new Date(2026, 9, 16));
 
-		// ADB = (4 × 1000 + 26 × 3000) / 30 = 2733.33 → 136.67 + IVA = 158.53
-		expect(latest(store).interestAmount.toFixed(2)).toBe("158.53");
+		// ADB = (4 × 100000 + 26 × 300000) / 30 = 273333.33 → 13666.67 + IVA = 15853.33
+		expect(latest(store).interestAmount.toFixed(2)).toBe("15853.33");
 	});
 });
 
@@ -951,64 +953,65 @@ describe("Installment transactions billed at each cut (integration)", () => {
 		expect(installmentRows(store).map((r) => r.installmentNumber)).toEqual([1, 2]);
 	});
 
+	// Amounts in integer cents: 1,200,000 at 24% annual over 6 months, French payment 214,231
 	it("FRENCH MSCI: bills declining interest + IVA on top and PNGI = mensualidad + IVA", async () => {
 		const store = new FakeStore(new Decimal(0));
-		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		const purchase = store.addExpense(1200000, new Date(2026, 9, 5), null, "TV");
 		store.addPlan(purchase.id, {
 			type: "MSCI",
 			amortization: "FRENCH",
 			totalMonths: 6,
-			monthlyAmount: new Decimal("2142.31"), // 12,000 at 24% annual, French
+			monthlyAmount: new Decimal(214231),
 			interestRate: new Decimal("0.24"),
 		});
 		const { service } = await buildHarness(store);
 
 		await generateAt(service, new Date(2026, 9, 16));
 		const s1 = latest(store);
-		// 240.00 interest (2% of 12,000) + 38.40 IVA are new debt
-		expect(store.accountBalance.toFixed(2)).toBe("12278.40");
-		expect(s1.balance.toFixed(2)).toBe("12278.40");
-		// PNGI = 12,000 − 12,000 financed + 2,142.31 + 38.40
-		expect(s1.noInterestPayment.toFixed(2)).toBe("2180.71");
+		// 24,000 interest (2% of 1,200,000) + 3,840 IVA are new debt
+		expect(store.accountBalance.toNumber()).toBe(1227840);
+		expect(s1.balance.toNumber()).toBe(1227840);
+		// PNGI = 1,200,000 − 1,200,000 financed + 214,231 + 3,840
+		expect(s1.noInterestPayment.toNumber()).toBe(218071);
 		const [row1] = installmentRows(store);
-		expect(row1.amount.toFixed(2)).toBe("2142.31");
-		expect(row1.installmentInterest?.toFixed(2)).toBe("240.00");
-		expect(row1.installmentIva?.toFixed(2)).toBe("38.40");
+		expect(row1.amount.toNumber()).toBe(214231);
+		expect(row1.installmentInterest?.toNumber()).toBe(24000);
+		expect(row1.installmentIva?.toNumber()).toBe(3840);
 
-		store.addPayment(2180.71, new Date(2026, 9, 20));
-		s1.paidAmount = new Decimal("2180.71");
+		store.addPayment(218071, new Date(2026, 9, 20));
+		s1.paidAmount = new Decimal(218071);
 
 		await generateAt(service, new Date(2026, 10, 16));
 		const s2 = latest(store);
-		// 12,278.40 − 2,180.71 = 10,097.69 (the French balance) + 201.95 + 32.31 IVA
-		expect(s2.balance.toFixed(2)).toBe("10331.95");
-		// Revolving 0: PNGI = 2,142.31 + 32.31; no ordinary interest (PNGI covered)
-		expect(s2.noInterestPayment.toFixed(2)).toBe("2174.62");
-		expect(s2.interestAmount.toFixed(2)).toBe("0.00");
+		// 1,227,840 − 218,071 = 1,009,769 (the French balance) + 20,195 + 3,231 IVA
+		expect(s2.balance.toNumber()).toBe(1033195);
+		// Revolving 0: PNGI = 214,231 + 3,231; no ordinary interest (PNGI covered)
+		expect(s2.noInterestPayment.toNumber()).toBe(217462);
+		expect(s2.interestAmount.toNumber()).toBe(0);
 		const row2 = installmentRows(store)[1];
-		expect(row2.installmentInterest?.toFixed(2)).toBe("201.95");
-		expect(row2.installmentIva?.toFixed(2)).toBe("32.31");
+		expect(row2.installmentInterest?.toNumber()).toBe(20195);
+		expect(row2.installmentIva?.toNumber()).toBe(3231);
 	});
 
 	it("FRENCH MSCI full lifecycle: 6 cuts paid on time, the plan closes at 0", async () => {
 		const store = new FakeStore(new Decimal(0));
-		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		const purchase = store.addExpense(1200000, new Date(2026, 9, 5), null, "TV");
 		const plan = store.addPlan(purchase.id, {
 			type: "MSCI",
 			amortization: "FRENCH",
 			totalMonths: 6,
-			monthlyAmount: new Decimal("2142.31"), // 12,000 at 24% annual, French
+			monthlyAmount: new Decimal(214231), // 1,200,000 cents at 24% annual, French
 			interestRate: new Decimal("0.24"),
 		});
 		const { service } = await buildHarness(store);
-		// Banamex method: interest on the French balance, 16% IVA on top
+		// Banamex method: interest on the French balance, 16% IVA on top, in whole cents
 		const expected = [
-			{ interest: "240.00", iva: "38.40", due: "2180.71" },
-			{ interest: "201.95", iva: "32.31", due: "2174.62" },
-			{ interest: "163.15", iva: "26.10", due: "2168.41" },
-			{ interest: "123.56", iva: "19.77", due: "2162.08" },
-			{ interest: "83.19", iva: "13.31", due: "2155.62" },
-			{ interest: "42.01", iva: "6.72", due: "2149.03" },
+			{ interest: 24000, iva: 3840, due: 218071 },
+			{ interest: 20195, iva: 3231, due: 217462 },
+			{ interest: 16315, iva: 2610, due: 216841 },
+			{ interest: 12356, iva: 1977, due: 216208 },
+			{ interest: 8319, iva: 1331, due: 215562 },
+			{ interest: 4201, iva: 672, due: 214903 },
 		];
 
 		let cutCharges = new Decimal(0);
@@ -1023,43 +1026,43 @@ describe("Installment transactions billed at each cut (integration)", () => {
 			expect(row.description).toBe(`TV (${i + 1}/6)`);
 			expect(row.statementId).toBe(statement.id);
 			// The mensualidad (principal + interest) is fixed; the last one closes the balance
-			expect(row.amount.toFixed(2)).toBe("2142.31");
-			expect(row.installmentInterest?.toFixed(2)).toBe(cut.interest);
-			expect(row.installmentIva?.toFixed(2)).toBe(cut.iva);
-			expect(statement.noInterestPayment.toFixed(2)).toBe(cut.due);
-			expect(statement.interestAmount.toFixed(2)).toBe("0.00");
+			expect(row.amount.toNumber()).toBe(214231);
+			expect(row.installmentInterest?.toNumber()).toBe(cut.interest);
+			expect(row.installmentIva?.toNumber()).toBe(cut.iva);
+			expect(statement.noInterestPayment.toNumber()).toBe(cut.due);
+			expect(statement.interestAmount.toNumber()).toBe(0);
 			// Only interest + IVA are new debt at the cut
 			const charged = store.accountBalance.sub(before);
-			expect(charged.toFixed(2)).toBe(new Decimal(cut.interest).add(cut.iva).toFixed(2));
+			expect(charged.toNumber()).toBe(cut.interest + cut.iva);
 			cutCharges = cutCharges.add(charged);
 
 			// The PNGI is paid in full on time
-			store.addPayment(Number(cut.due), new Date(2026, 9 + i, 20));
+			store.addPayment(cut.due, new Date(2026, 9 + i, 20));
 			statement.paidAmount = new Decimal(cut.due);
 			paid = paid.add(cut.due);
 		}
 
 		expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 6 });
-		expect(remainingPrincipal({ ...plan, transaction: purchase }).toFixed(2)).toBe("0.00");
-		expect(cutCharges.toFixed(2)).toBe("990.47"); // Σ interest 853.86 + Σ IVA 136.61
-		expect(paid.toFixed(2)).toBe("12990.47"); // purchase + Σ(interest + IVA)
-		expect(store.accountBalance.toFixed(2)).toBe("0.00");
+		expect(remainingPrincipal({ ...plan, transaction: purchase }).toNumber()).toBe(0);
+		expect(cutCharges.toNumber()).toBe(99047); // Σ interest 85,386 + Σ IVA 13,661
+		expect(paid.toNumber()).toBe(1299047); // purchase + Σ(interest + IVA)
+		expect(store.accountBalance.toNumber()).toBe(0);
 
 		// Nothing more is billed after the plan completes
 		await generateAt(service, new Date(2027, 3, 16));
 		expect(installmentRows(store)).toHaveLength(6);
-		expect(latest(store).noInterestPayment.toFixed(2)).toBe("0.00");
+		expect(latest(store).noInterestPayment.toNumber()).toBe(0);
 	});
 
 	it("never bills an empty installment: a plan amortized early completes instead", async () => {
 		const store = new FakeStore(new Decimal(0));
-		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
-		// Legacy data: a mensualidad far above the French 4,161.06 amortizes it in 2 of 3
+		const purchase = store.addExpense(1200000, new Date(2026, 9, 5), null, "TV");
+		// Legacy data: a mensualidad far above the French 416,106 amortizes it in 2 of 3
 		const plan = store.addPlan(purchase.id, {
 			type: "MSCI",
 			amortization: "FRENCH",
 			totalMonths: 3,
-			monthlyAmount: new Decimal(7000),
+			monthlyAmount: new Decimal(700000),
 			interestRate: new Decimal("0.24"),
 		});
 		const { service } = await buildHarness(store);
@@ -1071,9 +1074,10 @@ describe("Installment transactions billed at each cut (integration)", () => {
 		await generateAt(service, new Date(2026, 11, 16));
 
 		const rows = installmentRows(store);
-		expect(rows.map((r) => [r.installmentNumber, r.amount.toFixed(2)])).toEqual([
-			[1, "7000.00"],
-			[2, "5344.80"],
+		// 2/3: the 524,000 left after 1/3 (700,000 − 24,000 interest) + 10,480 interest
+		expect(rows.map((r) => [r.installmentNumber, r.amount.toNumber()])).toEqual([
+			[1, 700000],
+			[2, 534480],
 		]);
 		expect(plan).toMatchObject({ status: "COMPLETED", currentMonth: 3 });
 	});
@@ -1143,21 +1147,22 @@ describe("Early payoff of a single plan billed at the next cut (integration)", (
 	});
 
 	it("FRENCH MSCI: bills the schedule balance without interest or IVA", async () => {
+		// Cents: 1,200,000 at 24% over 6, French payment 214,231; 1/6 due 218,071 with IVA
 		const store = new FakeStore(new Decimal(0));
-		const purchase = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		const purchase = store.addExpense(1200000, new Date(2026, 9, 5), null, "TV");
 		const plan = store.addPlan(purchase.id, {
 			type: "MSCI",
 			amortization: "FRENCH",
 			totalMonths: 6,
-			monthlyAmount: new Decimal("2142.31"),
+			monthlyAmount: new Decimal(214231),
 			interestRate: new Decimal("0.24"),
 		});
 		const { service } = await buildHarness(store);
 
 		await generateAt(service, new Date(2026, 9, 16));
 		const s1 = latest(store);
-		store.addPayment(2180.71, new Date(2026, 9, 20));
-		s1.paidAmount = new Decimal("2180.71");
+		store.addPayment(218071, new Date(2026, 9, 20));
+		s1.paidAmount = new Decimal(218071);
 		plan.payoffRequestedAt = new Date(2026, 10, 1);
 
 		await generateAt(service, new Date(2026, 10, 16));
@@ -1165,13 +1170,14 @@ describe("Early payoff of a single plan billed at the next cut (integration)", (
 
 		const row = installmentRows(store)[1];
 		expect(row.installmentNumber).toBe(6);
-		expect(row.amount.toFixed(2)).toBe("10097.69");
-		expect(row.installmentInterest?.toFixed(2)).toBe("0.00");
-		expect(row.installmentIva?.toFixed(2)).toBe("0.00");
+		// French balance after 1/6: 1,200,000 − (214,231 − 24,000)
+		expect(row.amount.toNumber()).toBe(1009769);
+		expect(row.installmentInterest?.toNumber()).toBe(0);
+		expect(row.installmentIva?.toNumber()).toBe(0);
 		// No MSCI interest or IVA added to the debt at this cut
-		expect(store.accountBalance.toFixed(2)).toBe("10097.69");
-		expect(s2.balance.toFixed(2)).toBe("10097.69");
-		expect(s2.noInterestPayment.toFixed(2)).toBe("10097.69");
+		expect(store.accountBalance.toNumber()).toBe(1009769);
+		expect(s2.balance.toNumber()).toBe(1009769);
+		expect(s2.noInterestPayment.toNumber()).toBe(1009769);
 		expect(plan).toMatchObject({ status: "PAID_OFF", currentMonth: 6, paidOffAt: s2.periodEnd });
 	});
 
@@ -1732,27 +1738,28 @@ describe("Plan cancelled by a full refund (integration)", () => {
 
 	it("FRENCH MSCI: no more interest or IVA; the paid installment principal becomes saldo a favor", async () => {
 		const store = new FakeStore(new Decimal(0));
-		const tv = store.addExpense(12000, new Date(2026, 9, 5), null, "TV");
+		// Cents: 1,200,000 at 24% over 6, French payment 214,231
+		const tv = store.addExpense(1200000, new Date(2026, 9, 5), null, "TV");
 		const plan = store.addPlan(tv.id, {
 			type: "MSCI",
 			amortization: "FRENCH",
 			totalMonths: 6,
-			monthlyAmount: new Decimal("2142.31"),
+			monthlyAmount: new Decimal(214231),
 			interestRate: new Decimal("0.24"),
 		});
 		const { service } = await buildHarness(store);
 		await generateAt(service, new Date(2026, 9, 16));
-		store.addPayment(2180.71, new Date(2026, 9, 20));
+		store.addPayment(218071, new Date(2026, 9, 20));
 
-		refundInFull(store, plan, 12000, new Date(2026, 10, 1));
+		refundInFull(store, plan, 1200000, new Date(2026, 10, 1));
 		await generateAt(service, new Date(2026, 10, 16));
 		const s2 = latest(store);
 
 		expect(installmentRows(store)).toHaveLength(1);
-		// 12,278.40 billed at the first cut − 2,180.71 paid − 12,000 refunded: the
-		// installment principal paid (2,142.31 − 240) is now in favor; billed interest stays
-		expect(store.accountBalance.toFixed(2)).toBe("-1902.31");
-		expect(s2.balance.toFixed(2)).toBe("-1902.31");
+		// 1,227,840 billed at the first cut − 218,071 paid − 1,200,000 refunded: the
+		// installment principal paid (214,231 − 24,000) is now in favor; billed interest stays
+		expect(store.accountBalance.toNumber()).toBe(-190231);
+		expect(s2.balance.toNumber()).toBe(-190231);
 		expect(s2.interestAmount.toFixed(2)).toBe("0.00");
 		expect(s2.noInterestPayment.toFixed(2)).toBe("0.00");
 	});

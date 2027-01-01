@@ -360,23 +360,24 @@ describe("StatementBackfillService (integration)", () => {
 	it("leaves correctly generated statements with a FRENCH MSCI plan untouched", async () => {
 		// Each cut added interest + IVA to account.balance; the backfill must reverse the
 		// stored installmentInterest + installmentIva, not a flat re-split of the row.
-		const purchase = db.expense(card.accountId, 1200, new Date(2026, 8, 20));
+		const purchase = db.expense(card.accountId, 120000, new Date(2026, 8, 20));
 		db.insert("installmentPlan", {
 			transactionId: purchase.id,
 			type: "MSCI",
 			amortization: "FRENCH",
 			totalMonths: 3,
 			currentMonth: 0,
-			monthlyAmount: new Decimal("416.11"), // 1,200 at 24% annual (2% monthly) over 3
+			// 120,000 cents at 24% annual (2% monthly) over 3: 41610.56… → 41611
+			monthlyAmount: new Decimal(41611),
 			interestRate: new Decimal("0.24"),
 			status: "ACTIVE",
 			updatedAt: new Date(0),
 		});
 		await scenario(db, h, card.accountId, 1000);
 		const rows = db.tables.transaction.filter((t) => t.type === "INSTALLMENT");
-		expect(rows.map((r) => new Decimal(r.installmentIva as Decimal).toFixed(2))).toEqual([
-			"3.84", // 16% of 24.00 (2% of 1,200)
-			"2.59", // 16% of 16.16 (2% of 807.89)
+		expect(rows.map((r) => new Decimal(r.installmentIva as Decimal).toNumber())).toEqual([
+			384, // 16% of 2400 (2% of 120,000)
+			259, // 16% of 1616 (2% of 80,789 = 1615.78) = 258.56
 		]);
 		const generated = view(db);
 
@@ -1250,6 +1251,18 @@ describe("Opening statement import (integration)", () => {
 			"must match originalAmount",
 		],
 		[
+			// Cents: 3 × 30,000 = 90,000 leaves 10,000 of 100,000 unbilled, beyond 3 × 1 cent
+			{
+				statementBalance: 120000,
+				noInterestPayment: 12000,
+				minPayment: 1000,
+				installmentPlans: [
+					laptop({ originalAmount: 100000, totalMonths: 3, billedMonths: 1, monthlyAmount: 30000 }),
+				],
+			},
+			"(up to 1 cent of rounding per installment)",
+		],
+		[
 			// 12 × 950 = 11,400 would leave 600 of the purchase never billed
 			{ installmentPlans: [laptop({ monthlyAmount: 950 })] },
 			"must match originalAmount",
@@ -1260,16 +1273,29 @@ describe("Opening statement import (integration)", () => {
 	});
 
 	it.each([
-		// bank-rounded 10,000 / 12: 12 × 833.34 = 10,000.08, within 12 × 0.01
-		["a bank-rounded mensualidad", { originalAmount: 10000, monthlyAmount: 833.34 }, 833.34],
-		// 0.12 / 24 rounds to 0.01: 24 × 0.01 = 0.24, 0.12 off, within 24 × 0.01
+		// Cents. Bank-rounded 10,000 / 12: 12 × 834 = 10,008, 8 cents off, within 12 × 1 cent
 		[
-			"a tiny purchase with a computed mensualidad",
-			{ originalAmount: 0.12, totalMonths: 24 },
-			0.01,
+			"a bank-rounded mensualidad",
+			{ originalAmount: 10000, monthlyAmount: 834 },
+			834,
+			{ statementBalance: 12000 },
 		],
-	])("accepts an MSI plan with %s", async (_label, over, monthly) => {
-		await importStatement({ installmentPlans: [laptop(over)] });
+		// 100,000 / 3: 3 × 33,333 = 99,999, 1 cent off, within 3 × 1 cent
+		[
+			"a mensualidad rounded down",
+			{ originalAmount: 100000, totalMonths: 3, billedMonths: 1, monthlyAmount: 33333 },
+			33333,
+			{ statementBalance: 120000 },
+		],
+		// 100,000 / 3 = 33,333.33… is computed and stored as 33,333 whole cents
+		[
+			"a computed mensualidad",
+			{ originalAmount: 100000, totalMonths: 3, billedMonths: 1 },
+			33333,
+			{ statementBalance: 120000 },
+		],
+	])("accepts an MSI plan with %s", async (_label, over, monthly, statement) => {
+		await importStatement({ ...statement, installmentPlans: [laptop(over)] });
 
 		expect(Number(db.tables.installmentPlan[0].monthlyAmount)).toBe(monthly);
 	});
@@ -1369,11 +1395,12 @@ describe("Opening statement import (integration)", () => {
 		expect(linkedNet(imported.id)).toBe("16000.00");
 		const linked = db.tables.transaction.filter((t) => t.statementId === imported.id);
 		expect(linked.map((t) => [t.type, Number(t.amount), t.description])).toEqual([
-			// 16,000 − 9,000 MSI pending − 4,039.67 MSCI pending (French balance after 2 of 6)
-			["EXPENSE", 2960.33, "Balance at last cut"],
+			// Cents: 16,000 − 9,000 MSI pending − 4,040 MSCI pending (French balance after 2 of 6:
+			// 6,000 − (1,035 − 60) − (1,035 − 50))
+			["EXPENSE", 2960, "Balance at last cut"],
 			["EXPENSE", 12000, "Laptop"],
 			["EXPENSE", 6000, "Phone"],
-			["INCOME", 4960.33, "Installments billed before card import"], // 3,000 + 1,960.33
+			["INCOME", 4960, "Installments billed before card import"], // 3,000 + 1,960
 		]);
 		expect(
 			db.tables.installmentPlan.map((p) => [
@@ -1385,8 +1412,9 @@ describe("Opening statement import (integration)", () => {
 			]),
 		).toEqual([
 			[3, 3, 1000, null, "FRENCH"],
-			// same French payment as purchases: 6,000 at 12% annual (1% monthly) over 6
-			[2, 2, 1035.29, 0.12, "FRENCH"],
+			// same French payment as purchases: 6,000 cents at 12% annual (1% monthly) over 6
+			// = 1035.29… → 1035 whole cents
+			[2, 2, 1035, 0.12, "FRENCH"],
 		]);
 	});
 

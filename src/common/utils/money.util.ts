@@ -1,6 +1,20 @@
-import type { Prisma } from "../../generated/prisma/client";
+import { Prisma } from "../../generated/prisma/client";
 
-type DecimalLike = Prisma.Decimal | number | { toString(): string };
+type DecimalLike = Prisma.Decimal | number | string;
 
-/** Convert a Prisma Decimal (or plain number) to integer cents. */
-export const toCents = (d: DecimalLike): number => Math.round(Number(d) * 100);
+const MXN_FORMATTER = new Intl.NumberFormat("en-US", {
+	style: "currency",
+	currency: "MXN",
+	currencyDisplay: "narrowSymbol",
+});
+
+/**
+ * Round a money amount to whole cents. Money is stored and exchanged as an
+ * integer amount of cents, so it never carries decimals (ROUND_HALF_UP).
+ */
+export const roundMoney = (value: DecimalLike): Prisma.Decimal =>
+	new Prisma.Decimal(value).toDecimalPlaces(0);
+
+/** Format an amount of cents for user-facing messages, e.g. 123456 -> "$1,234.56". */
+export const formatMoney = (cents: DecimalLike): string =>
+	MXN_FORMATTER.format(new Prisma.Decimal(cents).div(100).toNumber());
