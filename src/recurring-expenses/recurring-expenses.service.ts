@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
-import { toMonthlyAmount } from "../common/utils/frequency.util";
+import { toAnnualAmount, toMonthlyAmount } from "../common/utils/frequency.util";
 import { roundMoney } from "../common/utils/money.util";
 import {
 	Prisma,
@@ -8,12 +8,48 @@ import {
 	type RecurringExpenseType,
 } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { ProfilesService } from "../profiles/profiles.service";
 import type {
 	CreateRecurringByTypeDto,
 	CreateRecurringExpenseDto,
 	UpdateRecurringByTypeDto,
 	UpdateRecurringExpenseDto,
 } from "./dto/recurring-expense.dto";
+
+/** Order in which the summary lists the recurring expense types. */
+const SUMMARY_TYPES: RecurringExpenseType[] = ["SUBSCRIPTION", "SERVICE", "UNCLASSIFIED"];
+
+export interface RecurringExpensesSummaryType {
+	type: RecurringExpenseType;
+	count: number;
+	monthly: number;
+	annual: number;
+}
+
+export interface RecurringExpensesSummaryTotal {
+	count: number;
+	monthly: number;
+	annual: number;
+}
+
+export interface RecurringExpensePriceChange {
+	recurringExpenseId: string;
+	name: string;
+	type: RecurringExpenseType;
+	previousAmount: number;
+	newAmount: number;
+	changedOn: string;
+	percentChange: number;
+	direction: "UP" | "DOWN";
+}
+
+export interface RecurringExpensesSummary {
+	byType: RecurringExpensesSummaryType[];
+	total: RecurringExpensesSummaryTotal;
+	estimatedMonthlyIncome: number | null;
+	incomeShare: number | null;
+	priceChanges: RecurringExpensePriceChange[];
+}
 
 const BILLING_DAY_RULES: Record<
 	RecurringExpenseFrequency,
@@ -25,9 +61,78 @@ const BILLING_DAY_RULES: Record<
 	YEARLY: { count: 1, max: 31, label: "day of month (1-31)" },
 };
 
+/** Rounds an unrounded money sum to whole cents as a number, never `-0`. */
+function toCents(value: number): number {
+	return roundMoney(value).toNumber() || 0;
+}
+
 @Injectable()
 export class RecurringExpensesService {
-	constructor(private readonly prisma: PrismaService) {}
+	constructor(
+		private readonly prisma: PrismaService,
+		private readonly profilesService: ProfilesService,
+	) {}
+
+	/**
+	 * Monthly and annual cost of the active recurring expenses, per type and in total,
+	 * with the share of the estimated monthly income they take.
+	 */
+	async getSummary(
+		profile: { id: string; timezone?: string | null },
+		_now: Date = new Date(),
+	): Promise<RecurringExpensesSummary> {
+		const [expenses, estimatedMonthlyIncome] = await Promise.all([
+			this.prisma.recurringExpense.findMany({
+				where: { profileId: profile.id, isActive: true },
+				select: { id: true, name: true, type: true, amount: true, frequency: true },
+			}),
+			this.profilesService.computeEstimatedMonthlyIncome(profile.id),
+		]);
+
+		const sums = new Map<RecurringExpenseType, { count: number; monthly: number; annual: number }>(
+			SUMMARY_TYPES.map((type) => [type, { count: 0, monthly: 0, annual: 0 }]),
+		);
+		const totalSum = { count: 0, monthly: 0, annual: 0 };
+		for (const expense of expenses) {
+			const amount = Number(expense.amount);
+			const monthly = toMonthlyAmount(amount, expense.frequency);
+			const annual = toAnnualAmount(amount, expense.frequency);
+			const sum = sums.get(expense.type);
+			if (sum) {
+				sum.count += 1;
+				sum.monthly += monthly;
+				sum.annual += annual;
+			}
+			totalSum.count += 1;
+			totalSum.monthly += monthly;
+			totalSum.annual += annual;
+		}
+
+		const byType = SUMMARY_TYPES.map((type) => {
+			const sum = sums.get(type) ?? { count: 0, monthly: 0, annual: 0 };
+			return {
+				type,
+				count: sum.count,
+				monthly: toCents(sum.monthly),
+				annual: toCents(sum.annual),
+			};
+		});
+		const total = {
+			count: totalSum.count,
+			monthly: toCents(totalSum.monthly),
+			annual: toCents(totalSum.annual),
+		};
+
+		const incomeShare =
+			estimatedMonthlyIncome === null || estimatedMonthlyIncome === 0
+				? null
+				: new Prisma.Decimal(total.monthly)
+						.div(estimatedMonthlyIncome)
+						.toDecimalPlaces(4)
+						.toNumber() || 0;
+
+		return { byType, total, estimatedMonthlyIncome, incomeShare, priceChanges: [] };
+	}
 
 	async findAllByProfile(
 		profileId: string,
@@ -200,7 +305,7 @@ export class RecurringExpensesService {
 			(acc, item) => acc + toMonthlyAmount(Number(item.amount), item.frequency),
 			0,
 		);
-		return roundMoney(monthly).toNumber() || 0;
+		return toCents(monthly);
 	}
 
 	private validateBillingDays(

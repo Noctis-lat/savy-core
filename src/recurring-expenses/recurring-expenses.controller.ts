@@ -12,6 +12,7 @@ import {
 	QueryRecurringExpensesDto,
 	RecurringByTypeListResponseDto,
 	RecurringExpenseResponseDto,
+	RecurringExpensesSummaryResponseDto,
 	UpdateRecurringExpenseDto,
 } from "./dto/recurring-expense.dto";
 import { RecurringExpensesService } from "./recurring-expenses.service";
@@ -43,6 +44,25 @@ export class RecurringExpensesController {
 			search: query.search,
 			page: query.page,
 			perPage: query.perPage,
+		});
+	}
+
+	@Get("summary")
+	@ApiOperation({
+		summary:
+			"Monthly and annual cost of active recurring expenses per type, income share and recent price changes",
+	})
+	@ApiSuccessResponse(
+		200,
+		RecurringExpensesSummaryResponseDto,
+		"Returns the cost summary of the active recurring expenses",
+	)
+	@ApiErrorResponse(401, "Unauthorized")
+	@ApiErrorResponse(500, "Internal server error")
+	async getSummary(@CurrentUser() profile: Profile) {
+		return this.recurringExpensesService.getSummary({
+			id: profile.id,
+			timezone: profile.timezone,
 		});
 	}
 

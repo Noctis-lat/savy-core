@@ -3,6 +3,7 @@ import { Test, type TestingModule } from "@nestjs/testing";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
 import { PrismaService } from "../prisma/prisma.service";
+import { ProfilesService } from "../profiles/profiles.service";
 import { CreateRecurringByTypeDto, QueryRecurringByTypeDto } from "./dto/recurring-expense.dto";
 import { RecurringExpensesService } from "./recurring-expenses.service";
 
@@ -11,6 +12,8 @@ describe("RecurringExpensesService (by-type endpoints)", () => {
 	let recurringExpense: Record<string, jest.Mock>;
 	let account: Record<string, jest.Mock>;
 	let category: Record<string, jest.Mock>;
+	let transaction: Record<string, jest.Mock>;
+	let profilesService: { computeEstimatedMonthlyIncome: jest.Mock };
 
 	beforeEach(async () => {
 		recurringExpense = {
@@ -27,9 +30,17 @@ describe("RecurringExpensesService (by-type endpoints)", () => {
 		category = {
 			findFirst: jest.fn().mockResolvedValue({ id: "cat-1" }),
 		};
-		const prisma = { recurringExpense, account, category } as unknown as PrismaService;
+		transaction = {
+			findMany: jest.fn().mockResolvedValue([]),
+		};
+		profilesService = { computeEstimatedMonthlyIncome: jest.fn().mockResolvedValue(null) };
+		const prisma = { recurringExpense, account, category, transaction } as unknown as PrismaService;
 		const module: TestingModule = await Test.createTestingModule({
-			providers: [RecurringExpensesService, { provide: PrismaService, useValue: prisma }],
+			providers: [
+				RecurringExpensesService,
+				{ provide: PrismaService, useValue: prisma },
+				{ provide: ProfilesService, useValue: profilesService },
+			],
 		}).compile();
 		service = module.get(RecurringExpensesService);
 	});
@@ -144,6 +155,89 @@ describe("RecurringExpensesService (by-type endpoints)", () => {
 			await service.findAllByType("p1", "SERVICE", { isActive: false });
 			const call = recurringExpense.findMany.mock.calls[0][0];
 			expect(call.where.isActive).toBe(false);
+		});
+	});
+
+	describe("getSummary", () => {
+		const profile = { id: "p1", timezone: "America/Mexico_City" };
+
+		function expense(
+			id: string,
+			type: string,
+			amount: number,
+			frequency: string,
+		): Record<string, unknown> {
+			return { id, name: id, type, amount, frequency };
+		}
+
+		it("always lists the three types in order, with zeros for empty types", async () => {
+			const result = await service.getSummary(profile);
+			expect(result.byType).toEqual([
+				{ type: "SUBSCRIPTION", count: 0, monthly: 0, annual: 0 },
+				{ type: "SERVICE", count: 0, monthly: 0, annual: 0 },
+				{ type: "UNCLASSIFIED", count: 0, monthly: 0, annual: 0 },
+			]);
+			expect(result.total).toEqual({ count: 0, monthly: 0, annual: 0 });
+			expect(Object.is(result.total.monthly, -0)).toBe(false);
+		});
+
+		it("normalizes amounts to monthly and annual costs per type and in total", async () => {
+			recurringExpense.findMany.mockResolvedValue([
+				expense("gym", "SUBSCRIPTION", 100, "WEEKLY"),
+				expense("domain", "SERVICE", 120000, "YEARLY"),
+				expense("other", "UNCLASSIFIED", 100, "YEARLY"),
+			]);
+			const result = await service.getSummary(profile);
+			expect(result.byType).toEqual([
+				{ type: "SUBSCRIPTION", count: 1, monthly: 433, annual: 5200 },
+				{ type: "SERVICE", count: 1, monthly: 10000, annual: 120000 },
+				{ type: "UNCLASSIFIED", count: 1, monthly: 8, annual: 100 },
+			]);
+			expect(result.total).toEqual({ count: 3, monthly: 10441, annual: 125300 });
+		});
+
+		it("computes the total from the unrounded sums", async () => {
+			recurringExpense.findMany.mockResolvedValue([
+				expense("a", "SUBSCRIPTION", 100, "YEARLY"),
+				expense("b", "SERVICE", 100, "YEARLY"),
+			]);
+			const result = await service.getSummary(profile);
+			expect(result.byType[0].monthly).toBe(8);
+			expect(result.byType[1].monthly).toBe(8);
+			expect(result.total.monthly).toBe(17);
+		});
+
+		it("only reads active expenses of the profile", async () => {
+			await service.getSummary(profile);
+			const call = recurringExpense.findMany.mock.calls[0][0];
+			expect(call.where).toEqual({ profileId: "p1", isActive: true });
+		});
+
+		it("returns the share of the estimated monthly income", async () => {
+			profilesService.computeEstimatedMonthlyIncome.mockResolvedValue(2_000_000);
+			recurringExpense.findMany.mockResolvedValue([
+				expense("rent", "SERVICE", 200_000, "MONTHLY"),
+				expense("internet", "SERVICE", 50_000, "BIWEEKLY"),
+			]);
+			const result = await service.getSummary(profile);
+			expect(profilesService.computeEstimatedMonthlyIncome).toHaveBeenCalledWith("p1");
+			expect(result.total.monthly).toBe(300_000);
+			expect(result.estimatedMonthlyIncome).toBe(2_000_000);
+			expect(result.incomeShare).toBe(0.15);
+		});
+
+		it("returns a null income share when there is no income", async () => {
+			recurringExpense.findMany.mockResolvedValue([expense("a", "SERVICE", 100, "MONTHLY")]);
+			const result = await service.getSummary(profile);
+			expect(result.estimatedMonthlyIncome).toBeNull();
+			expect(result.incomeShare).toBeNull();
+		});
+
+		it("returns a null income share when the income is 0", async () => {
+			profilesService.computeEstimatedMonthlyIncome.mockResolvedValue(0);
+			const result = await service.getSummary(profile);
+			expect(result.estimatedMonthlyIncome).toBe(0);
+			expect(result.incomeShare).toBeNull();
 		});
 	});
 

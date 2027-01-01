@@ -462,3 +462,129 @@ export class RecurringByTypeListResponseDto {
 	@ApiProperty({ example: 1, description: "Total pages (ceil(total / perPage))" })
 	totalPages!: number;
 }
+
+enum PriceChangeDirection {
+	UP = "UP",
+	DOWN = "DOWN",
+}
+
+export class RecurringExpensesSummaryTypeDto {
+	@ApiProperty({
+		enum: RecurringExpenseType,
+		example: "SUBSCRIPTION",
+		description: "Recurring expense type",
+	})
+	type!: RecurringExpenseType;
+
+	@ApiProperty({ example: 4, description: "Number of active recurring expenses of this type" })
+	count!: number;
+
+	@ApiProperty({
+		example: 79600,
+		description:
+			"Monthly cost in cents (weekly x4.33, biweekly x2, monthly x1, yearly /12), rounded to whole cents",
+	})
+	monthly!: number;
+
+	@ApiProperty({
+		example: 955200,
+		description:
+			"Annual cost in cents (weekly x52, biweekly x24, monthly x12, yearly x1), rounded to whole cents",
+	})
+	annual!: number;
+}
+
+export class RecurringExpensesSummaryTotalDto {
+	@ApiProperty({ example: 9, description: "Number of active recurring expenses" })
+	count!: number;
+
+	@ApiProperty({
+		example: 300000,
+		description: "Monthly cost of all active recurring expenses in cents, rounded to whole cents",
+	})
+	monthly!: number;
+
+	@ApiProperty({
+		example: 3600000,
+		description: "Annual cost of all active recurring expenses in cents, rounded to whole cents",
+	})
+	annual!: number;
+}
+
+export class RecurringExpensePriceChangeDto {
+	@ApiProperty({ example: "recurring-expense-uuid", description: "Recurring expense ID" })
+	recurringExpenseId!: string;
+
+	@ApiProperty({ example: "Netflix", description: "Recurring expense display name" })
+	name!: string;
+
+	@ApiProperty({
+		enum: RecurringExpenseType,
+		example: "SUBSCRIPTION",
+		description: "Recurring expense type",
+	})
+	type!: RecurringExpenseType;
+
+	@ApiProperty({ example: 19900, description: "Amount in cents charged before the change" })
+	previousAmount!: number;
+
+	@ApiProperty({ example: 21900, description: "Amount in cents charged since the change" })
+	newAmount!: number;
+
+	@ApiProperty({
+		example: "2026-12-15",
+		description: "Calendar day (YYYY-MM-DD) of the first charge with the new amount",
+	})
+	changedOn!: string;
+
+	@ApiProperty({
+		example: 10.1,
+		description: "Change relative to the previous amount, in percent with 1 decimal",
+	})
+	percentChange!: number;
+
+	@ApiProperty({
+		enum: PriceChangeDirection,
+		example: "UP",
+		description: "Whether the amount went up or down",
+	})
+	direction!: PriceChangeDirection;
+}
+
+export class RecurringExpensesSummaryResponseDto {
+	@ApiProperty({
+		type: () => [RecurringExpensesSummaryTypeDto],
+		description: "Cost per type, always in the order SUBSCRIPTION, SERVICE, UNCLASSIFIED",
+	})
+	byType!: RecurringExpensesSummaryTypeDto[];
+
+	@ApiProperty({
+		type: () => RecurringExpensesSummaryTotalDto,
+		description: "Cost of all active recurring expenses",
+	})
+	total!: RecurringExpensesSummaryTotalDto;
+
+	@ApiProperty({
+		example: 2000000,
+		nullable: true,
+		type: Number,
+		description:
+			"Estimated monthly income in cents from the active income sources; null when there are none",
+	})
+	estimatedMonthlyIncome!: number | null;
+
+	@ApiProperty({
+		example: 0.15,
+		nullable: true,
+		type: Number,
+		description:
+			"Share of the estimated monthly income taken by the monthly cost (0.15 = 15%), 4 decimals; null when there is no income",
+	})
+	incomeShare!: number | null;
+
+	@ApiProperty({
+		type: () => [RecurringExpensePriceChangeDto],
+		description: "Recent price changes of active recurring expenses, newest first",
+	})
+	priceChanges!: RecurringExpensePriceChangeDto[];
+}
