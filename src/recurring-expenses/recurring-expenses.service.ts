@@ -1,4 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { toMonthlyAmount } from "../common/utils/frequency.util";
+import { roundMoney } from "../common/utils/money.util";
 import {
 	Prisma,
 	type RecurringExpense,
@@ -68,7 +70,7 @@ export class RecurringExpensesService {
 			...(filters?.search ? { name: { contains: filters.search, mode: "insensitive" } } : {}),
 		};
 
-		const [data, total, infoTotal, infoSum] = await Promise.all([
+		const [data, total, infoTotal, infoAmounts] = await Promise.all([
 			this.prisma.recurringExpense.findMany({
 				where,
 				orderBy: { [sortBy]: order },
@@ -77,9 +79,9 @@ export class RecurringExpensesService {
 			}),
 			this.prisma.recurringExpense.count({ where }),
 			this.prisma.recurringExpense.count({ where: infoWhere }),
-			this.prisma.recurringExpense.aggregate({
+			this.prisma.recurringExpense.findMany({
 				where: infoWhere,
-				_sum: { amount: true },
+				select: { amount: true, frequency: true },
 			}),
 		]);
 
@@ -87,7 +89,7 @@ export class RecurringExpensesService {
 			data,
 			info: {
 				total: infoTotal,
-				totalEstimated: Number(infoSum._sum.amount ?? 0),
+				totalEstimated: this.sumMonthlyEstimate(infoAmounts),
 			},
 			page,
 			perPage,
@@ -187,6 +189,20 @@ export class RecurringExpensesService {
 		});
 	}
 
+	/**
+	 * Monthly-normalized sum of recurring amounts (weekly x4.33, biweekly x2, monthly x1,
+	 * yearly /12), rounded to whole cents once over the unrounded sum.
+	 */
+	private sumMonthlyEstimate(
+		items: { amount: Prisma.Decimal; frequency: RecurringExpenseFrequency }[],
+	): number {
+		const monthly = items.reduce(
+			(acc, item) => acc + toMonthlyAmount(Number(item.amount), item.frequency),
+			0,
+		);
+		return roundMoney(monthly).toNumber() || 0;
+	}
+
 	private validateBillingDays(
 		frequency: RecurringExpenseFrequency,
 		billingDays: number[],
@@ -261,7 +277,7 @@ export class RecurringExpensesService {
 			...(filters?.search ? { name: { contains: filters.search, mode: "insensitive" } } : {}),
 		};
 
-		const [data, total, sumResult] = await Promise.all([
+		const [data, total, amounts] = await Promise.all([
 			this.prisma.recurringExpense.findMany({
 				where,
 				orderBy: { [sortBy]: order },
@@ -269,9 +285,9 @@ export class RecurringExpensesService {
 				take: perPage,
 			}),
 			this.prisma.recurringExpense.count({ where }),
-			this.prisma.recurringExpense.aggregate({
+			this.prisma.recurringExpense.findMany({
 				where,
-				_sum: { amount: true },
+				select: { amount: true, frequency: true },
 			}),
 		]);
 
@@ -279,7 +295,7 @@ export class RecurringExpensesService {
 			data,
 			info: {
 				total,
-				totalEstimated: Number(sumResult._sum.amount ?? 0),
+				totalEstimated: this.sumMonthlyEstimate(amounts),
 			},
 			page,
 			perPage,

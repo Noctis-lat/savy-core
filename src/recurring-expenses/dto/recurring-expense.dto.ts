@@ -432,7 +432,7 @@ export class RecurringByTypeInfoDto {
 	@ApiProperty({
 		example: 1200,
 		description:
-			"Sum of amounts across all filtered items of this type (plain sum, no frequency normalization)",
+			"Monthly-normalized sum of amounts across all filtered items (weekly x4.33, biweekly x2, monthly x1, yearly /12), in cents rounded to whole cents",
 	})
 	totalEstimated!: number;
 }

@@ -29,7 +29,7 @@ export class RecurringExpensesController {
 	@ApiSuccessResponse(
 		200,
 		RecurringByTypeListResponseDto,
-		"Returns paginated recurring expenses with totals info (count + sum of amounts)",
+		"Returns paginated recurring expenses with totals info (count + monthly-normalized sum of amounts)",
 	)
 	@ApiErrorResponse(400, "Invalid query parameters")
 	@ApiErrorResponse(401, "Unauthorized")

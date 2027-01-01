@@ -30,7 +30,7 @@ export class SubscriptionsController {
 	@ApiSuccessResponse(
 		200,
 		RecurringByTypeListResponseDto,
-		"Returns paginated subscriptions with totals info (count + sum of amounts)",
+		"Returns paginated subscriptions with totals info (count + monthly-normalized sum of amounts)",
 	)
 	@ApiErrorResponse(400, "Invalid query parameters")
 	@ApiErrorResponse(401, "Unauthorized")
