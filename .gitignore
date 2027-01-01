@@ -39,3 +39,5 @@ Thumbs.db
 # Prisma generated
 /generated/prisma
 /src/generated/prisma
+# Local AI runtime state
+.atl/
