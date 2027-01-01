@@ -1,5 +1,6 @@
 import type { AccountType } from "../../generated/prisma/client";
 import { Prisma } from "../../generated/prisma/client";
+import { roundMoney } from "./money.util";
 
 const Decimal = Prisma.Decimal;
 type Decimal = Prisma.Decimal;
@@ -10,7 +11,7 @@ export interface NetWorthAccount {
 	balance: Prisma.Decimal | number | string;
 }
 
-/** Net worth totals, as decimal amounts in the profile currency. */
+/** Net worth totals, in integer cents of the profile currency. */
 export interface NetWorthTotals {
 	/** liquidity + creditInFavor - debt. */
 	netWorth: number;
@@ -22,9 +23,9 @@ export interface NetWorthTotals {
 	creditInFavor: number;
 }
 
-/** Round to 2 decimals and normalize -0 to 0. */
+/** Round to whole cents and normalize -0 to 0. */
 const toAmount = (value: Decimal): number => {
-	const rounded = value.toDecimalPlaces(2).toNumber();
+	const rounded = roundMoney(value).toNumber();
 	return rounded === 0 ? 0 : rounded;
 };
 

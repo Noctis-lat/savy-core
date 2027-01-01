@@ -269,12 +269,12 @@ describe("CreditCardsService — availableCredit computed field", () => {
 		expect(result.data[0].availableCredit).toBe(11000);
 	});
 
-	it("rounds availableCredit to 2 decimal places (10000 - 3333.33 = 6666.67)", async () => {
+	it("rounds availableCredit to whole cents (10000 - 3333.4 = 6666.6 → 6667)", async () => {
 		prisma.creditCard.findMany.mockResolvedValue([
-			makeCard({ account: { id: "acct-1", balance: new Decimal("3333.33") } }),
+			makeCard({ account: { id: "acct-1", balance: new Decimal("3333.4") } }),
 		]);
 		const result = await service.findAllByProfile("p1");
-		expect(result.data[0].availableCredit).toBe(6666.67);
+		expect(result.data[0].availableCredit).toBe(6667);
 	});
 
 	it("findOne returns availableCredit, currentBalance, and nextPaymentDueDate", async () => {
@@ -309,11 +309,11 @@ describe("CreditCardsService — availableCredit computed field", () => {
 		{ balance: "3000", debt: 3000, creditBalance: 0, currentBalance: 3000, available: 7000 },
 		{ balance: "0", debt: 0, creditBalance: 0, currentBalance: 0, available: 10000 },
 		{
-			balance: "-1250.5",
+			balance: "-1250",
 			debt: 0,
-			creditBalance: 1250.5,
-			currentBalance: -1250.5,
-			available: 11250.5,
+			creditBalance: 1250,
+			currentBalance: -1250,
+			available: 11250,
 		},
 	])(
 		"splits balance $balance into debt $debt and creditBalance $creditBalance",
@@ -475,41 +475,39 @@ describe("CreditCardsService — pagination and info", () => {
 		]);
 	});
 
-	it("sums totals as decimals: no float drift (0.1 + 0.2)", async () => {
+	it("sums totals as decimals and rounds them to whole cents", async () => {
 		prisma.creditCard.findMany.mockResolvedValue([
 			makeCard({
 				id: "card-a",
-				creditLimit: new Decimal("0.3"),
-				account: { id: "acct-a", balance: new Decimal("0.2") },
+				creditLimit: new Decimal(100000),
+				account: { id: "acct-a", balance: new Decimal("30000.2") },
 			}),
 			makeCard({
 				id: "card-b",
-				creditLimit: new Decimal("0.5"),
-				account: { id: "acct-b", balance: new Decimal("0.3") },
+				creditLimit: new Decimal(50000),
+				account: { id: "acct-b", balance: new Decimal("20000.3") },
 			}),
 		]);
 		prisma.cardStatement.findMany.mockResolvedValue([
 			{
 				creditCardId: "card-a",
 				paymentDueDate: null,
-				noInterestPayment: new Decimal("0.1"),
+				noInterestPayment: new Decimal("100.2"),
 				minPayment: new Decimal("0.1"),
 			},
 			{
 				creditCardId: "card-b",
 				paymentDueDate: null,
-				noInterestPayment: new Decimal("0.2"),
+				noInterestPayment: new Decimal("200.3"),
 				minPayment: new Decimal("0.2"),
 			},
 		]);
-		// In float: 0.1 + 0.2 = 0.30000000000000004
-		expect(0.1 + 0.2).not.toBe(0.3);
-
 		const result = await service.findAllByProfile("p1");
-		expect(result.info.totalAvailableCredit).toBe(0.3); // 0.1 + 0.2
-		expect(result.info.totalNoInterestPayment).toBe(0.3);
-		expect(result.info.totalMinPayment).toBe(0.3);
-		expect(result.info.totalDebt).toBe(0.5);
+		// Legacy fractional cents are summed exactly, then rounded once
+		expect(result.info.totalAvailableCredit).toBe(100000); // 69999.8 + 29999.7 = 99999.5
+		expect(result.info.totalNoInterestPayment).toBe(301); // 100.2 + 200.3 = 300.5
+		expect(result.info.totalMinPayment).toBe(0); // 0.1 + 0.2 = 0.3
+		expect(result.info.totalDebt).toBe(50001); // 30000.2 + 20000.3 = 50000.5
 	});
 
 	it("paginates data correctly with page and perPage", async () => {
@@ -1158,9 +1156,12 @@ describe("CreditCardsService — remove with a credit balance", () => {
 	it.each(["remove", "removePermanent"] as const)(
 		"%s rejects a card that holds a credit balance",
 		async (method) => {
-			withBalance("-250.5");
+			withBalance("-25050");
 			const call = service[method]("card-1", "p1");
 			await expect(call).rejects.toThrow(BadRequestException);
+			await expect(service[method]("card-1", "p1")).rejects.toThrow(
+				"holds a credit balance of $250.50",
+			);
 			await expect(service[method]("card-1", "p1")).rejects.toThrow(
 				"POST /credit-cards/:id/credit-balance/refund",
 			);

@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
+import { formatMoney, roundMoney } from "../common/utils/money.util";
 import { splitLiabilityBalance } from "../common/utils/net-worth.util";
 import type { Transaction } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
@@ -81,7 +82,7 @@ export class CreditBalanceService {
 			const { creditInFavor } = splitLiabilityBalance(before.balance);
 			if (new Decimal(dto.amount).gt(creditInFavor)) {
 				throw new BadRequestException(
-					`The refund cannot exceed the card's credit balance: at most ${new Decimal(creditInFavor).toFixed(2)} can be refunded`,
+					`The refund cannot exceed the card's credit balance: at most ${formatMoney(creditInFavor)} can be refunded`,
 				);
 			}
 
@@ -168,12 +169,12 @@ function toCardSummary(
 	balance: Prisma.Decimal,
 ): CreditBalanceCardSummaryDto {
 	const { debt, creditInFavor } = splitLiabilityBalance(balance);
-	const signed = new Decimal(balance).toDecimalPlaces(2).toNumber();
+	const signed = roundMoney(balance).toNumber();
 	return {
 		id,
 		currentBalance: signed === 0 ? 0 : signed,
 		debt,
 		creditBalance: creditInFavor,
-		availableCredit: new Decimal(creditLimit).sub(balance).toDecimalPlaces(2).toNumber(),
+		availableCredit: roundMoney(new Decimal(creditLimit).sub(balance)).toNumber(),
 	};
 }

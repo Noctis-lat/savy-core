@@ -85,7 +85,7 @@ describe("CardStatementsService (findAll filters)", () => {
 	it("adds creditBalance = max(-balance, 0) as a number", async () => {
 		const statement = {
 			id: "stmt-1",
-			balance: new Decimal(-420.35),
+			balance: new Decimal(-42035),
 			minPayment: new Decimal(0),
 			noInterestPayment: new Decimal(0),
 			paidAmount: new Decimal(0),
@@ -100,7 +100,7 @@ describe("CardStatementsService (findAll filters)", () => {
 
 		const [inFavor, owed, zero] = await service.findAllByProfile("p1");
 
-		expect(inFavor.creditBalance).toBe(420.35);
+		expect(inFavor.creditBalance).toBe(42035);
 		expect(owed.creditBalance).toBe(0);
 		expect(zero.creditBalance).toBe(0);
 	});
