@@ -241,6 +241,171 @@ describe("RecurringExpensesService (by-type endpoints)", () => {
 		});
 	});
 
+	describe("getSummary price changes", () => {
+		const profile = { id: "p1", timezone: "America/Mexico_City" };
+		const now = new Date("2027-01-01T18:00:00Z");
+
+		function charge(recurringExpenseId: string, amount: number, date: string) {
+			return { recurringExpenseId, amount, date: new Date(date) };
+		}
+
+		beforeEach(() => {
+			recurringExpense.findMany.mockResolvedValue([
+				{
+					id: "netflix",
+					name: "Netflix",
+					type: "SUBSCRIPTION",
+					amount: 21900,
+					frequency: "MONTHLY",
+				},
+				{ id: "power", name: "Power", type: "SERVICE", amount: 80000, frequency: "MONTHLY" },
+			]);
+		});
+
+		it("reads the EXPENSE charges of the active expenses, newest first", async () => {
+			await service.getSummary(profile, now);
+			expect(transaction.findMany).toHaveBeenCalledWith({
+				where: { recurringExpenseId: { in: ["netflix", "power"] }, type: "EXPENSE" },
+				select: { recurringExpenseId: true, amount: true, date: true },
+				orderBy: { date: "desc" },
+			});
+		});
+
+		it("skips the charges query when there are no active expenses", async () => {
+			recurringExpense.findMany.mockResolvedValue([]);
+			const result = await service.getSummary(profile, now);
+			expect(transaction.findMany).not.toHaveBeenCalled();
+			expect(result.priceChanges).toEqual([]);
+		});
+
+		it("detects a price increase", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("netflix", 21900, "2026-12-15T18:00:00Z"),
+				charge("netflix", 19900, "2026-11-15T18:00:00Z"),
+				charge("netflix", 19900, "2026-10-15T18:00:00Z"),
+			]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges).toEqual([
+				{
+					recurringExpenseId: "netflix",
+					name: "Netflix",
+					type: "SUBSCRIPTION",
+					previousAmount: 19900,
+					newAmount: 21900,
+					changedOn: "2026-12-15",
+					percentChange: 10.1,
+					direction: "UP",
+				},
+			]);
+		});
+
+		it("detects a price decrease with a negative percent", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("power", 60000, "2026-12-05T18:00:00Z"),
+				charge("power", 80000, "2026-11-05T18:00:00Z"),
+			]);
+			const [change] = (await service.getSummary(profile, now)).priceChanges;
+			expect(change).toMatchObject({
+				previousAmount: 80000,
+				newAmount: 60000,
+				changedOn: "2026-12-05",
+				percentChange: -25,
+				direction: "DOWN",
+			});
+		});
+
+		it("excludes changes older than the lookback window", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("netflix", 21900, "2026-09-03T18:00:00Z"),
+				charge("netflix", 19900, "2026-08-03T18:00:00Z"),
+			]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges).toEqual([]);
+		});
+
+		it("keeps a change exactly at the start of the lookback window", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("netflix", 21900, "2026-10-03T18:00:00Z"),
+				charge("netflix", 19900, "2026-09-03T18:00:00Z"),
+			]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges.map((c) => c.changedOn)).toEqual(["2026-10-03"]);
+		});
+
+		it("reports nothing for a single charge", async () => {
+			transaction.findMany.mockResolvedValue([charge("netflix", 21900, "2026-12-15T18:00:00Z")]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges).toEqual([]);
+		});
+
+		it("reports nothing when the amount never changed", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("netflix", 19900, "2026-12-15T18:00:00Z"),
+				charge("netflix", 19900, "2026-11-15T18:00:00Z"),
+			]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges).toEqual([]);
+		});
+
+		it("reports only the most recent change", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("netflix", 24900, "2026-12-15T18:00:00Z"),
+				charge("netflix", 21900, "2026-11-15T18:00:00Z"),
+				charge("netflix", 19900, "2026-10-15T18:00:00Z"),
+			]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges).toHaveLength(1);
+			expect(result.priceChanges[0]).toMatchObject({
+				previousAmount: 21900,
+				newAmount: 24900,
+				changedOn: "2026-12-15",
+			});
+		});
+
+		it("only inspects the last six charges", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("netflix", 21900, "2026-12-30T18:00:00Z"),
+				charge("netflix", 21900, "2026-12-25T18:00:00Z"),
+				charge("netflix", 21900, "2026-12-20T18:00:00Z"),
+				charge("netflix", 21900, "2026-12-15T18:00:00Z"),
+				charge("netflix", 21900, "2026-12-10T18:00:00Z"),
+				charge("netflix", 21900, "2026-12-05T18:00:00Z"),
+				charge("netflix", 19900, "2026-11-30T18:00:00Z"),
+			]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges).toEqual([]);
+		});
+
+		it("sorts changes by changedOn, newest first", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("power", 90000, "2026-12-20T18:00:00Z"),
+				charge("netflix", 21900, "2026-12-15T18:00:00Z"),
+				charge("power", 80000, "2026-11-20T18:00:00Z"),
+				charge("netflix", 19900, "2026-11-15T18:00:00Z"),
+			]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges.map((c) => c.recurringExpenseId)).toEqual(["power", "netflix"]);
+		});
+
+		it("maps a charge stored at 00:00Z to that same calendar day", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("netflix", 21900, "2026-12-15T00:00:00Z"),
+				charge("netflix", 19900, "2026-11-15T00:00:00Z"),
+			]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges[0].changedOn).toBe("2026-12-15");
+		});
+
+		it("skips a change from a previous amount of 0", async () => {
+			transaction.findMany.mockResolvedValue([
+				charge("netflix", 21900, "2026-12-15T18:00:00Z"),
+				charge("netflix", 0, "2026-11-15T18:00:00Z"),
+			]);
+			const result = await service.getSummary(profile, now);
+			expect(result.priceChanges).toEqual([]);
+		});
+	});
+
 	describe("findOneByType", () => {
 		it("throws NotFound when the item has wrong type", async () => {
 			recurringExpense.findFirst.mockResolvedValue(null);
