@@ -89,14 +89,17 @@ const money = (value: unknown) => new Decimal(value as Decimal).toFixed(2);
 
 const PROFILE_ID = "profile-1";
 
-/** Bank figures of the Sep 16 – Oct 15, 2026 cut (computed: 3500 / 3500 / 250, due Nov 4). */
+/**
+ * Bank figures (integer cents) of the Sep 16 – Oct 15, 2026 cut (computed: 3500 / 3500 / 250,
+ * due Nov 4).
+ */
 const bankFigures: UpsertStatementReconciliationDto = {
 	balance: 3650,
 	noInterestPayment: 3400,
 	minPayment: 300,
 	paymentDueDate: "2026-11-05",
 	interestAmount: 10,
-	interestIva: 1.6,
+	interestIva: 2,
 	fees: 150,
 	notes: "Bank charged a fee",
 };
@@ -130,7 +133,7 @@ describe("StatementReconciliationService (record bank figures)", () => {
 			minPayment: 300,
 			paymentDueDate: new Date(2026, 10, 5),
 			interestAmount: 10,
-			interestIva: 1.6,
+			interestIva: 2,
 			fees: 150,
 		});
 		expect(result.computed).toEqual({
@@ -145,7 +148,7 @@ describe("StatementReconciliationService (record bank figures)", () => {
 			noInterestPayment: -100,
 			minPayment: 50,
 			paymentDueDays: 1,
-			interestAmount: 11.6,
+			interestAmount: 12,
 		});
 		expect(result).toMatchObject({
 			notes: "Bank charged a fee",
@@ -284,7 +287,7 @@ describe("StatementReconciliationService (record bank figures)", () => {
 	});
 
 	it("rejects a minimum payment above the PNGI and accepts one equal to it", async () => {
-		await expect(upsert({ ...bankFigures, minPayment: 3400.01 })).rejects.toThrow(
+		await expect(upsert({ ...bankFigures, minPayment: 3401 })).rejects.toThrow(
 			"minPayment cannot exceed noInterestPayment",
 		);
 		expect(db.tables.statementReconciliation).toHaveLength(0);

@@ -414,13 +414,14 @@ describe("RefundCreditBalanceDto validation", () => {
 	const errorsOf = async (body: Record<string, unknown>) =>
 		(await validate(plainToInstance(RefundCreditBalanceDto, body))).map((e) => e.property);
 
-	it("accepts a positive amount with 2 decimals and a destination", async () => {
-		expect(await errorsOf({ amount: 10.5, destinationAccountId: "acct-1" })).toEqual([]);
+	it("accepts a positive amount of integer cents and a destination", async () => {
+		expect(await errorsOf({ amount: 120050, destinationAccountId: "acct-1" })).toEqual([]);
 	});
 
-	it("rejects a zero, negative or 3-decimal amount", async () => {
+	it("rejects a zero, negative or fractional amount of cents", async () => {
 		expect(await errorsOf({ amount: 0, destinationAccountId: "acct-1" })).toEqual(["amount"]);
 		expect(await errorsOf({ amount: -5, destinationAccountId: "acct-1" })).toEqual(["amount"]);
+		expect(await errorsOf({ amount: 10.5, destinationAccountId: "acct-1" })).toEqual(["amount"]);
 		expect(await errorsOf({ amount: 1.005, destinationAccountId: "acct-1" })).toEqual(["amount"]);
 	});
 

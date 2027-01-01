@@ -1,15 +1,15 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
-import { IsNotEmpty, IsNumber, IsOptional, IsPositive, IsString, MaxLength } from "class-validator";
+import { IsInt, IsNotEmpty, IsOptional, IsPositive, IsString, MaxLength } from "class-validator";
 
 export class RefundCreditBalanceDto {
 	@ApiProperty({
-		example: 1200.5,
+		example: 120050,
 		description:
-			"Amount to refund (> 0, 2 decimals). Cannot exceed the card's credit balance (saldo a favor)",
+			"Amount to refund in cents (integer > 0). Cannot exceed the card's credit balance (saldo a favor)",
 	})
 	@Type(() => Number)
-	@IsNumber({ maxDecimalPlaces: 2 })
+	@IsInt()
 	@IsPositive()
 	amount!: number;
 
@@ -44,7 +44,7 @@ export class CreditBalanceRefundTransactionDto {
 	@ApiProperty({ example: "TRANSFER", enum: ["TRANSFER"], description: "Always TRANSFER" })
 	type!: string;
 
-	@ApiProperty({ example: 1200.5, description: "Refunded amount" })
+	@ApiProperty({ example: 120050, description: "Refunded amount in integer cents" })
 	amount!: number;
 
 	@ApiProperty({
