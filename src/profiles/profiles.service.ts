@@ -137,7 +137,7 @@ export class ProfilesService {
 		return [first, last].filter(Boolean).join("");
 	}
 
-	private async computeEstimatedMonthlyIncome(profileId: string): Promise<number | null> {
+	async computeEstimatedMonthlyIncome(profileId: string): Promise<number | null> {
 		const sources = await this.prisma.incomeSource.findMany({
 			where: { profileId, isActive: true },
 			select: { amount: true, frequency: true },
