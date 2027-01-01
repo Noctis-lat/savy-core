@@ -9,7 +9,13 @@ import { StatementGenerationService } from "../card-statements/statement-generat
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
 import { computePreviousRange, effectiveRangeEnd } from "../common/utils/period-comparison.util";
-import { endOfLocalDay, resolveTimeZone, toLocalDate } from "../common/utils/timezone.util";
+import {
+	endOfLocalDay,
+	localToday,
+	resolveTimeZone,
+	toLocalDate,
+	toUtcDayStart,
+} from "../common/utils/timezone.util";
 import { CreditCalculationService } from "../credit-cards/calculations/credit-calculation.service";
 import type {
 	Account,
@@ -249,8 +255,19 @@ export class TransactionsService {
 		return transaction;
 	}
 
-	async create(profileId: string, dto: CreateTransactionDto): Promise<Transaction> {
-		return this.prisma.$transaction((tx) => this.createWithin(tx, profileId, dto));
+	/**
+	 * `timeZone` is the profile IANA zone: a transaction sent without `date` is dated
+	 * on its local today (calendar-day rule, stored as `D 00:00:00.000Z`).
+	 */
+	async create(
+		profileId: string,
+		dto: CreateTransactionDto,
+		timeZone?: string,
+		now: Date = new Date(),
+	): Promise<Transaction> {
+		return this.prisma.$transaction((tx) =>
+			this.createWithin(tx, profileId, dto, { timeZone, now }),
+		);
 	}
 
 	/**
@@ -262,6 +279,7 @@ export class TransactionsService {
 		tx: Prisma.TransactionClient,
 		profileId: string,
 		dto: CreateTransactionDto,
+		options: { timeZone?: string; now?: Date } = {},
 	): Promise<Transaction> {
 		const account = await this.validateAccountOwnership(tx, dto.accountId, profileId);
 		this.validateTypeRules(dto.type, dto.destinationAccountId);
@@ -277,7 +295,9 @@ export class TransactionsService {
 		}
 
 		await this.validateCategoryOwnership(tx, dto.categoryId, profileId, dto.type);
-		const date = dto.date ? new Date(dto.date) : new Date();
+		const date = dto.date
+			? new Date(dto.date)
+			: toUtcDayStart(localToday(resolveTimeZone(options.timeZone), options.now));
 
 		// Statements must exist before the payment is stored and its balance effect
 		// applied: generation rebuilds each cut by rolling back the current balance.

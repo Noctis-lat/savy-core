@@ -8,6 +8,8 @@ import { InstallmentPlansService } from "./installment-plans.service";
 const Decimal = Prisma.Decimal;
 
 const NOW = new Date("2026-11-03T12:00:00.000Z");
+const MX = "America/Mexico_City";
+const TODAY_MX = new Date("2026-11-03T00:00:00.000Z");
 
 const CARD = { id: "card-1", accountId: "acct-1", isActive: true };
 
@@ -300,9 +302,13 @@ describe("InstallmentPlansService", () => {
 		});
 
 		it("cancels the plan when the purchase is fully refunded", async () => {
-			const result = await service.recordRefund("card-1", "plan-1", "profile-1", {
-				amount: 12000,
-			});
+			const result = await service.recordRefund(
+				"card-1",
+				"plan-1",
+				"profile-1",
+				{ amount: 12000 },
+				MX,
+			);
 
 			// Pending cuts, ownership read, plan row lock, then a fresh read of the plan
 			expect(calls).toEqual(["generate", "read", "lock", "read"]);
@@ -318,7 +324,8 @@ describe("InstallmentPlansService", () => {
 				type: "INCOME",
 				amount: new Decimal(12000),
 				description: "Laptop (refund)",
-				date: NOW,
+				// Nov 3 06:00 in Mexico City: dated on the local calendar day
+				date: TODAY_MX,
 				categoryId: null,
 				refundedPlanId: "plan-1",
 			});
@@ -333,11 +340,33 @@ describe("InstallmentPlansService", () => {
 				type: "INCOME",
 				amount: 12000,
 				description: "Laptop (refund)",
-				date: NOW,
+				date: TODAY_MX,
 				refundedPlanId: "plan-1",
 				statementId: null,
 				createdAt: NOW,
 			});
+		});
+
+		it("falls back to now in Tokyo early in the day (the day start is still ahead)", async () => {
+			// Nov 3 07:00 in Tokyo: Nov 3 00:00Z is after now
+			const tokyoNow = new Date("2026-11-02T22:00:00.000Z");
+			jest.spyOn(Date, "now").mockReturnValue(tokyoNow.getTime());
+
+			await service.recordRefund("card-1", "plan-1", "profile-1", { amount: 100 }, "Asia/Tokyo");
+
+			expect(tx.transaction.create.mock.calls[0][0].data.date).toEqual(tokyoNow);
+		});
+
+		it("falls back to now when the purchase was made earlier today", async () => {
+			tx.installmentPlan.findFirst.mockResolvedValue(
+				makePlan({
+					transaction: { ...makePlan().transaction, date: new Date("2026-11-03T10:00:00.000Z") },
+				}),
+			);
+
+			await service.recordRefund("card-1", "plan-1", "profile-1", { amount: 100 }, MX);
+
+			expect(tx.transaction.create.mock.calls[0][0].data.date).toEqual(NOW);
 		});
 
 		it("applies the credit to the card balance once, like an INCOME into a card", async () => {

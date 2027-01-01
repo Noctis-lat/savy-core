@@ -109,7 +109,8 @@ export class CreateTransactionDto {
 
 	@ApiPropertyOptional({
 		example: "2026-07-28T12:00:00.000Z",
-		description: "Transaction date (defaults to now)",
+		description:
+			"Transaction date (defaults to today in the profile timezone, stored as 00:00:00.000Z)",
 	})
 	@IsOptional()
 	@IsDateString()

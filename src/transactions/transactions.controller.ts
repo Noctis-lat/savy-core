@@ -161,7 +161,7 @@ export class TransactionsController {
 	@ApiErrorResponse(404, "Account or category not found")
 	@ApiErrorResponse(500, "Internal server error")
 	async create(@CurrentUser() profile: Profile, @Body() dto: CreateTransactionDto) {
-		return this.transactionsService.create(profile.id, dto);
+		return this.transactionsService.create(profile.id, dto, profile.timezone);
 	}
 
 	@Patch(":id")

@@ -109,6 +109,6 @@ export class InstallmentPlansController {
 		@Body() dto: CreateInstallmentPlanRefundDto,
 		@CurrentUser() profile: Profile,
 	) {
-		return this.installmentPlansService.recordRefund(id, planId, profile.id, dto);
+		return this.installmentPlansService.recordRefund(id, planId, profile.id, dto, profile.timezone);
 	}
 }
