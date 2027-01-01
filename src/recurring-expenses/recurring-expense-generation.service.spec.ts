@@ -270,12 +270,22 @@ describe("RecurringExpenseGenerationService", () => {
 			expect(createdDates(prisma)).toEqual(["2025-03-15T18:00:00.000Z"]);
 		});
 
-		it("falls back to UTC when the profile timezone is invalid", async () => {
-			const created = await service.generateForExpense(
-				makeExpense({ timezone: "Not/AZone", createdAt: new Date("2025-01-01T00:00:00Z") }),
-				new Date("2025-01-15T00:30:00Z"),
-			);
+		it("falls back to America/Mexico_City when the profile timezone is invalid", async () => {
+			const source = makeExpense({
+				timezone: "Not/AZone",
+				createdAt: new Date("2025-01-01T00:00:00Z"),
+			});
+			// Jan 15 in UTC but still Jan 14 in Mexico City: the 15th has not arrived yet
+			expect(await service.generateForExpense(source, new Date("2025-01-15T03:00:00Z"))).toBe(0);
+
+			const created = await service.generateForExpense(source, new Date("2025-01-15T18:30:00Z"));
 			expect(created).toBe(1);
+			// Noon in Mexico City (UTC-6, no DST)
+			expect(prisma.transaction.create).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: expect.objectContaining({ date: new Date("2025-01-15T18:00:00.000Z") }),
+				}),
+			);
 		});
 
 		it("creates the transaction without category when the expense has none", async () => {

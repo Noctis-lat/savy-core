@@ -1,5 +1,14 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
+import {
+	addLocalDays,
+	type LocalDate,
+	resolveTimeZone,
+	toLocalDate,
+	toUtcDayStart,
+	utcCalendarDay,
+	zonedInstant,
+} from "../common/utils/timezone.util";
 import type { IncomeFrequency, Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 
@@ -11,7 +20,6 @@ export type IncomeSourceWithProfile = Prisma.IncomeSourceGetPayload<{
 export type CalendarDate = string;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const FALLBACK_TIMEZONE = "UTC";
 /** Local hour used for generated transaction instants (noon keeps the calendar day stable). */
 const PAYDAY_LOCAL_HOUR = 12;
 
@@ -67,11 +75,13 @@ export class IncomeGenerationService {
 		now: Date = new Date(),
 	): Promise<number> {
 		const timezone = this.resolveTimezone(source.profile.timezone);
-		const today = this.toLocalDate(now, timezone);
+		const today = this.toCalendarDate(toLocalDate(now, timezone));
 
-		const from = source.lastGeneratedAt
-			? this.addDays(this.toLocalDate(source.lastGeneratedAt, timezone), 1)
-			: this.toLocalDate(source.createdAt, timezone);
+		const from = this.toCalendarDate(
+			source.lastGeneratedAt
+				? addLocalDays(toLocalDate(source.lastGeneratedAt, timezone), 1)
+				: toLocalDate(source.createdAt, timezone),
+		);
 
 		if (from > today) {
 			return 0;
@@ -82,7 +92,7 @@ export class IncomeGenerationService {
 		let created = 0;
 		let cursor = now;
 		for (const payday of paydays) {
-			const date = this.localDateTimeToInstant(payday, PAYDAY_LOCAL_HOUR, timezone);
+			const date = zonedInstant(this.fromCalendarDate(payday), timezone, PAYDAY_LOCAL_HOUR);
 			if (date > cursor) cursor = date;
 
 			const existing = await this.prisma.transaction.findFirst({
@@ -187,69 +197,21 @@ export class IncomeGenerationService {
 		return day.getUTCDate() === Math.min(target, lastDom);
 	}
 
+	/** Profile timezone, or DEFAULT_TIMEZONE (with a warning) when the stored one is invalid. */
 	private resolveTimezone(timezone: string | null | undefined): string {
-		if (!timezone) return FALLBACK_TIMEZONE;
-		try {
-			new Intl.DateTimeFormat("en-US", { timeZone: timezone });
-			return timezone;
-		} catch {
-			this.logger.warn(`Invalid timezone "${timezone}", falling back to ${FALLBACK_TIMEZONE}`);
-			return FALLBACK_TIMEZONE;
+		const resolved = resolveTimeZone(timezone);
+		if (timezone && resolved !== timezone) {
+			this.logger.warn(`Invalid timezone "${timezone}", falling back to ${resolved}`);
 		}
+		return resolved;
 	}
 
-	/** Local calendar date of an instant in the given IANA timezone. */
-	private toLocalDate(instant: Date, timezone: string): CalendarDate {
-		const parts = this.zonedParts(instant, timezone);
-		return this.formatUtcDate(new Date(Date.UTC(parts.year, parts.month - 1, parts.day)));
+	private toCalendarDate(date: LocalDate): CalendarDate {
+		return this.formatUtcDate(toUtcDayStart(date));
 	}
 
-	/** Converts a local wall-clock time (date + hour) in `timezone` to a real UTC instant. */
-	private localDateTimeToInstant(date: CalendarDate, hour: number, timezone: string): Date {
-		const wallClock = this.toUtcMs(date) + hour * 60 * 60 * 1000;
-		let instant = wallClock - this.offsetMs(new Date(wallClock), timezone);
-		// Second pass corrects for DST transitions between the guess and the result.
-		instant = wallClock - this.offsetMs(new Date(instant), timezone);
-		return new Date(instant);
-	}
-
-	/** Offset of `timezone` from UTC at `instant`, in milliseconds (local - UTC). */
-	private offsetMs(instant: Date, timezone: string): number {
-		const p = this.zonedParts(instant, timezone);
-		const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
-		return asUtc - Math.floor(instant.getTime() / 1000) * 1000;
-	}
-
-	private zonedParts(
-		instant: Date,
-		timezone: string,
-	): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
-		const formatter = new Intl.DateTimeFormat("en-US", {
-			timeZone: timezone,
-			hourCycle: "h23",
-			year: "numeric",
-			month: "2-digit",
-			day: "2-digit",
-			hour: "2-digit",
-			minute: "2-digit",
-			second: "2-digit",
-		});
-		const values: Record<string, number> = {};
-		for (const part of formatter.formatToParts(instant)) {
-			if (part.type !== "literal") values[part.type] = Number(part.value);
-		}
-		return {
-			year: values.year,
-			month: values.month,
-			day: values.day,
-			hour: values.hour % 24,
-			minute: values.minute,
-			second: values.second,
-		};
-	}
-
-	private addDays(date: CalendarDate, days: number): CalendarDate {
-		return this.formatUtcDate(new Date(this.toUtcMs(date) + days * DAY_MS));
+	private fromCalendarDate(date: CalendarDate): LocalDate {
+		return utcCalendarDay(new Date(this.toUtcMs(date)));
 	}
 
 	private toUtcMs(date: CalendarDate): number {
