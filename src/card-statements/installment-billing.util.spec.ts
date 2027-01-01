@@ -67,19 +67,19 @@ describe("splitInstallment", () => {
 describe("installmentCharge", () => {
 	const msci = {
 		type: "MSCI" as const,
-		monthlyAmount: new Decimal("2142.31"),
+		monthlyAmount: new Decimal(214231),
 		interestRate: new Decimal("0.24"),
-		purchaseAmount: new Decimal(12000),
+		purchaseAmount: new Decimal(1200000),
 		totalMonths: 6,
 	};
 
 	it("FRENCH: bills the schedule row with IVA on top", () => {
 		const charge = installmentCharge({ ...msci, amortization: "FRENCH" }, 1);
 
-		expect(charge.amount.toFixed(2)).toBe("2142.31");
-		expect(charge.principal.toFixed(2)).toBe("1902.31");
-		expect(charge.interest.toFixed(2)).toBe("240.00");
-		expect(charge.iva.toFixed(2)).toBe("38.40");
+		expect(charge.amount.toFixed(2)).toBe("214231.00");
+		expect(charge.principal.toFixed(2)).toBe("190231.00");
+		expect(charge.interest.toFixed(2)).toBe("24000.00");
+		expect(charge.iva.toFixed(2)).toBe("3840.00");
 	});
 
 	it("LEGACY_FLAT: keeps the flat split of the stored mensualidad and no IVA", () => {
@@ -97,7 +97,7 @@ describe("installmentCharge", () => {
 	it("bills as LEGACY_FLAT when the amortization is unknown", () => {
 		const charge = installmentCharge(msci, 1);
 
-		expect(charge.amount.toFixed(2)).toBe("2142.31");
+		expect(charge.amount.toFixed(2)).toBe("214231.00");
 		expect(charge.iva.toFixed(2)).toBe("0.00");
 	});
 
@@ -107,7 +107,7 @@ describe("installmentCharge", () => {
 			1,
 		);
 
-		expect(charge.principal.toFixed(2)).toBe("2142.31");
+		expect(charge.principal.toFixed(2)).toBe("214231.00");
 		expect(charge.interest.toFixed(2)).toBe("0.00");
 		expect(charge.iva.toFixed(2)).toBe("0.00");
 	});
@@ -116,32 +116,32 @@ describe("installmentCharge", () => {
 describe("planRemainingPrincipal", () => {
 	const msci = {
 		type: "MSCI" as const,
-		monthlyAmount: new Decimal("2142.31"),
+		monthlyAmount: new Decimal(214231),
 		interestRate: new Decimal("0.24"),
-		purchaseAmount: new Decimal(12000),
+		purchaseAmount: new Decimal(1200000),
 		totalMonths: 6,
 	};
 
 	it("FRENCH: the schedule balance", () => {
 		expect(planRemainingPrincipal({ ...msci, amortization: "FRENCH" }, 1).toFixed(2)).toBe(
-			"10097.69",
+			"1009769.00",
 		);
 	});
 
 	it("MSI and LEGACY_FLAT: purchase × remaining / total", () => {
 		expect(planRemainingPrincipal({ ...msci, amortization: "LEGACY_FLAT" }, 1).toFixed(2)).toBe(
-			"10000.00",
+			"1000000.00",
 		);
-		expect(planRemainingPrincipal({ ...msci, type: "MSI" }, 3).toFixed(2)).toBe("6000.00");
+		expect(planRemainingPrincipal({ ...msci, type: "MSI" }, 3).toFixed(2)).toBe("600000.00");
 	});
 });
 
 describe("payoffCharge", () => {
 	const msci = {
 		type: "MSCI" as const,
-		monthlyAmount: new Decimal("2142.31"),
+		monthlyAmount: new Decimal(214231),
 		interestRate: new Decimal("0.24"),
-		purchaseAmount: new Decimal(12000),
+		purchaseAmount: new Decimal(1200000),
 		totalMonths: 6,
 	};
 
@@ -157,17 +157,17 @@ describe("payoffCharge", () => {
 			{ ...msci, type: "MSI", interestRate: null, monthlyAmount: new Decimal(1000) },
 			2,
 		);
-		expectPrincipalOnly(charge, "8000.00");
+		expectPrincipalOnly(charge, "800000.00");
 	});
 
 	it("LEGACY_FLAT MSCI: the linear remaining principal, no flat interest", () => {
 		const charge = payoffCharge({ ...msci, amortization: "LEGACY_FLAT" }, 3);
-		expectPrincipalOnly(charge, "6000.00");
+		expectPrincipalOnly(charge, "600000.00");
 	});
 
 	it("FRENCH MSCI: the schedule balance, unaccrued interest and IVA not charged", () => {
 		const charge = payoffCharge({ ...msci, amortization: "FRENCH" }, 1);
-		expectPrincipalOnly(charge, "10097.69");
+		expectPrincipalOnly(charge, "1009769.00");
 	});
 
 	it("imported plan: counts the installments billed before registration", () => {
@@ -336,15 +336,15 @@ describe("buildInstallmentDetail", () => {
 		expect(detail.remainingAmount).toBe(6000);
 	});
 
-	// 12,000 at 24% annual over 6 months, French: payment 2,142.31
+	// 1,200,000 cents at 24% annual over 6 months, French: payment 214,231 cents
 	const french = (installments: InstallmentPlanForDetail["installments"]) =>
 		plan({
 			type: "MSCI",
 			amortization: "FRENCH",
 			interestRate: new Decimal("0.24"),
 			totalMonths: 6,
-			monthlyAmount: new Decimal("2142.31"),
-			transaction: { ...purchase, amount: new Decimal(12000) },
+			monthlyAmount: new Decimal(214231),
+			transaction: { ...purchase, amount: new Decimal(1200000) },
 			installments,
 		});
 
@@ -353,30 +353,30 @@ describe("buildInstallmentDetail", () => {
 			2,
 			french([{ statement: { isPaid: true } }, { statement: { isPaid: false } }]),
 			{
-				amount: new Decimal("2142.31"),
-				installmentInterest: new Decimal("201.95"),
-				installmentIva: new Decimal("32.31"),
+				amount: new Decimal(214231),
+				installmentInterest: new Decimal(20195),
+				installmentIva: new Decimal(3231),
 			},
 		);
 
-		expect(detail.monthlyAmount).toBe(2142.31);
-		expect(detail.principalAmount).toBe(1940.36);
-		expect(detail.interestAmount).toBe(201.95);
-		expect(detail.ivaAmount).toBe(32.31);
-		// French balance after 1 paid installment, not 12,000 × 5 / 6
-		expect(detail.remainingAmount).toBe(10097.69);
+		expect(detail.monthlyAmount).toBe(214231);
+		expect(detail.principalAmount).toBe(194036);
+		expect(detail.interestAmount).toBe(20195);
+		expect(detail.ivaAmount).toBe(3231);
+		// French balance after 1 paid installment, not 1,200,000 × 5 / 6
+		expect(detail.remainingAmount).toBe(1009769);
 	});
 
 	it("FRENCH MSCI: recomputes the schedule row when the row has no stored split", () => {
 		const detail = buildInstallmentDetail(1, french([{ statement: { isPaid: false } }]), {
-			amount: new Decimal("2142.31"),
+			amount: new Decimal(214231),
 			installmentInterest: null,
 			installmentIva: null,
 		});
 
-		expect(detail.interestAmount).toBe(240);
-		expect(detail.ivaAmount).toBe(38.4);
-		expect(detail.remainingAmount).toBe(12000);
+		expect(detail.interestAmount).toBe(24000);
+		expect(detail.ivaAmount).toBe(3840);
+		expect(detail.remainingAmount).toBe(1200000);
 	});
 
 	it("counts every installment as paid when the plan was PAID_OFF", () => {

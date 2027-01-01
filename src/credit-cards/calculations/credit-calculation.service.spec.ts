@@ -1,3 +1,4 @@
+import { roundMoney } from "../../common/utils/money.util";
 import { Prisma } from "../../generated/prisma/client";
 import { CreditCalculationService } from "./credit-calculation.service";
 
@@ -251,8 +252,9 @@ describe("CreditCalculationService", () => {
 				})
 				.toFixed(2);
 
-		it("formula (a) wins: 1.5%×5000 + 52.20 = 127.20 > 1.25%×10000 = 125.00", () => {
-			expect(minPayment(5000, "52.2", 10000)).toBe("127.20");
+		// Amounts in integer cents
+		it("formula (a) wins: 1.5%×500000 + 5220 = 12720 > 1.25%×1000000 = 12500", () => {
+			expect(minPayment(500000, 5220, 1000000)).toBe("12720.00");
 		});
 
 		it("1.25% credit limit floor wins: 1.5%×1000 = 15.00 < 1.25%×20000 = 250.00", () => {
@@ -275,73 +277,96 @@ describe("CreditCalculationService", () => {
 			expect(minPayment(-500, 100, 20000)).toBe("0.00");
 		});
 
-		it("no intermediate rounding: 3333.33 × 1.5% = 49.99995 → 50.00", () => {
-			expect(minPayment("3333.33", 0, 1000)).toBe("50.00");
+		it("no intermediate rounding: 333333 × 1.5% = 4999.995 → 5000 cents", () => {
+			expect(minPayment(333333, 0, 100000)).toBe("5000.00");
+		});
+
+		it("rounds to whole cents: 1.5%×100001 + 0 = 1500.015 → 1500 cents", () => {
+			expect(minPayment(100001, 0, 0)).toBe("1500.00");
 		});
 	});
 
 	/**
-	 * Reference scenario (Banxico C13/C34 regulation research). Day convention: a
-	 * movement applies on its own day, before that day's balance is counted, so
-	 * day 1 = periodStart and "payment on day 10" changes the balance from day 10.
-	 * 30-day period, rate 0.60, previous PNGI not paid, revolving balance 10,000.
-	 * One MSI plan: monthly 1,000, remaining principal 6,000 (incl. current
-	 * mensualidad), so principal at cut = 14,000 and revolving principal = 8,000.
+	 * Reference scenario (Banxico C13/C34 regulation research), in integer cents. Day
+	 * convention: a movement applies on its own day, before that day's balance is
+	 * counted, so day 1 = periodStart and "payment on day 10" changes the balance from
+	 * day 10. 30-day period, rate 0.60, previous PNGI not paid, revolving balance
+	 * 1,000,000. One MSI plan: monthly 100,000, remaining principal 600,000 (incl.
+	 * current mensualidad), so principal at cut = 1,400,000 and revolving = 800,000.
 	 */
 	describe("reference statement scenario", () => {
-		it("ADB 7933.33 → interest 460.13 → min payment 580.13 → PNGI 9460.13", () => {
+		it("ADB 793333.33 → interest 46013 → min payment 58013 → PNGI 946013", () => {
 			const periodStart = new Date(2026, 0, 1);
 			const periodEnd = new Date(2026, 0, 30);
 			const adb = service.calculateAverageDailyBalance(
 				periodStart,
 				periodEnd,
 				[
-					{ date: new Date(2026, 0, 10), delta: new Decimal(-4000) }, // payment, day 10
-					{ date: new Date(2026, 0, 20), delta: new Decimal(2000) }, // purchase, day 20
+					{ date: new Date(2026, 0, 10), delta: new Decimal(-400000) }, // payment, day 10
+					{ date: new Date(2026, 0, 20), delta: new Decimal(200000) }, // purchase, day 20
 				],
-				new Decimal(10000),
+				new Decimal(1000000),
 				PROCESS_TZ,
 			);
-			// (9 × 10000 + 10 × 6000 + 11 × 8000) / 30 = 238000 / 30
-			expect(adb.toFixed(2)).toBe("7933.33");
+			// (9 × 1000000 + 10 × 600000 + 11 × 800000) / 30 = 23800000 / 30
+			expect(adb.toFixed(2)).toBe("793333.33");
 
 			const interest = service.calculateInterest({
 				averageDailyBalance: adb,
 				annualRate: new Decimal("0.60"),
 				periodDays: 30,
 			});
-			expect(interest.preIva.toFixed(2)).toBe("396.67");
-			expect(interest.iva.toFixed(2)).toBe("63.47");
-			// Total is rounded once (396.666… + 63.466… = 460.133…), not per component
-			const interestTotal = interest.total.toDecimalPlaces(2);
-			expect(interestTotal.toFixed(2)).toBe("460.13");
+			expect(interest.preIva.toFixed(2)).toBe("39666.67");
+			expect(interest.iva.toFixed(2)).toBe("6346.67");
+			// Total is rounded once (39666.66… + 6346.66… = 46013.33…), not per component
+			const interestTotal = roundMoney(interest.total);
+			expect(interestTotal.toNumber()).toBe(46013);
 
 			const plans = [
 				{
 					type: "MSI" as const,
-					remainingBalance: new Decimal(6000),
-					currentMensualidad: new Decimal(1000),
+					remainingBalance: new Decimal(600000),
+					currentMensualidad: new Decimal(100000),
 					status: "ACTIVE" as const,
 				},
 			];
-			const statementBalance = new Decimal(14000);
+			const statementBalance = new Decimal(1400000);
 			const revolving = service.calculateRevolvingPrincipal(statementBalance, plans);
-			expect(revolving.toFixed(2)).toBe("8000.00");
+			expect(revolving.toNumber()).toBe(800000);
 
-			// max(1.5% × 8000 + 460.13 = 580.13, 1.25% × 30000 = 375) → 580.13
+			// max(1.5% × 800000 + 46013 = 58013, 1.25% × 3000000 = 37500) → 58013
 			const minPayment = service.calculateMinimumPayment({
 				revolvingPrincipal: revolving,
 				periodInterest: interestTotal,
-				creditLimit: new Decimal(30000),
+				creditLimit: new Decimal(3000000),
 			});
-			expect(minPayment.toFixed(2)).toBe("580.13");
+			expect(minPayment.toNumber()).toBe(58013);
 
 			const pngi = service.calculatePngi({
 				totalSaldoDeudor: statementBalance,
 				periodInterest: interestTotal,
 				installmentPlans: plans,
 			});
-			expect(pngi.toFixed(2)).toBe("9460.13");
+			expect(pngi.toNumber()).toBe(946013);
+		});
+	});
+
+	describe("commissions in whole cents", () => {
+		it("cash advance fee: 123457 × 5% × 1.16 = 7160.506 → 7161", () => {
+			const fee = service.calculateCashAdvanceFee(new Decimal(123457), new Decimal("0.05"));
+			expect(fee.toNumber()).toBe(7161);
+		});
+
+		it("fixed commission plus IVA: 12345 × 1.16 = 14320.2 → 14320", () => {
+			expect(service.calculateCommissionWithIva(new Decimal(12345)).toNumber()).toBe(14320);
+		});
+
+		it("cash advance interest: 100000 × 7 days × 0.60 / 360 × 1.16 = 1353.33… → 1353", () => {
+			const result = service.calculateCashAdvanceInterest(
+				[{ amount: new Decimal(100000), days: 7 }],
+				new Decimal("0.60"),
+			);
+			expect(result.total.toNumber()).toBe(1353);
 		});
 	});
 
@@ -439,20 +464,22 @@ describe("CreditCalculationService", () => {
 	});
 
 	describe("calculateMsciMonthlyAmount", () => {
-		it("French annuity on annual/12: 12,000 at 24% annual over 6 months → 2,142.31", () => {
-			const result = service.calculateMsciMonthlyAmount(new Decimal(12000), new Decimal(0.24), 6);
-			expect(result.toFixed(2)).toBe("2142.31");
+		it("French annuity on annual/12: 1,200,000 cents at 24% over 6 months → 214231", () => {
+			// 1200000 × 0.02 / (1 − 1.02^−6) = 214230.97… → 214231 cents
+			const result = service.calculateMsciMonthlyAmount(new Decimal(1200000), new Decimal(0.24), 6);
+			expect(result.toNumber()).toBe(214231);
 		});
 
 		it("treats the rate as annual, not as the plan's total rate", () => {
-			// Old flat formula gave 560.00 (6000/12 + 6000·0.12/12)
-			const result = service.calculateMsciMonthlyAmount(new Decimal(6000), new Decimal(0.12), 12);
-			expect(result.toFixed(2)).toBe("533.09");
+			// Old flat formula gave 56000 (600000/12 + 600000·0.12/12); annuity is 53309.27…
+			const result = service.calculateMsciMonthlyAmount(new Decimal(600000), new Decimal(0.12), 12);
+			expect(result.toNumber()).toBe(53309);
 		});
 
 		it("splits the principal evenly when the rate is 0", () => {
-			const result = service.calculateMsciMonthlyAmount(new Decimal(1000), new Decimal(0), 3);
-			expect(result.toFixed(2)).toBe("333.33");
+			// 100000 / 3 = 33333.33… → 33333 cents
+			const result = service.calculateMsciMonthlyAmount(new Decimal(100000), new Decimal(0), 3);
+			expect(result.toNumber()).toBe(33333);
 		});
 	});
 });

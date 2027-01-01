@@ -1,3 +1,4 @@
+import { roundMoney } from "../../common/utils/money.util";
 import { Prisma } from "../../generated/prisma/client";
 
 type Decimal = Prisma.Decimal;
@@ -7,16 +8,15 @@ const Decimal = Prisma.Decimal;
 export const IVA_RATE = new Decimal("0.16");
 
 const MONTHS_PER_YEAR = 12;
-const MONEY_DECIMAL_PLACES = 2;
 
-/** 16% IVA on an amount, rounded to cents. */
+/** 16% IVA on an amount, rounded to whole cents. */
 export function ivaOn(amount: Decimal | number): Decimal {
-	return new Decimal(amount).mul(IVA_RATE).toDecimalPlaces(MONEY_DECIMAL_PLACES);
+	return roundMoney(new Decimal(amount).mul(IVA_RATE));
 }
 
 /**
  * Fixed MSCI payment of a French annuity: P·r / (1 − (1 + r)^−n), with the monthly
- * rate r = annualRate / 12, rounded to cents. A zero rate splits the principal evenly.
+ * rate r = annualRate / 12, rounded to whole cents. A zero rate splits the principal evenly.
  * IVA is not part of it: it is billed on top of each period's interest.
  */
 export function frenchMonthlyPayment(
@@ -27,10 +27,10 @@ export function frenchMonthlyPayment(
 	const amount = new Decimal(principal);
 	const r = new Decimal(annualRate).div(MONTHS_PER_YEAR);
 	if (r.lte(0)) {
-		return amount.div(totalMonths).toDecimalPlaces(MONEY_DECIMAL_PLACES);
+		return roundMoney(amount.div(totalMonths));
 	}
 	const discount = new Decimal(1).sub(r.add(1).pow(-totalMonths));
-	return amount.mul(r).div(discount).toDecimalPlaces(MONEY_DECIMAL_PLACES);
+	return roundMoney(amount.mul(r).div(discount));
 }
 
 /** A FRENCH MSCI plan: the purchase, its annual rate and the stored fixed payment. */
@@ -57,7 +57,8 @@ export interface FrenchInstallment {
 
 /**
  * Installment `number` (1-based) of a FRENCH plan. The balance walks from the
- * purchase amount: interest_k = round(balance·r, 2), IVA_k = round(16%·interest_k, 2),
+ * purchase amount: interest_k = round(balance·r) and
+ * IVA_k = round(16%·interest_k), in whole cents,
  * principal_k = monthlyAmount − interest_k, never below 0 nor above the balance. The
  * last installment amortizes whatever is left, so the plan closes exactly at 0.
  */
@@ -68,7 +69,7 @@ export function frenchInstallment(plan: FrenchPlanInput, number: number): French
 	let balance = new Decimal(plan.principal);
 	let installment: FrenchInstallment | null = null;
 	for (let k = 1; k <= last; k++) {
-		const interest = balance.mul(r).toDecimalPlaces(MONEY_DECIMAL_PLACES);
+		const interest = roundMoney(balance.mul(r));
 		const principal =
 			k === plan.totalMonths
 				? balance

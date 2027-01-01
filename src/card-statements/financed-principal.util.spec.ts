@@ -105,22 +105,25 @@ describe("remainingPrincipal", () => {
 		type: "MSCI" as const,
 		totalMonths: 6,
 		currentMonth: 2,
-		monthlyAmount: new Decimal("2142.31"),
+		// Cents: 1,200,000 at 24% over 6, French payment 214,231
+		monthlyAmount: new Decimal(214231),
 		interestRate: new Decimal("0.24"),
-		transaction: { amount: new Decimal(12000), date: new Date(2026, 7, 1) },
+		transaction: { amount: new Decimal(1200000), date: new Date(2026, 7, 1) },
 	};
 
 	it("FRENCH MSCI: the schedule balance after the billed installments", () => {
-		expect(remainingPrincipal({ ...msci, amortization: "FRENCH" }).toFixed(2)).toBe("8157.33");
+		expect(remainingPrincipal({ ...msci, amortization: "FRENCH" }).toFixed(2)).toBe("815733.00");
 	});
 
 	it("LEGACY_FLAT MSCI keeps the linear share", () => {
-		expect(remainingPrincipal({ ...msci, amortization: "LEGACY_FLAT" }).toFixed(2)).toBe("8000.00");
+		expect(remainingPrincipal({ ...msci, amortization: "LEGACY_FLAT" }).toFixed(2)).toBe(
+			"800000.00",
+		);
 	});
 
 	it("feeds the French balance into the financed principal of the period", () => {
 		const plan = { ...msci, amortization: "FRENCH" as const, status: "ACTIVE" as const };
 		const { opening } = financedPrincipalForPeriod([{ ...plan, updatedAt: START }], START, END);
-		expect(opening.toFixed(2)).toBe("8157.33");
+		expect(opening.toFixed(2)).toBe("815733.00");
 	});
 });

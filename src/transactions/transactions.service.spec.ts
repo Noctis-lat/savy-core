@@ -2453,15 +2453,15 @@ describe("TransactionsService — refunds of installment purchases", () => {
 				planOnRead({
 					type: "MSCI",
 					totalMonths: 6,
-					monthlyAmount: new Decimal("2142.31"),
+					monthlyAmount: new Decimal(214231),
 					interestRate: new Decimal("0.24"),
 				});
 
-				await service.update("tx-purchase", "p1", { amount: 6000 });
+				await service.update("tx-purchase", "p1", { amount: 600000 });
 
 				const { data } = tx.installmentPlan.update.mock.calls[0][0];
-				// 6,000 at 24% annual over 6, French (12,000 → 2,142.31)
-				expect(data.monthlyAmount.toFixed(2)).toBe("1071.15");
+				// 600,000 cents at 24% annual over 6, French: 107,115.49 → 107,115 whole cents
+				expect(data.monthlyAmount.toNumber()).toBe(107115);
 				expect(data.interestRate.toFixed(4)).toBe("0.2400");
 				expect(data.amortization).toBe("FRENCH");
 			});
@@ -2621,6 +2621,7 @@ describe("CreateTransactionDto — msiRate bounds apply only to MSCI", () => {
 
 // ─── Cash advances (disposición de efectivo) ────────────────────────────
 
+// Amounts in integer cents
 describe("TransactionsService — cash advance fee and over-limit", () => {
 	interface Row {
 		id: string;
@@ -2654,10 +2655,10 @@ describe("TransactionsService — cash advance fee and over-limit", () => {
 		balances = {
 			"acc-credit": new Decimal(0),
 			"acc-debit": new Decimal(0),
-			"acc-loan": new Decimal(5000),
+			"acc-loan": new Decimal(500000),
 		};
 		card = {
-			creditLimit: new Decimal(10000),
+			creditLimit: new Decimal(1000000),
 			overLimitTolerance: new Decimal(0),
 			cashAdvanceFeeRate: new Decimal("0.065"),
 		};
@@ -2756,7 +2757,7 @@ describe("TransactionsService — cash advance fee and over-limit", () => {
 	const fees = () => rows.filter((r) => r.parentTransactionId !== null);
 
 	it("posts a CASH_ADVANCE fee of amount × rate + IVA linked to the advance", async () => {
-		const created = await advance(1000);
+		const created = await advance(100000);
 
 		expect(fees()).toHaveLength(1);
 		const [fee] = fees();
@@ -2768,43 +2769,43 @@ describe("TransactionsService — cash advance fee and over-limit", () => {
 			date: created.date,
 			description: "Cash advance fee (6.5% + IVA)",
 		});
-		expect(fee.amount.toFixed(2)).toBe("75.40");
-		expect(balances["acc-credit"].toFixed(2)).toBe("1075.40");
-		expect(balances["acc-debit"].toFixed(2)).toBe("1000.00");
+		expect(fee.amount.toNumber()).toBe(7540);
+		expect(balances["acc-credit"].toNumber()).toBe(107540);
+		expect(balances["acc-debit"].toNumber()).toBe(100000);
 	});
 
 	it("posts no fee when the card's fee rate is 0", async () => {
 		card.cashAdvanceFeeRate = new Decimal(0);
 
-		await advance(1000);
+		await advance(100000);
 
 		expect(fees()).toHaveLength(0);
-		expect(balances["acc-credit"].toFixed(2)).toBe("1000.00");
+		expect(balances["acc-credit"].toNumber()).toBe(100000);
 	});
 
 	it("recalculates the fee when the advance amount changes", async () => {
-		const created = await advance(1000);
+		const created = await advance(100000);
 
-		await service.update(created.id, "p1", { amount: 2000 });
+		await service.update(created.id, "p1", { amount: 200000 });
 
 		expect(fees()).toHaveLength(1);
-		expect(fees()[0].amount.toFixed(2)).toBe("150.80");
-		expect(balances["acc-credit"].toFixed(2)).toBe("2150.80");
-		expect(balances["acc-debit"].toFixed(2)).toBe("2000.00");
+		expect(fees()[0].amount.toNumber()).toBe(15080);
+		expect(balances["acc-credit"].toNumber()).toBe(215080);
+		expect(balances["acc-debit"].toNumber()).toBe(200000);
 	});
 
 	it("removes the fee and restores both balances when the advance is deleted", async () => {
-		const created = await advance(1000);
+		const created = await advance(100000);
 
 		await service.remove(created.id, "p1");
 
 		expect(rows).toHaveLength(0);
-		expect(balances["acc-credit"].toFixed(2)).toBe("0.00");
-		expect(balances["acc-debit"].toFixed(2)).toBe("0.00");
+		expect(balances["acc-credit"].toNumber()).toBe(0);
+		expect(balances["acc-debit"].toNumber()).toBe(0);
 	});
 
 	it("keeps fee rows read-only", async () => {
-		await advance(1000);
+		await advance(100000);
 		const [fee] = fees();
 
 		await expect(service.update(fee.id, "p1", { amount: 1 })).rejects.toThrow(BadRequestException);
@@ -2813,76 +2814,76 @@ describe("TransactionsService — cash advance fee and over-limit", () => {
 	});
 
 	it("rejects a TRANSFER or a PAYMENT out of the card over the limit on create", async () => {
-		balances["acc-credit"] = new Decimal(9500);
+		balances["acc-credit"] = new Decimal(950000);
 
-		await expect(advance(600)).rejects.toThrow(BadRequestException);
-		await expect(advance(600, "PAYMENT", "acc-loan")).rejects.toThrow(BadRequestException);
+		await expect(advance(60000)).rejects.toThrow(BadRequestException);
+		await expect(advance(60000, "PAYMENT", "acc-loan")).rejects.toThrow(BadRequestException);
 		expect(rows).toHaveLength(0);
 	});
 
 	it("charges the fee on a PAYMENT drawn from the card", async () => {
-		await advance(1000, "PAYMENT", "acc-loan");
+		await advance(100000, "PAYMENT", "acc-loan");
 
-		expect(fees()[0].amount.toFixed(2)).toBe("75.40");
-		expect(balances["acc-loan"].toFixed(2)).toBe("4000.00");
+		expect(fees()[0].amount.toNumber()).toBe(7540);
+		expect(balances["acc-loan"].toNumber()).toBe(400000);
 	});
 
 	it("does not over-limit check the fee itself", async () => {
-		// 10000 reaches the limit exactly; the 754 fee goes over it
-		await advance(10000);
+		// 1,000,000 reaches the limit exactly; the 75,400 fee goes over it
+		await advance(1000000);
 
-		expect(balances["acc-credit"].toFixed(2)).toBe("10754.00");
+		expect(balances["acc-credit"].toNumber()).toBe(1075400);
 	});
 
 	it("charges the fee only on the part beyond a saldo a favor", async () => {
-		balances["acc-credit"] = new Decimal(-400);
+		balances["acc-credit"] = new Decimal(-40000);
 
-		await advance(1000);
+		await advance(100000);
 
-		// 600 × 6.5% × 1.16
-		expect(fees()[0].amount.toFixed(2)).toBe("45.24");
-		expect(balances["acc-credit"].toFixed(2)).toBe("645.24");
+		// 60,000 × 6.5% × 1.16
+		expect(fees()[0].amount.toNumber()).toBe(4524);
+		expect(balances["acc-credit"].toNumber()).toBe(64524);
 	});
 
 	it("lets a card over its limit edit the description of a purchase and an advance", async () => {
-		const created = await advance(1000);
+		const created = await advance(100000);
 		const purchase = await service.create("p1", {
 			accountId: "acc-credit",
 			type: "EXPENSE",
-			amount: 500,
+			amount: 50000,
 		} as unknown as CreateTransactionDto);
-		card.creditLimit = new Decimal(100);
+		card.creditLimit = new Decimal(10000);
 
 		await service.update(created.id, "p1", { description: "ATM" });
 		await service.update(purchase.id, "p1", { description: "Groceries" });
 
-		expect(balances["acc-credit"].toFixed(2)).toBe("1575.40");
-		await expect(service.update(purchase.id, "p1", { amount: 501 })).rejects.toThrow(
+		expect(balances["acc-credit"].toNumber()).toBe(157540);
+		await expect(service.update(purchase.id, "p1", { amount: 50001 })).rejects.toThrow(
 			BadRequestException,
 		);
 	});
 
 	it("keeps the existing fee row when only non-monetary fields change", async () => {
-		const created = await advance(1000);
+		const created = await advance(100000);
 		const [fee] = fees();
 		card.cashAdvanceFeeRate = new Decimal(0);
 
 		await service.update(created.id, "p1", { note: "rate changed later" });
 
 		expect(fees()).toEqual([fee]);
-		expect(fee.amount.toFixed(2)).toBe("75.40");
-		expect(balances["acc-credit"].toFixed(2)).toBe("1075.40");
+		expect(fee.amount.toNumber()).toBe(7540);
+		expect(balances["acc-credit"].toNumber()).toBe(107540);
 	});
 
 	it("checks the limit on update against the balance with the old effect reversed", async () => {
 		card.cashAdvanceFeeRate = new Decimal(0);
-		const created = await advance(9000);
+		const created = await advance(900000);
 
-		// 9000 reversed: 0 + 10000 fits; without the reversal it would be 19000
-		await service.update(created.id, "p1", { amount: 10000 });
-		expect(balances["acc-credit"].toFixed(2)).toBe("10000.00");
+		// 900,000 reversed: 0 + 1,000,000 fits; without the reversal it would be 1,900,000
+		await service.update(created.id, "p1", { amount: 1000000 });
+		expect(balances["acc-credit"].toNumber()).toBe(1000000);
 
-		await expect(service.update(created.id, "p1", { amount: 10001 })).rejects.toThrow(
+		await expect(service.update(created.id, "p1", { amount: 1000001 })).rejects.toThrow(
 			BadRequestException,
 		);
 	});

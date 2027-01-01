@@ -2,6 +2,7 @@ import { BadRequestException } from "@nestjs/common";
 import { isOpeningBalanceRow } from "../accounts/opening-balance.util";
 import { netCardDebtDelta } from "../card-statements/card-debt-delta.util";
 import { remainingPrincipal } from "../card-statements/financed-principal.util";
+import { roundMoney } from "../common/utils/money.util";
 import type { LocalDate } from "../common/utils/timezone.util";
 import {
 	addLocalDays,
@@ -143,10 +144,8 @@ export async function importOpeningStatement(
 
 	const plans = preparePlans(input.installmentPlans ?? [], cut, timeZone, calculation);
 	// Pending principal (not billed yet) is part of the bank's saldo deudor total
-	// Rounded to cents like the bank's figures, so uneven splits (1000 / 3) are not rejected
-	const financed = plans
-		.reduce((sum, p) => sum.add(p.remaining), new Decimal(0))
-		.toDecimalPlaces(2);
+	// Rounded to whole cents like the bank's figures, so uneven splits (100000 / 3) are not rejected
+	const financed = roundMoney(plans.reduce((sum, p) => sum.add(p.remaining), new Decimal(0)));
 	if (financed.gt(balance)) {
 		throw new BadRequestException(
 			"The pending principal of lastStatement.installmentPlans cannot exceed lastStatement.statementBalance",
@@ -238,7 +237,7 @@ export async function importOpeningStatement(
 
 	// Linked rows net to statementBalance: the debt outside the plans, each plan's full
 	// purchase, and a credit for the principal billed (and settled) before the cut
-	const carried = balance.sub(financed).toDecimalPlaces(2);
+	const carried = roundMoney(balance.sub(financed));
 	const linked = (
 		type: "EXPENSE" | "INCOME",
 		amount: Prisma.Decimal,
@@ -319,15 +318,15 @@ function paysOffBeforeLastInstallment(
 
 /**
  * MSI bills the stored mensualidad every month, so monthly × totalMonths must match the
- * purchase amount. Tolerates one cent of rounding per installment; anything beyond that
- * would over- or under-bill the purchase.
+ * purchase amount. Amounts are integer cents, so it tolerates one cent of rounding per
+ * installment; anything beyond that would over- or under-bill the purchase.
  */
 function msiMonthlyMismatch(
 	totalMonths: number,
 	amount: Prisma.Decimal,
 	monthly: Prisma.Decimal,
 ): boolean {
-	return monthly.mul(totalMonths).sub(amount).abs().gt(new Decimal("0.01").mul(totalMonths));
+	return monthly.mul(totalMonths).sub(amount).abs().gt(totalMonths);
 }
 
 /** Validates the imported plans and resolves their defaults (same math as purchases). */
@@ -361,18 +360,18 @@ function preparePlans(
 		const amount = new Decimal(plan.originalAmount);
 		const date = zonedInstant(day, timeZone, 12);
 		const rate = plan.type === "MSCI" ? new Decimal(plan.interestRate ?? 0) : null;
-		const monthly = (
+		const monthly = roundMoney(
 			plan.monthlyAmount !== undefined
 				? new Decimal(plan.monthlyAmount)
 				: rate
 					? calculation.calculateMsciMonthlyAmount(amount, rate, plan.totalMonths)
-					: amount.div(plan.totalMonths)
-		).toDecimalPlaces(2);
+					: amount.div(plan.totalMonths),
+		);
 		const interestRate = rate?.toDecimalPlaces(4) ?? null;
 		if (plan.type === "MSI" && msiMonthlyMismatch(plan.totalMonths, amount, monthly)) {
 			throw new BadRequestException(
 				`lastStatement.${field}.monthlyAmount × totalMonths must match originalAmount ` +
-					"(up to 0.01 of rounding per installment)",
+					"(up to 1 cent of rounding per installment)",
 			);
 		}
 		if (plan.type === "MSCI" && paysOffBeforeLastInstallment(plan, amount, monthly, interestRate)) {
