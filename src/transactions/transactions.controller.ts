@@ -14,6 +14,7 @@ import {
 	ApiMessageResponse,
 	ApiSuccessResponse,
 } from "../common/decorators/api-response.decorator";
+import { parseRangeEnd, parseRangeStart } from "../common/utils/date-range.util";
 import type { Profile } from "../generated/prisma/client";
 import {
 	CreateTransactionDto,
@@ -127,8 +128,8 @@ export class TransactionsController {
 			categoryId: query.categoryId,
 			bankId: query.bankId,
 			search: query.search,
-			from: query.from ? new Date(query.from) : undefined,
-			to: query.to ? new Date(query.to) : undefined,
+			from: parseRangeStart(query.from),
+			to: parseRangeEnd(query.to),
 			page: query.page,
 			limit: query.limit,
 			sortBy: query.sortBy,

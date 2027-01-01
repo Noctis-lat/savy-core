@@ -46,13 +46,17 @@ export class QueryAccountTransactionsDto {
 
 	@ApiPropertyOptional({
 		example: "2026-07-01T00:00:00.000Z",
-		description: "Start date (ISO 8601)",
+		description:
+			"Start date (ISO 8601). A date-only YYYY-MM-DD starts at 00:00:00.000Z of that day",
 	})
 	@IsOptional()
 	@IsDateString()
 	from?: string;
 
-	@ApiPropertyOptional({ example: "2026-07-31T23:59:59.999Z", description: "End date (ISO 8601)" })
+	@ApiPropertyOptional({
+		example: "2026-07-31T23:59:59.999Z",
+		description: "End date (ISO 8601). A date-only YYYY-MM-DD includes that whole calendar day",
+	})
 	@IsOptional()
 	@IsDateString()
 	to?: string;
