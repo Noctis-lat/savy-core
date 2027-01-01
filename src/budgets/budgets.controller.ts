@@ -59,6 +59,7 @@ export class BudgetsController {
 			page: query.page,
 			perPage: query.perPage,
 			search: query.search,
+			timeZone: profile.timezone,
 		});
 	}
 
@@ -79,7 +80,7 @@ export class BudgetsController {
 	@ApiErrorResponse(404, "Budget not found")
 	@ApiErrorResponse(500, "Internal server error")
 	async getProgress(@Param("id") id: string, @CurrentUser() profile: Profile) {
-		return this.budgetsService.getProgress(id, profile.id);
+		return this.budgetsService.getProgress(id, profile.id, profile.timezone);
 	}
 
 	@Get(":id/history")
@@ -89,7 +90,7 @@ export class BudgetsController {
 	@ApiErrorResponse(404, "Budget not found")
 	@ApiErrorResponse(500, "Internal server error")
 	async getHistory(@Param("id") id: string, @CurrentUser() profile: Profile) {
-		return this.budgetsService.getHistory(id, profile.id);
+		return this.budgetsService.getHistory(id, profile.id, profile.timezone);
 	}
 
 	@Get(":id/transactions")
@@ -136,6 +137,7 @@ export class BudgetsController {
 			limit: query.limit,
 			sortBy: query.sortBy,
 			order: query.order,
+			timeZone: profile.timezone,
 		});
 	}
 

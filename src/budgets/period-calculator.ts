@@ -1,3 +1,4 @@
+import { toUtcDayEnd, toUtcDayStart, utcCalendarDay } from "../common/utils/timezone.util";
 import type { BudgetKind, BudgetPeriod } from "../generated/prisma/client";
 
 export interface PeriodRange {
@@ -20,19 +21,27 @@ const MS_PER_BIWEEK = 14 * MS_PER_DAY;
  * The period END is the period START of the NEXT period minus 1 millisecond.
  *
  * If startDate is in the future, the first period (start = startDate) is returned.
+ *
+ * Calendar-day rule: `startDate`, `endDate` and `now` are read as calendar days (their
+ * UTC year/month/day), so every period starts at 00:00:00.000Z of a day and ends at
+ * 23:59:59.999Z of a day. `now` must be the profile's local today (see
+ * `toUtcDayStart(localToday(timeZone))`), not a raw instant.
  */
 export function computePeriodRange(
 	kind: BudgetKind,
 	period: BudgetPeriod | null,
-	startDate: Date,
+	rawStartDate: Date,
 	endDate: Date | null,
-	now: Date,
+	rawNow: Date,
 ): PeriodRange {
+	const startDate = dayStart(rawStartDate);
+	const now = dayStart(rawNow);
+
 	if (kind === "ONE_TIME") {
 		if (!endDate) {
 			throw new Error("ONE_TIME budget requires endDate");
 		}
-		return { start: new Date(startDate), end: new Date(endDate) };
+		return { start: startDate, end: toUtcDayEnd(utcCalendarDay(endDate)) };
 	}
 
 	if (period === null) {
@@ -68,10 +77,11 @@ export function computePeriodRange(
 export function computePreviousPeriodRange(
 	kind: BudgetKind,
 	period: BudgetPeriod | null,
-	startDate: Date,
+	rawStartDate: Date,
 	endDate: Date | null,
 	now: Date,
 ): PeriodRange | null {
+	const startDate = dayStart(rawStartDate);
 	const current = computePeriodRange(kind, period, startDate, endDate, now);
 
 	if (current.start.getTime() <= startDate.getTime()) {
@@ -109,6 +119,11 @@ export function computePreviousPeriodRange(
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────
+
+/** 00:00:00.000Z of the calendar day a stored value names. */
+function dayStart(value: Date): Date {
+	return toUtcDayStart(utcCalendarDay(value));
+}
 
 function firstPeriod(startDate: Date, period: BudgetPeriod): PeriodRange {
 	switch (period) {

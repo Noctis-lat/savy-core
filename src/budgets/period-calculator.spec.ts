@@ -17,7 +17,7 @@ function utc(
 // ─── ONE_TIME ──────────────────────────────────────────────────────────
 
 describe("computePeriodRange — ONE_TIME", () => {
-	it("returns the full date range from startDate to endDate", () => {
+	it("returns the full calendar days from startDate to endDate", () => {
 		const result = computePeriodRange(
 			"ONE_TIME",
 			null,
@@ -26,7 +26,7 @@ describe("computePeriodRange — ONE_TIME", () => {
 			utc(2026, 6, 15),
 		);
 		expect(result.start).toEqual(utc(2026, 1, 1));
-		expect(result.end).toEqual(utc(2026, 12, 31));
+		expect(result.end).toEqual(utc(2026, 12, 31, 23, 59, 59, 999));
 	});
 
 	it("throws if endDate is null for ONE_TIME", () => {
@@ -44,7 +44,58 @@ describe("computePeriodRange — ONE_TIME", () => {
 			utc(2026, 1, 1),
 		);
 		expect(result.start).toEqual(utc(2026, 6, 1));
-		expect(result.end).toEqual(utc(2026, 12, 31));
+		expect(result.end).toEqual(utc(2026, 12, 31, 23, 59, 59, 999));
+	});
+
+	it("includes a row stored on the endDate calendar day", () => {
+		const result = computePeriodRange(
+			"ONE_TIME",
+			null,
+			utc(2026, 12, 1),
+			utc(2026, 12, 30),
+			utc(2026, 12, 15),
+		);
+		const row = utc(2026, 12, 30);
+		expect(row.getTime()).toBeGreaterThanOrEqual(result.start.getTime());
+		expect(row.getTime()).toBeLessThanOrEqual(result.end.getTime());
+	});
+
+	it("reads non-midnight stored dates as their calendar days", () => {
+		const result = computePeriodRange(
+			"ONE_TIME",
+			null,
+			utc(2026, 12, 1, 6),
+			utc(2026, 12, 30, 6),
+			utc(2026, 12, 15),
+		);
+		expect(result.start).toEqual(utc(2026, 12, 1));
+		expect(result.end).toEqual(utc(2026, 12, 30, 23, 59, 59, 999));
+	});
+});
+
+describe("computePeriodRange — calendar-day alignment", () => {
+	it("monthly budget starting Jan 1 spans Jan 1 to the end of Jan 31", () => {
+		const result = computePeriodRange(
+			"RECURRING",
+			"MONTHLY",
+			utc(2026, 1, 1),
+			null,
+			utc(2026, 1, 31),
+		);
+		expect(result.start).toEqual(utc(2026, 1, 1));
+		expect(result.end).toEqual(utc(2026, 1, 31, 23, 59, 59, 999));
+	});
+
+	it("aligns a stored startDate with a time of day to its calendar day", () => {
+		const result = computePeriodRange(
+			"RECURRING",
+			"MONTHLY",
+			utc(2026, 1, 1, 6),
+			null,
+			utc(2026, 3, 10),
+		);
+		expect(result.start).toEqual(utc(2026, 3, 1));
+		expect(result.end).toEqual(utc(2026, 3, 31, 23, 59, 59, 999));
 	});
 });
 

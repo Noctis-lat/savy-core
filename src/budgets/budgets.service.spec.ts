@@ -22,6 +22,8 @@ interface MockPrisma {
 	$transaction: jest.Mock;
 }
 
+const MX = "America/Mexico_City";
+
 describe("BudgetsService", () => {
 	let service: BudgetsService;
 	let prisma: MockPrisma;
@@ -514,7 +516,7 @@ describe("BudgetsService", () => {
 				.mockResolvedValueOnce({ _sum: { amount: decimal("3200") } })
 				.mockResolvedValueOnce({ _sum: { amount: null } });
 
-			const result = await service.getProgress("b1", "p1");
+			const result = await service.getProgress("b1", "p1", MX);
 
 			expect(result.id).toBe("b1");
 			expect(result.name).toBe("Test Budget");
@@ -544,7 +546,7 @@ describe("BudgetsService", () => {
 				.mockResolvedValueOnce({ _sum: { amount: decimal("0.10") } })
 				.mockResolvedValueOnce({ _sum: { amount: decimal("0.20") } });
 
-			const result = await service.getProgress("b1", "p1");
+			const result = await service.getProgress("b1", "p1", MX);
 
 			expect(result.items[0].spentAmount).toBe(0.3);
 			expect(result.items[0].remaining).toBe(0);
@@ -566,7 +568,7 @@ describe("BudgetsService", () => {
 			);
 			prisma.transaction.aggregate.mockResolvedValueOnce({ _sum: { amount: decimal("8000") } });
 
-			const result = await service.getProgress("b1", "p1");
+			const result = await service.getProgress("b1", "p1", MX);
 
 			expect(prisma.transaction.aggregate).toHaveBeenCalledTimes(1);
 			const call = prisma.transaction.aggregate.mock.calls[0][0];
@@ -583,7 +585,7 @@ describe("BudgetsService", () => {
 				.mockResolvedValueOnce({ _sum: { amount: decimal("1000") } })
 				.mockResolvedValueOnce({ _sum: { amount: null } });
 
-			const result = await service.getProgress("b1", "p1");
+			const result = await service.getProgress("b1", "p1", MX);
 
 			const expenseCall = prisma.transaction.aggregate.mock.calls[0][0];
 			expect(expenseCall.where.type).toBe("EXPENSE");
@@ -601,7 +603,7 @@ describe("BudgetsService", () => {
 				.mockResolvedValueOnce({ _sum: { amount: decimal("1000") } })
 				.mockResolvedValueOnce({ _sum: { amount: decimal("500") } });
 
-			const result = await service.getProgress("b1", "p1");
+			const result = await service.getProgress("b1", "p1", MX);
 
 			const installmentCall = prisma.transaction.aggregate.mock.calls[1][0];
 			expect(installmentCall.where.type).toBe("INSTALLMENT");
@@ -625,7 +627,7 @@ describe("BudgetsService", () => {
 				.mockResolvedValueOnce({ _sum: { amount: decimal("2000") } })
 				.mockResolvedValueOnce({ _sum: { amount: null } });
 
-			const result = await service.getProgress("b1", "p1");
+			const result = await service.getProgress("b1", "p1", MX);
 
 			expect(result.periodStart).toEqual(new Date("2026-01-01T00:00:00.000Z"));
 			expect(result.periodEnd).toEqual(new Date("2026-12-31T23:59:59.999Z"));
@@ -633,16 +635,83 @@ describe("BudgetsService", () => {
 			expect(prisma.budgetPeriodSnapshot.create).not.toHaveBeenCalled();
 		});
 
-		it("returns the last period (clamped to endDate) when a RECURRING budget has ended", async () => {
+		it("returns the last period (clamped to the endDate day) when a RECURRING budget has ended", async () => {
 			const endDate = new Date("2025-03-10T00:00:00.000Z");
 			prisma.budget.findFirst.mockResolvedValue(
 				mockBudget({ startDate: new Date("2025-01-01T00:00:00.000Z"), endDate }),
 			);
 
-			const result = await service.getProgress("b1", "p1");
+			const result = await service.getProgress("b1", "p1", MX);
 
 			expect(result.periodStart.getTime()).toBeLessThanOrEqual(endDate.getTime());
-			expect(result.periodEnd).toEqual(endDate);
+			expect(result.periodEnd).toEqual(new Date("2025-03-10T23:59:59.999Z"));
+		});
+	});
+
+	// ─── Profile timezone ──────────────────────────────────────────────
+
+	describe("periods in the profile timezone", () => {
+		beforeEach(() => {
+			prisma.transaction.aggregate.mockResolvedValue({ _sum: { amount: null } });
+		});
+
+		it("keeps the period of the local day at 20:00 in Mexico City on its last day", async () => {
+			prisma.budgetPeriodSnapshot.findUnique.mockResolvedValue({ id: "existing" });
+			prisma.budget.findFirst.mockResolvedValue(mockBudget());
+			// Jan 31 20:00 in Mexico City is already Feb 1 in UTC.
+			const now = new Date("2026-02-01T02:00:00.000Z");
+
+			const result = await service.getProgress("b1", "p1", MX, now);
+
+			expect(result.periodStart).toEqual(new Date("2026-01-01T00:00:00.000Z"));
+			expect(result.periodEnd).toEqual(new Date("2026-01-31T23:59:59.999Z"));
+			const call = prisma.transaction.aggregate.mock.calls[0][0];
+			expect(call.where.date).toEqual({
+				gte: new Date("2026-01-01T00:00:00.000Z"),
+				lte: new Date("2026-01-31T23:59:59.999Z"),
+			});
+		});
+
+		it("snapshots only the period that ended before the local today", async () => {
+			prisma.budgetPeriodSnapshot.findUnique.mockResolvedValue(null);
+			prisma.budget.findFirst.mockResolvedValue(
+				mockBudget({ startDate: new Date("2025-12-01T00:00:00.000Z") }),
+			);
+
+			// Still Jan 31 locally: December is the ended period, January is not.
+			await service.getProgress("b1", "p1", MX, new Date("2026-02-01T02:00:00.000Z"));
+			// Feb 1 01:00 locally: January has ended.
+			await service.getProgress("b1", "p1", MX, new Date("2026-02-01T07:00:00.000Z"));
+
+			const periods = prisma.budgetPeriodSnapshot.create.mock.calls.map(([{ data }]) => [
+				data.periodStart,
+				data.periodEnd,
+			]);
+			expect(periods).toEqual([
+				[new Date("2025-12-01T00:00:00.000Z"), new Date("2025-12-31T23:59:59.999Z")],
+				[new Date("2026-01-01T00:00:00.000Z"), new Date("2026-01-31T23:59:59.999Z")],
+			]);
+		});
+
+		it("includes a row stored on the last day of a ONE_TIME budget", async () => {
+			prisma.budgetPeriodSnapshot.findUnique.mockResolvedValue({ id: "existing" });
+			prisma.budget.findFirst.mockResolvedValue(
+				mockBudget({
+					kind: "ONE_TIME" as const,
+					period: null,
+					startDate: new Date("2026-12-01T00:00:00.000Z"),
+					endDate: new Date("2026-12-30T00:00:00.000Z"),
+				}),
+			);
+
+			const result = await service.getProgress(
+				"b1",
+				"p1",
+				MX,
+				new Date("2026-12-30T20:00:00.000Z"),
+			);
+
+			expect(result.periodEnd).toEqual(new Date("2026-12-30T23:59:59.999Z"));
 		});
 	});
 
@@ -658,7 +727,7 @@ describe("BudgetsService", () => {
 				.mockResolvedValueOnce({ _sum: { amount: decimal("250.50") } });
 
 			const now = new Date();
-			await service.getProgress("b1", "p1");
+			await service.getProgress("b1", "p1", MX);
 
 			expect(prisma.budgetPeriodSnapshot.create).toHaveBeenCalledTimes(1);
 			const { data } = prisma.budgetPeriodSnapshot.create.mock.calls[0][0];
@@ -679,7 +748,7 @@ describe("BudgetsService", () => {
 			prisma.budget.findFirst.mockResolvedValue(mockBudget());
 			prisma.budgetPeriodSnapshot.findUnique.mockResolvedValue({ id: "existing" });
 
-			await service.getProgress("b1", "p1");
+			await service.getProgress("b1", "p1", MX);
 
 			expect(prisma.budgetPeriodSnapshot.create).not.toHaveBeenCalled();
 		});
@@ -689,7 +758,7 @@ describe("BudgetsService", () => {
 				mockBudget({ startDate: new Date(Date.now() - 24 * 60 * 60 * 1000) }),
 			);
 
-			await service.getProgress("b1", "p1");
+			await service.getProgress("b1", "p1", MX);
 
 			expect(prisma.budgetPeriodSnapshot.findUnique).not.toHaveBeenCalled();
 			expect(prisma.budgetPeriodSnapshot.create).not.toHaveBeenCalled();
@@ -701,14 +770,14 @@ describe("BudgetsService", () => {
 				Object.assign(new Error("Unique constraint failed"), { code: "P2002" }),
 			);
 
-			await expect(service.getProgress("b1", "p1")).resolves.toBeDefined();
+			await expect(service.getProgress("b1", "p1", MX)).resolves.toBeDefined();
 		});
 
 		it("rethrows other snapshot errors", async () => {
 			prisma.budget.findFirst.mockResolvedValue(mockBudget());
 			prisma.budgetPeriodSnapshot.create.mockRejectedValue(new Error("boom"));
 
-			await expect(service.getProgress("b1", "p1")).rejects.toThrow("boom");
+			await expect(service.getProgress("b1", "p1", MX)).rejects.toThrow("boom");
 		});
 	});
 
@@ -721,7 +790,7 @@ describe("BudgetsService", () => {
 
 		it("returns empty array when no active budgets", async () => {
 			prisma.budget.findMany.mockResolvedValue([]);
-			const result = await service.getProgressForAll("p1");
+			const result = await service.getProgressForAll("p1", MX);
 			expect(result).toEqual([]);
 			expect(prisma.budget.findMany.mock.calls[0][0].where).toEqual({
 				profileId: "p1",
@@ -747,7 +816,7 @@ describe("BudgetsService", () => {
 				.mockResolvedValueOnce({ _sum: { amount: decimal("1500") } })
 				.mockResolvedValueOnce({ _sum: { amount: null } });
 
-			const result = await service.getProgressForAll("p1");
+			const result = await service.getProgressForAll("p1", MX);
 
 			expect(result).toHaveLength(1);
 			expect(result[0].id).toBe("b1");
@@ -1023,7 +1092,7 @@ describe("BudgetsService", () => {
 			prisma.budgetPeriodSnapshot.findUnique.mockResolvedValue({ id: "existing" });
 
 			await service.findTransactions("b1", "p1", {});
-			const progress = await service.getProgress("b1", "p1");
+			const progress = await service.getProgress("b1", "p1", MX);
 
 			const where = prisma.transaction.findMany.mock.calls[0][0].where;
 			expect(where.date).toEqual({ gte: progress.periodStart, lte: progress.periodEnd });
@@ -1141,7 +1210,7 @@ describe("BudgetsService", () => {
 	describe("getHistory", () => {
 		it("throws NotFoundException for a budget not owned by the user", async () => {
 			prisma.budget.findFirst.mockResolvedValue(null);
-			await expect(service.getHistory("b1", "p1")).rejects.toThrow(NotFoundException);
+			await expect(service.getHistory("b1", "p1", MX)).rejects.toThrow(NotFoundException);
 		});
 
 		it("returns snapshots ordered by periodStart desc", async () => {
@@ -1184,7 +1253,7 @@ describe("BudgetsService", () => {
 				},
 			]);
 
-			const result = await service.getHistory("b1", "p1");
+			const result = await service.getHistory("b1", "p1", MX);
 
 			const call = prisma.budgetPeriodSnapshot.findMany.mock.calls[0][0];
 			expect(call.where).toEqual({ budgetId: "b1" });
