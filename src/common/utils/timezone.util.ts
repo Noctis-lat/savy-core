@@ -90,10 +90,39 @@ export function endOfLocalDay(date: LocalDate, timeZone: string): Date {
 	return zonedInstant(date, timeZone, 23, 59, 59, 999);
 }
 
+/**
+ * Calendar-day storage rule: a calendar day `D` (e.g. `Transaction.date`) is stored as
+ * `D 00:00:00.000Z`, whatever the profile timezone. Ranges over such values go from
+ * `toUtcDayStart(first)` to `toUtcDayEnd(last)`; local instants never filter them.
+ */
+
+/** `date` at 00:00:00.000Z: how a calendar day is stored. */
+export function toUtcDayStart(date: LocalDate): Date {
+	return new Date(Date.UTC(date.year, date.month - 1, date.day));
+}
+
+/** Last instant of the stored calendar day `date` (23:59:59.999Z). */
+export function toUtcDayEnd(date: LocalDate): Date {
+	return new Date(Date.UTC(date.year, date.month - 1, date.day, 23, 59, 59, 999));
+}
+
+/** Today's calendar date in `timeZone`. */
+export function localToday(timeZone: string, now: Date = new Date()): LocalDate {
+	return toLocalDate(now, timeZone);
+}
+
+/** Calendar day named by a stored value (its UTC year/month/day). */
+export function utcCalendarDay(instant: Date): LocalDate {
+	return {
+		year: instant.getUTCFullYear(),
+		month: instant.getUTCMonth() + 1,
+		day: instant.getUTCDate(),
+	};
+}
+
 /** Calendar date `days` after `date` (negative moves back). */
 export function addLocalDays(date: LocalDate, days: number): LocalDate {
-	const d = new Date(Date.UTC(date.year, date.month - 1, date.day) + days * DAY_MS);
-	return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
+	return utcCalendarDay(new Date(toUtcDayStart(date).getTime() + days * DAY_MS));
 }
 
 /** `day` of the given month clamped to the month length. `month` may overflow (13 = next January). */
@@ -111,7 +140,7 @@ export function localDateInMonth(year: number, month: number, day: number): Loca
 
 /** Negative when a < b, 0 when equal, positive when a > b. */
 export function compareLocalDates(a: LocalDate, b: LocalDate): number {
-	return Date.UTC(a.year, a.month - 1, a.day) - Date.UTC(b.year, b.month - 1, b.day);
+	return toUtcDayStart(a).getTime() - toUtcDayStart(b).getTime();
 }
 
 /** Parses a `YYYY-MM-DD` calendar date; null when it is malformed or not a real date. */
