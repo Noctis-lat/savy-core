@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
-import type { IncomeFrequency, Profile } from "../generated/prisma/client";
+import { toMonthlyIncome } from "../common/utils/frequency.util";
+import type { Profile } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 
 interface CreateProfileData {
@@ -47,12 +48,6 @@ const ONBOARDING_REQUIRED_FIELDS = [
 	"locale",
 	"timezone",
 ] as const;
-
-const FREQUENCY_MULTIPLIER: Record<IncomeFrequency, number> = {
-	WEEKLY: 4.33,
-	BIWEEKLY: 2,
-	MONTHLY: 1,
-};
 
 @Injectable()
 export class ProfilesService {
@@ -151,7 +146,7 @@ export class ProfilesService {
 		if (sources.length === 0) return null;
 
 		const total = sources.reduce(
-			(sum, s) => sum + Number(s.amount) * FREQUENCY_MULTIPLIER[s.frequency],
+			(sum, s) => sum + toMonthlyIncome(Number(s.amount), s.frequency),
 			0,
 		);
 		return Math.round(total * 100) / 100;
