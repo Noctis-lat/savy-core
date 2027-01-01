@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { IsOptional, IsString, MaxLength } from "class-validator";
+import { IsTimeZone } from "../../common/validators/is-time-zone.validator";
 
 // ─── Response DTO ────────────────────────────────────────────────────
 
@@ -105,10 +106,14 @@ export class UpdateProfileDto {
 	@MaxLength(10)
 	locale?: string;
 
-	@ApiPropertyOptional({ example: "America/Mexico_City", description: "Preferred timezone" })
+	@ApiPropertyOptional({
+		example: "America/Mexico_City",
+		description: "Preferred timezone (IANA name)",
+	})
 	@IsOptional()
 	@IsString()
 	@MaxLength(50)
+	@IsTimeZone()
 	timezone?: string;
 }
 
