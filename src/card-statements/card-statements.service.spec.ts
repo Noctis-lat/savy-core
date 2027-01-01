@@ -286,15 +286,16 @@ describe("CardStatementsService.findTransactions", () => {
 	});
 
 	it("exposes the interest and IVA stored on FRENCH MSCI rows", async () => {
+		// Cents: 1,200,000 at 24% over 6, French payment 214,231
 		prisma.cardStatement.findFirst.mockResolvedValue({ id: "stmt-3" });
 		prisma.transaction.findMany.mockResolvedValue([
 			{
 				id: "tx-i-fridge",
 				type: "INSTALLMENT",
 				date: new Date(2026, 9, 15),
-				amount: new Decimal("2142.31"),
-				installmentInterest: new Decimal("240.00"),
-				installmentIva: new Decimal("38.40"),
+				amount: new Decimal(214231),
+				installmentInterest: new Decimal(24000),
+				installmentIva: new Decimal(3840),
 				installmentPlanId: "plan-fridge",
 				installmentNumber: 1,
 			},
@@ -307,11 +308,11 @@ describe("CardStatementsService.findTransactions", () => {
 				interestRate: new Decimal("0.24"),
 				status: "ACTIVE",
 				totalMonths: 6,
-				monthlyAmount: new Decimal("2142.31"),
+				monthlyAmount: new Decimal(214231),
 				transaction: {
 					id: "tx-fridge",
 					description: "Fridge",
-					amount: new Decimal(12000),
+					amount: new Decimal(1200000),
 					date: new Date(2026, 9, 1),
 				},
 				installments: [{ statement: { isPaid: false } }],
@@ -321,11 +322,11 @@ describe("CardStatementsService.findTransactions", () => {
 		const [row] = await service.findTransactions("stmt-3", "profile-1");
 
 		expect(row.installment).toMatchObject({
-			monthlyAmount: 2142.31,
-			principalAmount: 1902.31,
-			interestAmount: 240,
-			ivaAmount: 38.4,
-			remainingAmount: 12000,
+			monthlyAmount: 214231,
+			principalAmount: 190231,
+			interestAmount: 24000,
+			ivaAmount: 3840,
+			remainingAmount: 1200000,
 		});
 	});
 

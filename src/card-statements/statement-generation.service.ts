@@ -1,6 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { isOpeningBalanceRow } from "../accounts/opening-balance.util";
+import { roundMoney } from "../common/utils/money.util";
 import type { LocalDate, PeriodDayCounter } from "../common/utils/timezone.util";
 import {
 	addLocalDays,
@@ -525,9 +526,9 @@ export class StatementGenerationService {
 		const { periodTransactions, laterTransactions, plans } = inputs;
 		// Principal at the cut, before this period's interest (the INTEREST_CHARGE of a
 		// previous cut is dated on that cut, so it is carried here, never re-counted).
-		const statementBalance = new Decimal(inputs.currentBalance)
-			.sub(netCardDebtDelta(laterTransactions, card.accountId))
-			.toDecimalPlaces(2);
+		const statementBalance = roundMoney(
+			new Decimal(inputs.currentBalance).sub(netCardDebtDelta(laterTransactions, card.accountId)),
+		);
 		const startingBalance = statementBalance.sub(
 			netCardDebtDelta(periodTransactions, card.accountId),
 		);
@@ -570,13 +571,13 @@ export class StatementGenerationService {
 		// still accrue interest on their own (no grace).
 		const days = periodDayCounter(period.periodStart, period.periodEnd, card.timeZone);
 		const interestTotal = chargeInterest
-			? this.calculationService
-					.calculateInterest({
+			? roundMoney(
+					this.calculationService.calculateInterest({
 						averageDailyBalance: avgDailyBalance,
 						annualRate: card.interestRate,
 						periodDays: days.count,
-					})
-					.total.toDecimalPlaces(2)
+					}).total,
+				)
 			: this.cashAdvanceInterest(card, periodTransactions, days, startingBalance);
 
 		// Installments billed at this cut per billable plan (currentMonth is read before
@@ -603,13 +604,13 @@ export class StatementGenerationService {
 
 		// PNGI = revolving principal + interest + mensualidades, floored at 0. The MSCI
 		// interest share (and its IVA) is already inside currentMensualidad.
-		const noInterestPayment = this.calculationService
-			.calculatePngi({
+		const noInterestPayment = roundMoney(
+			this.calculationService.calculatePngi({
 				totalSaldoDeudor: statementBalance,
 				periodInterest: interestTotal,
 				installmentPlans: planInputs,
-			})
-			.toDecimalPlaces(2);
+			}),
+		);
 		const minPayment = this.calculationService.calculateMinimumPayment({
 			revolvingPrincipal: this.calculationService.calculateRevolvingPrincipal(
 				statementBalance,
@@ -635,7 +636,7 @@ export class StatementGenerationService {
 		);
 
 		return {
-			balance: statementBalance.add(interestTotal).add(msciInterest).toDecimalPlaces(2),
+			balance: roundMoney(statementBalance.add(interestTotal).add(msciInterest)),
 			minPayment,
 			noInterestPayment,
 			interestAmount: interestTotal,
