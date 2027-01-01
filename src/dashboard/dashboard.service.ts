@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { type BudgetProgress, BudgetsService } from "../budgets/budgets.service";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
+import { roundMoney } from "../common/utils/money.util";
 import { computeNetWorth } from "../common/utils/net-worth.util";
 import type {
 	Account,
@@ -272,10 +273,11 @@ export class DashboardService {
 			const paymentDueDate = latest?.paymentDueDate ? latest.paymentDueDate.toISOString() : null;
 			// availableCredit = creditLimit - account.balance (see available-credit spec).
 			// Uncapped: negative over limit, limit + saldo a favor with a credit balance.
-			const availableCredit = new Prisma.Decimal(card.creditLimit.toString())
-				.sub(new Prisma.Decimal(card.account.balance.toString()))
-				.toDecimalPlaces(2)
-				.toNumber();
+			const availableCredit = roundMoney(
+				new Prisma.Decimal(card.creditLimit.toString()).sub(
+					new Prisma.Decimal(card.account.balance.toString()),
+				),
+			).toNumber();
 			// `available` is kept for the frontend contract and equals availableCredit, so
 			// the dashboard and the card endpoints never disagree on the same card.
 			const available = availableCredit;

@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { remainingPrincipal } from "../card-statements/financed-principal.util";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
+import { formatMoney, roundMoney } from "../common/utils/money.util";
 import { localToday, resolveTimeZone, toUtcDayStart } from "../common/utils/timezone.util";
 import type { InstallmentPlan, Transaction } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
@@ -171,7 +172,7 @@ export class InstallmentPlansService {
 			const refundable = purchaseAmount.sub(refundedBefore);
 			if (amount.gt(refundable)) {
 				throw new BadRequestException(
-					`The refunds of this installment plan cannot exceed the purchase amount: at most ${refundable.toFixed(2)} can still be refunded`,
+					`The refunds of this installment plan cannot exceed the purchase amount: at most ${formatMoney(refundable)} can still be refunded`,
 				);
 			}
 
@@ -317,7 +318,7 @@ export class InstallmentPlansService {
 			remainingInstallments: Math.max(plan.totalMonths - plan.currentMonth, 0),
 			monthlyAmount: plan.monthlyAmount.toNumber(),
 			interestRate: plan.interestRate === null ? null : plan.interestRate.toNumber(),
-			remainingPrincipal: remainingPrincipal(plan).toDecimalPlaces(2).toNumber(),
+			remainingPrincipal: roundMoney(remainingPrincipal(plan)).toNumber(),
 			payoffRequestedAt: plan.payoffRequestedAt,
 			refundedAmount: sumRefunds(plan.refunds).toNumber(),
 			cancelledAt: plan.cancelledAt,

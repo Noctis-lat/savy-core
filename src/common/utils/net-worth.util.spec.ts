@@ -12,10 +12,10 @@ describe("computeNetWorth", () => {
 
 	it("sums only assets into liquidity and netWorth", () => {
 		const result = computeNetWorth([
-			{ type: "DEBIT", balance: 1500 },
-			{ type: "CASH", balance: "300.50" },
+			{ type: "DEBIT", balance: 150000 },
+			{ type: "CASH", balance: "30050" },
 		]);
-		expect(result).toEqual({ netWorth: 1800.5, liquidity: 1800.5, debt: 0, creditInFavor: 0 });
+		expect(result).toEqual({ netWorth: 180050, liquidity: 180050, debt: 0, creditInFavor: 0 });
 	});
 
 	it("counts a positive card balance as debt", () => {
@@ -60,25 +60,29 @@ describe("computeNetWorth", () => {
 		expect(result).toEqual({ netWorth: 750, liquidity: 750, debt: 0, creditInFavor: 0 });
 	});
 
-	it("sums decimals without float drift", () => {
+	it("sums with decimal arithmetic and rounds the totals to whole cents", () => {
+		// Legacy fractional balances: 100.4 + 200.2 = 300.6 → 301; 0.1 + 0.2 = 0.3 → 0
 		const result = computeNetWorth([
-			{ type: "DEBIT", balance: 0.1 },
-			{ type: "CASH", balance: 0.2 },
+			{ type: "DEBIT", balance: 100.4 },
+			{ type: "CASH", balance: "200.2" },
 			{ type: "CREDIT", balance: "0.1" },
 			{ type: "CREDIT", balance: "0.2" },
 		]);
-		expect(result.liquidity).toBe(0.3);
-		expect(result.debt).toBe(0.3);
-		expect(result.netWorth).toBe(0);
+		expect(result.liquidity).toBe(301);
+		expect(result.debt).toBe(0);
+		// 300.6 − 0.3 = 300.3 → 300
+		expect(result.netWorth).toBe(300);
 		expect(Object.is(result.netWorth, -0)).toBe(false);
 	});
 });
 
 describe("splitLiabilityBalance", () => {
 	it.each([
-		["2500.75", { debt: 2500.75, creditInFavor: 0 }],
+		["250075", { debt: 250075, creditInFavor: 0 }],
 		[0, { debt: 0, creditInFavor: 0 }],
-		[new Prisma.Decimal("-310.4"), { debt: 0, creditInFavor: 310.4 }],
+		[new Prisma.Decimal(-31040), { debt: 0, creditInFavor: 31040 }],
+		// Fractional cents round to whole cents
+		[new Prisma.Decimal("-310.5"), { debt: 0, creditInFavor: 311 }],
 	])("splits %p", (balance, expected) => {
 		const result = splitLiabilityBalance(balance);
 		expect(result).toEqual(expected);

@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { formatMoney, roundMoney } from "../common/utils/money.util";
 import { computeNetWorth, splitLiabilityBalance } from "../common/utils/net-worth.util";
 import {
 	compareLocalDates,
@@ -17,9 +18,9 @@ import { importOpeningStatement } from "./opening-statement";
 
 const Decimal = Prisma.Decimal;
 
-/** Decimal total as a 2-decimal number, normalizing -0 to 0. */
+/** Decimal total as a number in whole cents, normalizing -0 to 0. */
 function toAmount(value: Prisma.Decimal): number {
-	const rounded = value.toDecimalPlaces(2).toNumber();
+	const rounded = roundMoney(value).toNumber();
 	return rounded === 0 ? 0 : rounded;
 }
 
@@ -504,7 +505,7 @@ export class CreditCardsService {
 		const { creditInFavor } = splitLiabilityBalance(balance);
 		if (creditInFavor > 0) {
 			throw new BadRequestException(
-				`This card holds a credit balance of ${new Decimal(creditInFavor).toFixed(2)}. ` +
+				`This card holds a credit balance of ${formatMoney(creditInFavor)}. ` +
 					"Refund it first with POST /credit-cards/:id/credit-balance/refund",
 			);
 		}
@@ -534,7 +535,7 @@ export class CreditCardsService {
 	): CreditCardWithComputed {
 		const creditLimit = new Decimal(card.creditLimit.toString());
 		const balance = new Decimal(account.balance.toString());
-		const availableCredit = creditLimit.sub(balance).toDecimalPlaces(2);
+		const availableCredit = roundMoney(creditLimit.sub(balance));
 
 		const { debt, creditInFavor } = splitLiabilityBalance(balance);
 
@@ -555,7 +556,7 @@ export class CreditCardsService {
 			...cardWithoutLegacy,
 			account: accountWithoutProfile,
 			availableCredit: availableCredit.toNumber(),
-			currentBalance: balance.toDecimalPlaces(2).toNumber(),
+			currentBalance: roundMoney(balance).toNumber(),
 			debt,
 			creditBalance: creditInFavor,
 			nextPaymentDueDate: latestUnpaid?.paymentDueDate ?? null,

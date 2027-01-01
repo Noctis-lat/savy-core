@@ -160,15 +160,21 @@ describe("InstallmentPlansService", () => {
 					type: "MSCI",
 					totalMonths: 6,
 					currentMonth: 1,
-					monthlyAmount: new Decimal("2142.31"),
+					monthlyAmount: new Decimal(214231),
 					interestRate: new Decimal("0.24"),
+					transaction: {
+						id: "tx-1",
+						description: "TV",
+						amount: new Decimal(1200000),
+						date: new Date("2026-10-05T18:00:00.000Z"),
+					},
 				}),
 			]);
 
 			const [plan] = await service.findActive("card-1", "profile-1");
 
-			// 12,000 − (2,142.31 − 240.00 interest of installment 1)
-			expect(plan.remainingPrincipal).toBe(10097.69);
+			// Cents: 1,200,000 − (214,231 − 24,000 interest of installment 1)
+			expect(plan.remainingPrincipal).toBe(1009769);
 			expect(plan.interestRate).toBe(0.24);
 		});
 
@@ -466,8 +472,8 @@ describe("InstallmentPlansService", () => {
 			);
 
 			await expect(
-				service.recordRefund("card-1", "plan-1", "profile-1", { amount: 1000.01 }),
-			).rejects.toThrow("at most 1000.00 can still be refunded");
+				service.recordRefund("card-1", "plan-1", "profile-1", { amount: 1001 }),
+			).rejects.toThrow("at most $10.00 can still be refunded");
 			// The refunds were summed from the read taken under the plan row lock
 			expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
 			expect(tx.transaction.create).not.toHaveBeenCalled();

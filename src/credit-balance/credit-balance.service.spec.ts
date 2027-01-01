@@ -292,17 +292,17 @@ describe("CreditBalanceService.refund", () => {
 	});
 
 	it("locks the card account and generates pending statements before reading the balance", async () => {
-		await setup(-1000);
-		// A pending cut posts 100 of fees: only 900 of credit is left
+		await setup(-100000);
+		// A pending cut posts 10,000 cents of fees: only 90,000 cents of credit are left
 		generation.generateForAccount.mockImplementation(async () => {
 			db.calls.push("generate");
 			const card = db.accounts.get(CARD_ACCOUNT);
-			if (card) card.balance = card.balance.add(100);
+			if (card) card.balance = card.balance.add(10000);
 		});
 
 		await expect(
-			service.refund("card-1", PROFILE, { amount: 950, destinationAccountId: "acct-debit" }),
-		).rejects.toThrow("at most 900.00 can be refunded");
+			service.refund("card-1", PROFILE, { amount: 95000, destinationAccountId: "acct-debit" }),
+		).rejects.toThrow("at most $900.00 can be refunded");
 
 		expect(generation.generateForAccount).toHaveBeenCalledWith(db.tx, CARD_ACCOUNT);
 		expect(db.calls).toEqual([
@@ -318,8 +318,8 @@ describe("CreditBalanceService.refund", () => {
 		await setup(-1000);
 
 		await expect(
-			service.refund("card-1", PROFILE, { amount: 1000.01, destinationAccountId: "acct-debit" }),
-		).rejects.toThrow(BadRequestException);
+			service.refund("card-1", PROFILE, { amount: 1001, destinationAccountId: "acct-debit" }),
+		).rejects.toThrow("at most $10.00 can be refunded");
 		expect(db.transactions).toHaveLength(0);
 		expect(balanceOf(CARD_ACCOUNT)).toBe(-1000);
 	});
@@ -329,7 +329,7 @@ describe("CreditBalanceService.refund", () => {
 
 		await expect(
 			service.refund("card-1", PROFILE, { amount: 1, destinationAccountId: "acct-debit" }),
-		).rejects.toThrow("at most 0.00 can be refunded");
+		).rejects.toThrow("at most $0.00 can be refunded");
 	});
 
 	it.each([
