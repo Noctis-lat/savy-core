@@ -189,6 +189,13 @@ The API now runs on its own always-on server, so `@nestjs/schedule` cron jobs ar
 
 > Priority order is a suggestion based on dependency chains. The actual order may change based on frontend needs.
 
+### Planned: analytics and loans
+
+| Plan | Scope | Huly |
+|---|---|---|
+| [`docs/analytics-plan.md`](./docs/analytics-plan.md) | Daily balance snapshots, single expense rule, Statistics (flow, categories, fixed vs variable, net worth, cost of credit), card analytics, goal pace, budget compliance, fixed-payment cost, forecasts (commitments, month-end), insights, health score, period recap and CSV export. New modules: `balance-snapshots`, `statistics`, `card-analytics`, `forecast`, `insights`, `reports` | SAVY-102 to SAVY-190 |
+| [`docs/loans-plan.md`](./docs/loans-plan.md) | Loans rebuild on a shared schedule engine, credit lines, simulator, lender figures. Replaces the pending "Loan reactive behavior" (priority 3 above) | SAVY-112, 113, 115–121, 191–240 |
+
 ---
 
 ## 6. Future Ideas & Backlog
@@ -196,7 +203,7 @@ The API now runs on its own always-on server, so `@nestjs/schedule` cron jobs ar
 - **Scheduler module** (`@nestjs/schedule`) for periodic transactions (see §4)
 - **Recurring transactions** beyond income sources and recurring expenses (e.g., one-off scheduled transactions)
 - **Multi-currency support** with exchange rate tracking
-- **Reports & analytics** module (spending trends, category breakdowns)
+- ~~**Reports & analytics** module (spending trends, category breakdowns)~~ → planned in [`docs/analytics-plan.md`](./docs/analytics-plan.md)
 - **Notifications** (budget exceeded, payment due, goal reached, subscription renewal reminder)
 - **Import/export** (CSV, bank statement parsing)
 - **Shared accounts** (multi-profile access to an account)
