@@ -135,6 +135,7 @@ export class TransactionsController {
 			order: query.order,
 			includeInfo: query.info === "true",
 			period: query.period,
+			timeZone: profile.timezone,
 		});
 	}
 

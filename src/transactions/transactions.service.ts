@@ -107,6 +107,9 @@ export class TransactionsService {
 			order?: "asc" | "desc";
 			includeInfo?: boolean;
 			period?: string;
+			/** Profile IANA timezone; "today" for `period` and the KPIs is its local date. */
+			timeZone?: string;
+			now?: Date;
 		},
 	): Promise<{
 		data: Transaction[];
@@ -119,12 +122,14 @@ export class TransactionsService {
 		// Validate and resolve period (overrides from/to when provided)
 		let from = filters.from;
 		let to = filters.to;
+		const timeZone = resolveTimeZone(filters.timeZone);
+		const now = filters.now ?? new Date();
 
 		if (filters.period) {
 			if (!PERIODS.includes(filters.period as Period)) {
 				throw new UnprocessableEntityException("Invalid period value");
 			}
-			const range = computePeriodRange(filters.period);
+			const range = computePeriodRange(filters.period, timeZone, now);
 			from = range.start;
 			to = range.end;
 		}
@@ -205,6 +210,8 @@ export class TransactionsService {
 						from,
 						to,
 						subtractRefunds: !filters.type,
+						timeZone,
+						now,
 					})
 				: Promise.resolve(undefined),
 		];
@@ -750,23 +757,35 @@ export class TransactionsService {
 	/**
 	 * Cash-flow KPIs over the same filters as the list, plus the same KPIs over the
 	 * previous period (see `computePreviousRange`). The current KPI range ends at
-	 * `min(to, now)` so an in-progress period is compared "up to now".
+	 * `min(to, end of today)`, today being the local date in the profile timezone, so
+	 * an in-progress period is compared "up to today".
 	 */
 	private async computeCashFlowInfo(
 		filterConditions: Prisma.TransactionWhereInput[],
-		range: { period?: string; from?: Date; to?: Date; subtractRefunds: boolean },
+		range: {
+			period?: string;
+			from?: Date;
+			to?: Date;
+			subtractRefunds: boolean;
+			timeZone: string;
+			now: Date;
+		},
 	): Promise<TransactionsInfoDto> {
-		const now = new Date();
+		const { timeZone, now } = range;
 		const previous = computePreviousRange({
 			period: range.period,
 			start: range.from,
 			end: range.to,
+			timeZone,
 			now,
 		});
 
 		let currentDate: Prisma.DateTimeFilter | undefined;
 		if (range.from && range.to && previous) {
-			currentDate = { gte: range.from, lte: effectiveRangeEnd(range.from, range.to, now) };
+			currentDate = {
+				gte: range.from,
+				lte: effectiveRangeEnd(range.from, range.to, timeZone, now),
+			};
 		} else if (range.from || range.to) {
 			currentDate = {
 				...(range.from ? { gte: range.from } : {}),

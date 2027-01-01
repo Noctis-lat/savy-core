@@ -1,4 +1,12 @@
 import { SPANISH_MONTHS } from "./date-labels";
+import {
+	addLocalDays,
+	type LocalDate,
+	localDateInMonth,
+	localToday,
+	toUtcDayEnd,
+	toUtcDayStart,
+} from "./timezone.util";
 
 export const PERIODS = [
 	"day",
@@ -19,91 +27,69 @@ export interface PeriodRange {
 	periodLabel: string;
 }
 
-export function computePeriodRange(period: string): PeriodRange {
-	const now = new Date();
-	const year = now.getUTCFullYear();
-	const month = now.getUTCMonth();
+/** Day count of each rolling window, today included. */
+const ROLLING_DAYS: Record<string, { days: number; periodLabel: string }> = {
+	week: { days: 7, periodLabel: "Últimos 7 días" },
+	quarter: { days: 90, periodLabel: "Últimos 3 meses" },
+	semester: { days: 180, periodLabel: "Últimos 6 meses" },
+	year: { days: 365, periodLabel: "Últimos 12 meses" },
+};
 
-	const monthLabel = (y: number, m: number): string => `${SPANISH_MONTHS[m]} ${y}`;
+const pad = (value: number): string => String(value).padStart(2, "0");
+const dayLabel = (d: LocalDate): string => `${d.year}-${pad(d.month)}-${pad(d.day)}`;
+const monthKey = (year: number, month: number): string => `${year}-${pad(month)}`;
+const monthLabel = (year: number, month: number): string => `${SPANISH_MONTHS[month - 1]} ${year}`;
 
-	switch (period) {
-		case "day": {
-			const start = new Date(Date.UTC(year, month, now.getUTCDate()));
-			const end = new Date(Date.UTC(year, month, now.getUTCDate(), 23, 59, 59, 999));
-			return {
-				start,
-				end,
-				label: `${year}-${String(month + 1).padStart(2, "0")}-${String(now.getUTCDate()).padStart(2, "0")}`,
-				periodLabel: monthLabel(year, month),
-			};
-		}
-		case "week": {
-			const start = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-			return {
-				start,
-				end: now,
-				label: `${year}-${String(month + 1).padStart(2, "0")}-${String(now.getUTCDate()).padStart(2, "0")}`,
-				periodLabel: "Últimos 7 días",
-			};
-		}
-		case "month": {
-			const start = new Date(Date.UTC(year, month, 1));
-			const end = new Date(Date.UTC(year, month + 1, 0, 23, 59, 59, 999));
-			return {
-				start,
-				end,
-				label: `${year}-${String(month + 1).padStart(2, "0")}`,
-				periodLabel: monthLabel(year, month),
-			};
-		}
-		case "other_month": {
-			const prevMonth = month === 0 ? 11 : month - 1;
-			const prevYear = month === 0 ? year - 1 : year;
-			const start = new Date(Date.UTC(prevYear, prevMonth, 1));
-			const end = new Date(Date.UTC(prevYear, prevMonth + 1, 0, 23, 59, 59, 999));
-			return {
-				start,
-				end,
-				label: `${prevYear}-${String(prevMonth + 1).padStart(2, "0")}`,
-				periodLabel: monthLabel(prevYear, prevMonth),
-			};
-		}
-		case "quarter": {
-			const start = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
-			return {
-				start,
-				end: now,
-				label: `${year}-${String(month + 1).padStart(2, "0")}`,
-				periodLabel: "Últimos 3 meses",
-			};
-		}
-		case "semester": {
-			const start = new Date(now.getTime() - 180 * 24 * 60 * 60 * 1000);
-			return {
-				start,
-				end: now,
-				label: `${year}-${String(month + 1).padStart(2, "0")}`,
-				periodLabel: "Últimos 6 meses",
-			};
-		}
-		case "year": {
-			const start = new Date(now.getTime() - 365 * 24 * 60 * 60 * 1000);
-			return {
-				start,
-				end: now,
-				label: `${year}`,
-				periodLabel: "Últimos 12 meses",
-			};
-		}
-		default: {
-			const start = new Date(Date.UTC(year, month, 1));
-			const end = new Date(Date.UTC(year, month + 1, 0, 23, 59, 59, 999));
-			return {
-				start,
-				end,
-				label: `${year}-${String(month + 1).padStart(2, "0")}`,
-				periodLabel: monthLabel(year, month),
-			};
-		}
+function monthRange(year: number, month: number): PeriodRange {
+	const first = localDateInMonth(year, month, 1);
+	const last = localDateInMonth(year, month, 31);
+	return {
+		start: toUtcDayStart(first),
+		end: toUtcDayEnd(last),
+		label: monthKey(first.year, first.month),
+		periodLabel: monthLabel(first.year, first.month),
+	};
+}
+
+/**
+ * Range of calendar days for a named period, with "today" being the local date in
+ * `timeZone`. Bounds follow the calendar-day storage rule: `[first 00:00Z, last
+ * 23:59:59.999Z]`. Rolling windows span N days ending today, inclusive.
+ */
+export function computePeriodRange(
+	period: string,
+	timeZone: string,
+	now: Date = new Date(),
+): PeriodRange {
+	const today = localToday(timeZone, now);
+
+	if (period === "day") {
+		return {
+			start: toUtcDayStart(today),
+			end: toUtcDayEnd(today),
+			label: dayLabel(today),
+			periodLabel: monthLabel(today.year, today.month),
+		};
 	}
+
+	if (period === "other_month") return monthRange(today.year, today.month - 1);
+
+	const rolling = ROLLING_DAYS[period];
+	if (rolling) {
+		const label =
+			period === "week"
+				? dayLabel(today)
+				: period === "year"
+					? `${today.year}`
+					: monthKey(today.year, today.month);
+		return {
+			start: toUtcDayStart(addLocalDays(today, -(rolling.days - 1))),
+			end: toUtcDayEnd(today),
+			label,
+			periodLabel: rolling.periodLabel,
+		};
+	}
+
+	// "month" and any unknown value.
+	return monthRange(today.year, today.month);
 }

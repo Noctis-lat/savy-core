@@ -7,6 +7,7 @@ import {
 import { computeNetWorth } from "../common/utils/net-worth.util";
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
+import { resolveTimeZone } from "../common/utils/timezone.util";
 import type {
 	Account,
 	AccountType,
@@ -333,14 +334,20 @@ export class AccountsService {
 
 	// ─── Income vs Expenses by account ────────────────────────────────
 
-	async getIncomeVsExpenses(id: string, profileId: string, period: string) {
+	async getIncomeVsExpenses(
+		id: string,
+		profileId: string,
+		period: string,
+		timeZone: string,
+		now: Date = new Date(),
+	) {
 		if (!PERIODS.includes(period as Period)) {
 			throw new UnprocessableEntityException("Invalid period value");
 		}
 
 		await this.findOne(id, profileId);
 
-		const range = computePeriodRange(period);
+		const range = computePeriodRange(period, resolveTimeZone(timeZone), now);
 
 		const transactions = await this.prisma.transaction.findMany({
 			where: {

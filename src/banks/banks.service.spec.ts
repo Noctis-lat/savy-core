@@ -285,6 +285,7 @@ describe("BanksService.findOne", () => {
 // ─── getIncomeVsExpenses ───────────────────────────────────────────────
 
 describe("BanksService.getIncomeVsExpenses", () => {
+	const MX = "America/Mexico_City";
 	let service: BanksService;
 	let prisma: {
 		bank: { findFirst: jest.Mock };
@@ -304,13 +305,13 @@ describe("BanksService.getIncomeVsExpenses", () => {
 
 	it("throws NotFoundException when bank doesn't exist", async () => {
 		prisma.bank.findFirst.mockResolvedValue(null);
-		await expect(service.getIncomeVsExpenses("nope", "p1", "month")).rejects.toThrow(
+		await expect(service.getIncomeVsExpenses("nope", "p1", "month", MX)).rejects.toThrow(
 			NotFoundException,
 		);
 	});
 
 	it("throws UnprocessableEntityException for invalid period", async () => {
-		await expect(service.getIncomeVsExpenses("bank-1", "p1", "invalid_period")).rejects.toThrow(
+		await expect(service.getIncomeVsExpenses("bank-1", "p1", "invalid_period", MX)).rejects.toThrow(
 			UnprocessableEntityException,
 		);
 	});
@@ -322,7 +323,7 @@ describe("BanksService.getIncomeVsExpenses", () => {
 			{ type: "EXPENSE", amount: D(800) },
 			{ type: "EXPENSE", amount: D(1200) },
 		]);
-		const result = await service.getIncomeVsExpenses("bank-1", "p1", "month");
+		const result = await service.getIncomeVsExpenses("bank-1", "p1", "month", MX);
 		expect(result.income).toBe(2500);
 		expect(result.expenses).toBe(2000);
 		expect(result.period).toMatch(/^\d{4}-\d{2}$/);
@@ -336,16 +337,31 @@ describe("BanksService.getIncomeVsExpenses", () => {
 			{ type: "INSTALLMENT", amount: D(1000) },
 		]);
 
-		const result = await service.getIncomeVsExpenses("bank-1", "p1", "month");
+		const result = await service.getIncomeVsExpenses("bank-1", "p1", "month", MX);
 
 		const call = prisma.transaction.findMany.mock.calls[0][0];
 		expect(call.where.type).toEqual({ in: ["INCOME", "EXPENSE"] });
 		expect(result.expenses).toBe(3000);
 	});
 
+	it("filters by the local calendar month of the profile timezone", async () => {
+		prisma.bank.findFirst.mockResolvedValue(makeBank({ accounts: [{ id: "a1" }] }));
+		// Dec 31 19:00 in Mexico City is already Jan 1 in UTC.
+		const now = new Date("2027-01-01T01:00:00.000Z");
+
+		const result = await service.getIncomeVsExpenses("bank-1", "p1", "month", MX, now);
+
+		const call = prisma.transaction.findMany.mock.calls[0][0];
+		expect(call.where.date).toEqual({
+			gte: new Date("2026-12-01T00:00:00.000Z"),
+			lte: new Date("2026-12-31T23:59:59.999Z"),
+		});
+		expect(result.period).toBe("2026-12");
+	});
+
 	it("returns zeros when bank has no accounts", async () => {
 		prisma.bank.findFirst.mockResolvedValue(makeBank({ accounts: [] }));
-		const result = await service.getIncomeVsExpenses("bank-1", "p1", "month");
+		const result = await service.getIncomeVsExpenses("bank-1", "p1", "month", MX);
 		expect(result.income).toBe(0);
 		expect(result.expenses).toBe(0);
 	});

@@ -3,6 +3,7 @@ import type { NetWorthAccount } from "../common/utils/net-worth.util";
 import { computeNetWorth } from "../common/utils/net-worth.util";
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
+import { resolveTimeZone } from "../common/utils/timezone.util";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import type { BankDetailKpis, BankKpis } from "./dto/bank.dto";
@@ -108,7 +109,13 @@ export class BanksService {
 
 	// ─── Income vs Expenses ────────────────────────────────────────────
 
-	async getIncomeVsExpenses(id: string, profileId: string, period: string) {
+	async getIncomeVsExpenses(
+		id: string,
+		profileId: string,
+		period: string,
+		timeZone: string,
+		now: Date = new Date(),
+	) {
 		if (!PERIODS.includes(period as Period)) {
 			throw new UnprocessableEntityException("Invalid period value");
 		}
@@ -126,7 +133,7 @@ export class BanksService {
 			throw new NotFoundException("Bank not found");
 		}
 
-		const range = computePeriodRange(period);
+		const range = computePeriodRange(period, resolveTimeZone(timeZone), now);
 		const accountIds = bank.accounts.map((a) => a.id);
 
 		const transactions =
