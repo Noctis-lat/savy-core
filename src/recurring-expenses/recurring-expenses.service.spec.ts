@@ -16,7 +16,6 @@ describe("RecurringExpensesService (by-type endpoints)", () => {
 		recurringExpense = {
 			findMany: jest.fn().mockResolvedValue([]),
 			count: jest.fn().mockResolvedValue(0),
-			aggregate: jest.fn().mockResolvedValue({ _sum: { amount: null } }),
 			findFirst: jest.fn().mockResolvedValue(null),
 			create: jest.fn().mockResolvedValue({}),
 			update: jest.fn().mockResolvedValue({}),
@@ -33,6 +32,39 @@ describe("RecurringExpensesService (by-type endpoints)", () => {
 			providers: [RecurringExpensesService, { provide: PrismaService, useValue: prisma }],
 		}).compile();
 		service = module.get(RecurringExpensesService);
+	});
+
+	/** Resolves the paginated list and the amounts query (the one with `select`) separately. */
+	function mockFindMany(list: unknown[], amounts: unknown[]): void {
+		recurringExpense.findMany.mockImplementation((args: { select?: unknown }) =>
+			Promise.resolve(args?.select ? amounts : list),
+		);
+	}
+
+	describe("findAllByProfile", () => {
+		it("normalizes totalEstimated to a monthly amount", async () => {
+			mockFindMany(
+				[],
+				[
+					{ amount: 100, frequency: "WEEKLY" },
+					{ amount: 120000, frequency: "YEARLY" },
+				],
+			);
+			const result = await service.findAllByProfile("p1");
+			expect(result.info.totalEstimated).toBe(10433);
+		});
+
+		it("keeps the info query scoped to UNCLASSIFIED", async () => {
+			await service.findAllByProfile("p1", { type: "SERVICE" });
+			const amountsCall = recurringExpense.findMany.mock.calls
+				.map((c) => c[0])
+				.find((args) => args.select);
+			expect(amountsCall.where.type).toBe("UNCLASSIFIED");
+			expect(amountsCall.where.profileId).toBe("p1");
+			expect(amountsCall.where.isActive).toBe(true);
+			const countCalls = recurringExpense.count.mock.calls.map((c) => c[0].where.type);
+			expect(countCalls).toEqual(["SERVICE", "UNCLASSIFIED"]);
+		});
 	});
 
 	describe("findAllByType", () => {
@@ -56,15 +88,50 @@ describe("RecurringExpensesService (by-type endpoints)", () => {
 			expect(call.take).toBe(5);
 		});
 
-		it("returns info with total (count) and totalEstimated (sum of amounts)", async () => {
-			recurringExpense.findMany.mockResolvedValue([{ id: "a" }, { id: "b" }]);
+		it("returns info with total (count) and totalEstimated (monthly-normalized sum)", async () => {
+			mockFindMany(
+				[{ id: "a" }, { id: "b" }],
+				[
+					{ amount: 19900, frequency: "MONTHLY" },
+					{ amount: 120000, frequency: "YEARLY" },
+				],
+			);
 			recurringExpense.count.mockResolvedValue(2);
-			recurringExpense.aggregate.mockResolvedValue({ _sum: { amount: 199.5 } });
 			const result = await service.findAllByType("p1", "SERVICE");
 			expect(result.info.total).toBe(2);
-			expect(result.info.totalEstimated).toBe(199.5);
+			expect(result.info.totalEstimated).toBe(29900);
 			expect(result.total).toBe(2);
 			expect(result.totalPages).toBe(1);
+		});
+
+		it("normalizes a yearly amount to a monthly totalEstimated", async () => {
+			mockFindMany([], [{ amount: 120000, frequency: "YEARLY" }]);
+			const result = await service.findAllByType("p1", "SUBSCRIPTION");
+			expect(result.info.totalEstimated).toBe(10000);
+		});
+
+		it("normalizes a weekly amount to a monthly totalEstimated", async () => {
+			mockFindMany([], [{ amount: 100, frequency: "WEEKLY" }]);
+			const result = await service.findAllByType("p1", "SUBSCRIPTION");
+			expect(result.info.totalEstimated).toBe(433);
+		});
+
+		it("rounds the normalized sum to whole cents", async () => {
+			mockFindMany([], [{ amount: 100, frequency: "YEARLY" }]);
+			const result = await service.findAllByType("p1", "SUBSCRIPTION");
+			expect(result.info.totalEstimated).toBe(8);
+		});
+
+		it("returns totalEstimated 0 when nothing matches", async () => {
+			const result = await service.findAllByType("p1", "SERVICE");
+			expect(result.info.totalEstimated).toBe(0);
+		});
+
+		it("queries the amounts with the same filters as the list", async () => {
+			await service.findAllByType("p1", "SERVICE", { search: "net" });
+			const [listCall, amountsCall] = recurringExpense.findMany.mock.calls.map((c) => c[0]);
+			expect(amountsCall.select).toEqual({ amount: true, frequency: true });
+			expect(amountsCall.where).toEqual(listCall.where);
 		});
 
 		it("defaults isActive to true when not provided", async () => {
