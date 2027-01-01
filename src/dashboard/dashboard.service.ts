@@ -54,7 +54,11 @@ export class DashboardService {
 		private readonly statementGenerationService: StatementGenerationService,
 	) {}
 
-	async getSummary(profile: { id: string; currency: string }): Promise<DashboardSummary> {
+	async getSummary(profile: {
+		id: string;
+		currency: string;
+		timezone?: string | null;
+	}): Promise<DashboardSummary> {
 		const profileId = profile.id;
 		const currency = profile.currency;
 
@@ -77,7 +81,7 @@ export class DashboardService {
 				where: { profileId, isActive: true },
 			}),
 			this.fetchRecentTransactions(profileId),
-			this.budgetsService.getProgressForAll(profileId),
+			this.budgetsService.getProgressForAll(profileId, profile.timezone),
 			this.prisma.savingsGoal.findMany({
 				where: { profileId, isActive: true },
 				include: { account: { select: { balance: true } } },

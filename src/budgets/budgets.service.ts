@@ -1,5 +1,12 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import {
+	localToday,
+	resolveTimeZone,
+	toUtcDayEnd,
+	toUtcDayStart,
+	utcCalendarDay,
+} from "../common/utils/timezone.util";
+import {
 	type BudgetKind,
 	type BudgetPeriod,
 	type CategoryType,
@@ -84,6 +91,9 @@ export interface BudgetFilters {
 	page?: number;
 	perPage?: number;
 	search?: string;
+	/** Profile IANA timezone; the current period is the one holding its local today. */
+	timeZone?: string;
+	now?: Date;
 }
 
 /** Planned totals across all budgets matching the list filters. */
@@ -121,6 +131,22 @@ export interface BudgetTransactionFilters {
 	limit?: number;
 	sortBy?: "date" | "amount" | "createdAt";
 	order?: "asc" | "desc";
+	/** Profile IANA timezone; the default range is the period holding its local today. */
+	timeZone?: string;
+	now?: Date;
+}
+
+/**
+ * Calendar-day reference used to pick budget periods: 00:00:00.000Z of the local
+ * today in the profile timezone (see the calendar-day rule in `timezone.util`).
+ */
+function localTodayStart(timeZone: string | null | undefined, now: Date = new Date()): Date {
+	return toUtcDayStart(localToday(resolveTimeZone(timeZone), now));
+}
+
+/** 00:00:00.000Z of the calendar day a stored date names. */
+function dayStartOf(value: Date): Date {
+	return toUtcDayStart(utcCalendarDay(value));
 }
 
 /** Same shape as `AccountsService.findTransactions`. */
@@ -160,7 +186,7 @@ export class BudgetsService {
 			...(filters?.search ? { name: { contains: filters.search, mode: "insensitive" } } : {}),
 		};
 
-		const now = new Date();
+		const today = localTodayStart(filters?.timeZone, filters?.now);
 		const [budgets, total, info] = await Promise.all([
 			this.prisma.budget.findMany({
 				where,
@@ -175,7 +201,7 @@ export class BudgetsService {
 
 		return {
 			budgets: await Promise.all(
-				budgets.map((budget) => this.withExpenseProgress(budget, profileId, now)),
+				budgets.map((budget) => this.withExpenseProgress(budget, profileId, today)),
 			),
 			info,
 			page,
@@ -316,7 +342,7 @@ export class BudgetsService {
 			return { data: [], total: 0, page, limit, totalPages: 0 };
 		}
 
-		const range = this.currentRange(budget, new Date());
+		const range = this.currentRange(budget, localTodayStart(filters.timeZone, filters.now));
 		const expenseIds = items.filter((i) => i.category.type === "EXPENSE").map((i) => i.categoryId);
 		const incomeIds = items.filter((i) => i.category.type === "INCOME").map((i) => i.categoryId);
 
@@ -350,27 +376,41 @@ export class BudgetsService {
 
 	// ─── Progress ──────────────────────────────────────────────────────
 
-	async getProgress(budgetId: string, profileId: string): Promise<BudgetProgress> {
+	async getProgress(
+		budgetId: string,
+		profileId: string,
+		timeZone: string,
+		now: Date = new Date(),
+	): Promise<BudgetProgress> {
 		const budget = await this.findOne(budgetId, profileId);
-		return this.computeProgress(budget, profileId, new Date());
+		return this.computeProgress(budget, profileId, localTodayStart(timeZone, now));
 	}
 
-	async getProgressForAll(profileId: string): Promise<BudgetProgress[]> {
+	async getProgressForAll(
+		profileId: string,
+		timeZone: string | null | undefined,
+		now: Date = new Date(),
+	): Promise<BudgetProgress[]> {
 		const budgets = await this.prisma.budget.findMany({
 			where: { profileId, isActive: true },
 			orderBy: { startDate: "desc" },
 			include: BUDGET_ITEMS_INCLUDE,
 		});
 
-		const now = new Date();
-		return Promise.all(budgets.map((budget) => this.computeProgress(budget, profileId, now)));
+		const today = localTodayStart(timeZone, now);
+		return Promise.all(budgets.map((budget) => this.computeProgress(budget, profileId, today)));
 	}
 
 	// ─── History ───────────────────────────────────────────────────────
 
-	async getHistory(budgetId: string, profileId: string): Promise<BudgetHistoryEntry[]> {
+	async getHistory(
+		budgetId: string,
+		profileId: string,
+		timeZone: string,
+		now: Date = new Date(),
+	): Promise<BudgetHistoryEntry[]> {
 		const budget = await this.findOne(budgetId, profileId);
-		await this.createSnapshotIfNeeded(budget, profileId, new Date());
+		await this.createSnapshotIfNeeded(budget, profileId, localTodayStart(timeZone, now));
 
 		const snapshots = await this.prisma.budgetPeriodSnapshot.findMany({
 			where: { budgetId: budget.id },
@@ -396,14 +436,15 @@ export class BudgetsService {
 
 	// ─── Internals: progress ───────────────────────────────────────────
 
+	/** `today` is the local-today reference from `localTodayStart`. */
 	private async computeProgress(
 		budget: BudgetWithItems,
 		profileId: string,
-		now: Date,
+		today: Date,
 	): Promise<BudgetProgress> {
-		await this.createSnapshotIfNeeded(budget, profileId, now);
+		await this.createSnapshotIfNeeded(budget, profileId, today);
 
-		const range = this.currentRange(budget, now);
+		const range = this.currentRange(budget, today);
 		const spent = await this.computeItemsSpent(budget.items, profileId, range);
 
 		const totalPlanned = spent.reduce((sum, s) => sum.add(s.planned), new Decimal(0));
@@ -463,12 +504,12 @@ export class BudgetsService {
 	private async withExpenseProgress(
 		budget: BudgetWithItems,
 		profileId: string,
-		now: Date,
+		today: Date,
 	): Promise<BudgetListItem> {
 		const expenseItems = budget.items.filter((item) => item.category.type === "EXPENSE");
 		const spent =
 			expenseItems.length > 0
-				? await this.computeItemsSpent(expenseItems, profileId, this.currentRange(budget, now))
+				? await this.computeItemsSpent(expenseItems, profileId, this.currentRange(budget, today))
 				: [];
 
 		const totalExpenses = spent.reduce((sum, s) => sum.add(s.planned), new Decimal(0));
@@ -484,10 +525,11 @@ export class BudgetsService {
 
 	/**
 	 * Current period for a budget. For RECURRING budgets whose endDate has passed,
-	 * the period containing endDate is returned (informational), clamped to endDate.
+	 * the period containing endDate is returned (informational), clamped to the end
+	 * of the endDate calendar day. `today` is the local-today reference.
 	 */
-	private currentRange(budget: BudgetWithItems, now: Date): PeriodRange {
-		const reference = this.referenceDate(budget, now);
+	private currentRange(budget: BudgetWithItems, today: Date): PeriodRange {
+		const reference = this.referenceDate(budget, today);
 		const range = computePeriodRange(
 			budget.kind,
 			budget.period,
@@ -495,17 +537,24 @@ export class BudgetsService {
 			budget.endDate,
 			reference,
 		);
-		if (budget.kind === "RECURRING" && budget.endDate && range.end > budget.endDate) {
-			return { start: range.start, end: new Date(budget.endDate) };
+		if (budget.kind === "RECURRING" && budget.endDate) {
+			const endDayEnd = toUtcDayEnd(utcCalendarDay(budget.endDate));
+			if (range.end > endDayEnd) {
+				return { start: range.start, end: endDayEnd };
+			}
 		}
 		return range;
 	}
 
-	private referenceDate(budget: BudgetWithItems, now: Date): Date {
-		if (budget.kind === "RECURRING" && budget.endDate && now > budget.endDate) {
-			return new Date(budget.endDate);
+	/** Local today, or the endDate calendar day once a RECURRING budget has ended. */
+	private referenceDate(budget: BudgetWithItems, today: Date): Date {
+		if (budget.kind === "RECURRING" && budget.endDate) {
+			const endDay = dayStartOf(budget.endDate);
+			if (today > endDay) {
+				return endDay;
+			}
 		}
-		return now;
+		return today;
 	}
 
 	/**
@@ -561,13 +610,14 @@ export class BudgetsService {
 	// ─── Internals: snapshots ──────────────────────────────────────────
 
 	/**
-	 * Lazily persist the immediately previous period once it has ended.
+	 * Lazily persist the immediately previous period once it has ended, i.e. once its
+	 * last calendar day is before the local today (`today` from `localTodayStart`).
 	 * Idempotent: skips existing snapshots and swallows unique races (P2002).
 	 */
 	private async createSnapshotIfNeeded(
 		budget: BudgetWithItems,
 		profileId: string,
-		now: Date,
+		today: Date,
 	): Promise<void> {
 		if (budget.kind !== "RECURRING" || budget.items.length === 0) {
 			return;
@@ -578,9 +628,9 @@ export class BudgetsService {
 			budget.period,
 			budget.startDate,
 			budget.endDate,
-			this.referenceDate(budget, now),
+			this.referenceDate(budget, today),
 		);
-		if (!previous || previous.start < budget.startDate || previous.end >= now) {
+		if (!previous || previous.start < dayStartOf(budget.startDate) || previous.end >= today) {
 			return;
 		}
 
