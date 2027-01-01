@@ -69,11 +69,18 @@ async function generateAt(db: FakeDb, h: Harness, accountId: string, now: Date):
  * first period, 400 in the second, and one payment on Oct 25 (before the Nov 4 due
  * date) applied with the real routine.
  */
-async function scenario(db: FakeDb, h: Harness, accountId: string, paymentAmount: number) {
-	db.expense(accountId, 1000, new Date(2026, 8, 20));
-	db.expense(accountId, 2000, new Date(2026, 9, 1));
-	db.expense(accountId, 500, new Date(2026, 9, 10));
-	db.expense(accountId, 400, new Date(2026, 9, 16));
+async function scenario(
+	db: FakeDb,
+	h: Harness,
+	accountId: string,
+	paymentAmount: number,
+	/** Multiplier of the purchase amounts, e.g. 100 for cent-scale scenarios. */
+	unit = 1,
+) {
+	db.expense(accountId, 1000 * unit, new Date(2026, 8, 20));
+	db.expense(accountId, 2000 * unit, new Date(2026, 9, 1));
+	db.expense(accountId, 500 * unit, new Date(2026, 9, 10));
+	db.expense(accountId, 400 * unit, new Date(2026, 9, 16));
 	await generateAt(db, h, accountId, new Date(2026, 9, 16));
 	const payment = db.payment(accountId, paymentAmount, new Date(2026, 9, 25));
 	await inTx(db, (tx) =>
@@ -268,9 +275,10 @@ describe("StatementBackfillService (integration)", () => {
 	});
 
 	it("recomputes interest with the current partial PNGI mode of the card, once", async () => {
-		// Generated as WHOLE_BALANCE: 1000 of the 3500 PNGI paid on time → 114.72
-		const { s2 } = await scenario(db, h, card.accountId, 1000);
-		expect(new Decimal(s2.interestAmount as Decimal).toFixed(2)).toBe("114.72");
+		// Cents. Generated as WHOLE_BALANCE: 100,000 of the 350,000 PNGI paid on time:
+		// (9 × 390,000 + 22 × 290,000) × 0.001 = 9,890 + IVA = 11,472.4 → 11,472
+		const { s2 } = await scenario(db, h, card.accountId, 100000, 100);
+		expect(new Decimal(s2.interestAmount as Decimal).toNumber()).toBe(11472);
 		const before = db.balance(card.accountId);
 		const stored = db.tables.creditCard.find((c) => c.id === card.id) as Row;
 		stored.partialPngiInterestMode = "UNPAID_PORTION";
@@ -279,15 +287,16 @@ describe("StatementBackfillService (integration)", () => {
 
 		expect(summary.failures).toEqual([]);
 		expect(summary.statementsChanged).toBe(1);
+		// UNPAID_PORTION: 31 × 290,000 × 0.001 = 8,990 + IVA = 10,428.4 → 10,428
 		expect(summary.cards[0].changed[0].changes.interestAmount).toEqual({
-			old: "114.72",
-			new: "104.28",
+			old: "11472",
+			new: "10428",
 		});
-		expect(summary.interestDelta.toFixed(2)).toBe("-10.44");
-		expect(new Decimal(s2.noInterestPayment as Decimal).toFixed(2)).toBe("3004.28");
-		expect(Number(db.balance(card.accountId)) - Number(before)).toBeCloseTo(-10.44, 2);
-		expect(interestRows(db).map((r) => new Decimal(r.amount as Decimal).toFixed(2))).toEqual([
-			"104.28",
+		expect(summary.interestDelta.toNumber()).toBe(-1044);
+		expect(new Decimal(s2.noInterestPayment as Decimal).toNumber()).toBe(300428);
+		expect(Number(db.balance(card.accountId)) - Number(before)).toBe(-1044);
+		expect(interestRows(db).map((r) => new Decimal(r.amount as Decimal).toNumber())).toEqual([
+			10428,
 		]);
 
 		const second = await h.backfill.run({ apply: true });
@@ -1172,6 +1181,12 @@ describe("Opening statement import (integration)", () => {
 		) as Promise<Row>;
 	}
 
+	/** Rescales the 15,000 opening balance to 1,500,000 for cent-scale scenarios. */
+	function openingBalanceInCents(): void {
+		db.tables.transaction[0].amount = new Decimal(1500000);
+		db.addBalance(card.accountId, 1485000);
+	}
+
 	const cardRows = () =>
 		db.tables.transaction.filter(
 			(t) => t.accountId === card.accountId || t.destinationAccountId === card.accountId,
@@ -1205,13 +1220,20 @@ describe("Opening statement import (integration)", () => {
 	});
 
 	it("partial payment: interest on the first statement walks from the imported balance", async () => {
-		await importStatement({ paidAmount: 5000, paymentDate: "2026-12-08" });
+		openingBalanceInCents();
+		await importStatement({
+			statementBalance: 1200000,
+			noInterestPayment: 1150000,
+			minPayment: 60000,
+			paidAmount: 500000,
+			paymentDate: "2026-12-08",
+		});
 		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
 
 		const next = db.tables.cardStatement[1];
-		// Dec 6-7 × 12,000 + Dec 8-9 × 7,000 + Dec 10 - Jan 5 (27 days) × 15,000 = 443,000
-		// × 0.36 / 360 = 443.00 pre-IVA; × 1.16 = 513.88
-		expect(new Decimal(next.interestAmount as Decimal).toFixed(2)).toBe("513.88");
+		// Cents: Dec 6-7 × 1,200,000 + Dec 8-9 × 700,000 + Dec 10 - Jan 5 (27 days) × 1,500,000
+		// = 44,300,000 × 0.36 / 360 = 44,300 pre-IVA; × 1.16 = 51,388
+		expect(new Decimal(next.interestAmount as Decimal).toNumber()).toBe(51388);
 		expect(next.isEstimated).toBe(true);
 	});
 
@@ -1419,20 +1441,21 @@ describe("Opening statement import (integration)", () => {
 	});
 
 	it("unpaid imported PNGI: interest only on revolving debt, next installment is 4/12", async () => {
+		openingBalanceInCents();
 		await importStatement({
-			statementBalance: 12000,
-			noInterestPayment: 3000,
-			minPayment: 300,
-			installmentPlans: [laptop()],
+			statementBalance: 1200000,
+			noInterestPayment: 300000,
+			minPayment: 30000,
+			installmentPlans: [laptop({ originalAmount: 1200000 })],
 		});
 		await generateAt(db, h, card.accountId, NEXT_CUT_READ);
 
 		const next = db.tables.cardStatement[1];
-		// Without the 9,000 financed: Dec 6-9 × 3,000 + Dec 10 - Jan 5 (27 days) × 6,000
-		// = 174,000 × 0.36 / 360 = 174.00 pre-IVA; × 1.16 = 201.84
-		expect(new Decimal(next.interestAmount as Decimal).toFixed(2)).toBe("201.84");
-		// PNGI = 6,000 revolving + 201.84 interest + 1,000 mensualidad
-		expect(new Decimal(next.noInterestPayment as Decimal).toFixed(2)).toBe("7201.84");
+		// Cents. Without the 900,000 financed: Dec 6-9 × 300,000 + Dec 10 - Jan 5 (27 days)
+		// × 600,000 = 17,400,000 × 0.36 / 360 = 17,400 pre-IVA; × 1.16 = 20,184
+		expect(new Decimal(next.interestAmount as Decimal).toNumber()).toBe(20184);
+		// PNGI = 600,000 revolving + 20,184 interest + 100,000 mensualidad
+		expect(new Decimal(next.noInterestPayment as Decimal).toNumber()).toBe(720184);
 		const installment = db.tables.transaction.find((t) => t.type === "INSTALLMENT") as Row;
 		expect(installment).toMatchObject({ installmentNumber: 4, description: "Laptop (4/12)" });
 		expect(installment.statementId).toBe(next.id);

@@ -1,3 +1,4 @@
+import { roundMoney } from "../common/utils/money.util";
 import {
 	frenchInstallment,
 	frenchRemainingPrincipal,
@@ -13,7 +14,7 @@ type Decimal = Prisma.Decimal;
 const Decimal = Prisma.Decimal;
 
 function toMoney(value: Decimal): number {
-	return new Decimal(value).toDecimalPlaces(2).toNumber();
+	return roundMoney(value).toNumber();
 }
 
 /** Label used for installment rows whose purchase has no description. */
@@ -35,7 +36,7 @@ export interface InstallmentSplit {
  * Splits one installment (mensualidad) into principal and interest.
  *
  * MSI: the whole mensualidad is principal.
- * MSCI: interest = mensualidad − purchase / totalMonths, rounded to cents and
+ * MSCI: interest = mensualidad − purchase / totalMonths, rounded to whole cents and
  * never negative; principal is the remainder so principal + interest always
  * equals the mensualidad exactly.
  */
@@ -45,7 +46,7 @@ export function splitInstallment(input: InstallmentSplitInput): InstallmentSplit
 		return { principal: monthly, interest: new Decimal(0) };
 	}
 	const principalShare = new Decimal(input.purchaseAmount).div(input.totalMonths);
-	const interest = Decimal.max(monthly.sub(principalShare), 0).toDecimalPlaces(2);
+	const interest = roundMoney(Decimal.max(monthly.sub(principalShare), 0));
 	return { principal: monthly.sub(interest), interest };
 }
 
@@ -135,7 +136,7 @@ export function payoffCharge(
 	plan: InstallmentChargeInput,
 	billedMonths: number,
 ): InstallmentCharge {
-	const principal = planRemainingPrincipal(plan, billedMonths).toDecimalPlaces(2);
+	const principal = roundMoney(planRemainingPrincipal(plan, billedMonths));
 	return { amount: principal, principal, interest: new Decimal(0), iva: new Decimal(0) };
 }
 
@@ -228,7 +229,7 @@ export interface InstallmentRowAmounts {
 
 /**
  * Describes one installment row for the statement detail. Money values are
- * numbers rounded to 2 decimals. A cut that caught up on missed installments has
+ * numbers in whole cents. A cut that caught up on missed installments has
  * several rows of the same plan; each one is described on its own.
  *
  * The split comes from the row's stored installmentInterest/installmentIva when

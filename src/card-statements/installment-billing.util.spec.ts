@@ -37,18 +37,18 @@ describe("splitInstallment", () => {
 		expect(split.interest.toFixed(2)).toBe("60.00");
 	});
 
-	it("rounds the MSCI interest to cents and keeps principal + interest = mensualidad", () => {
-		// 1000 / 3 = 333.333… → interest = 350.00 - 333.333… = 16.666… → 16.67
+	it("rounds the MSCI interest to whole cents and keeps principal + interest = mensualidad", () => {
+		// Cents: 100000 / 3 = 33333.33… → interest = 35000 - 33333.33… = 1666.66… → 1667
 		const split = splitInstallment({
 			type: "MSCI",
-			monthlyAmount: new Decimal(350),
-			purchaseAmount: new Decimal(1000),
+			monthlyAmount: new Decimal(35000),
+			purchaseAmount: new Decimal(100000),
 			totalMonths: 3,
 		});
 
-		expect(split.interest.toFixed(2)).toBe("16.67");
-		expect(split.principal.toFixed(2)).toBe("333.33");
-		expect(split.principal.add(split.interest).toFixed(2)).toBe("350.00");
+		expect(split.interest.toNumber()).toBe(1667);
+		expect(split.principal.toNumber()).toBe(33333);
+		expect(split.principal.add(split.interest).toNumber()).toBe(35000);
 	});
 
 	it("never reports a negative MSCI interest", () => {
@@ -184,17 +184,18 @@ describe("payoffCharge", () => {
 		expectPrincipalOnly(charge, "6000.00");
 	});
 
-	it("rounds the linear remaining principal to cents", () => {
+	it("rounds the linear remaining principal to whole cents", () => {
+		// Cents: 100000 × 2 / 3 = 66666.66… → 66667
 		const charge = payoffCharge(
 			{
 				type: "MSI",
-				monthlyAmount: new Decimal("333.33"),
-				purchaseAmount: new Decimal(1000),
+				monthlyAmount: new Decimal(33333),
+				purchaseAmount: new Decimal(100000),
 				totalMonths: 3,
 			},
 			1,
 		);
-		expectPrincipalOnly(charge, "666.67");
+		expectPrincipalOnly(charge, "66667.00");
 	});
 });
 
