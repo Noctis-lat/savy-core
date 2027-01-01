@@ -168,14 +168,15 @@ describe("TransactionsService — cash-flow info", () => {
 	});
 
 	it("sums only INCOME and EXPENSE (fee rows included) and subtracts plan refunds from expenses", async () => {
-		mockSums({ INCOME: 1000, EXPENSE: 400.5, refunds: 100.25 });
+		// Amounts in integer cents
+		mockSums({ INCOME: 100000, EXPENSE: 40050, refunds: 10025 });
 
 		const result = await service.findAllByProfile("p1", { includeInfo: true });
 
 		expect(result.info).toEqual({
-			totalIncome: 1000,
-			totalExpenses: 300.25,
-			netFlow: 699.75,
+			totalIncome: 100000,
+			totalExpenses: 30025,
+			netFlow: 69975,
 			comparison: null,
 		});
 
@@ -826,6 +827,64 @@ describe("TransactionsService — installment plan creation (create)", () => {
 		expect(new Decimal(planData.interestRate).toString()).toBe("0.12");
 		expect(planData.amortization).toBe("FRENCH");
 		expect(planData.status).toBe("ACTIVE");
+	});
+
+	const bigCard = { creditLimit: new Decimal(5000000), overLimitTolerance: new Decimal(0) };
+
+	it("(2c) MSCI 1,200,000 cents at 24% over 6 → stores the French payment 214231", async () => {
+		// Real French annuity: 1200000 × 0.02 / (1 − 1.02^−6) = 214230.97… → 214231
+		const real = new CreditCalculationService();
+		calcService.calculateMsciMonthlyAmount.mockImplementation(
+			(principal: Prisma.Decimal, rate: Prisma.Decimal, months: number) =>
+				real.calculateMsciMonthlyAmount(principal, rate, months),
+		);
+		const tx = setupCreateMocksForPlan({ amount: 1200000, creditCard: bigCard });
+
+		await service.create("p1", {
+			accountId: "acc-credit",
+			type: "EXPENSE",
+			amount: 1200000,
+			msiMonths: 6,
+			msiType: "MSCI",
+			msiRate: 0.24,
+		} as unknown as CreateTransactionDto);
+
+		const planData = tx.installmentPlan.create.mock.calls[0][0].data;
+		expect(new Decimal(planData.monthlyAmount).toString()).toBe("214231");
+		expect(new Decimal(planData.interestRate).toFixed(4)).toBe("0.2400");
+	});
+
+	it("(2d) MSCI: rounds a fractional payment from the calc service to whole cents", async () => {
+		calcService.calculateMsciMonthlyAmount.mockReturnValue(new Decimal("53309.27"));
+		const tx = setupCreateMocksForPlan({ amount: 600000, creditCard: bigCard });
+
+		await service.create("p1", {
+			accountId: "acc-credit",
+			type: "EXPENSE",
+			amount: 600000,
+			msiMonths: 12,
+			msiType: "MSCI",
+			msiRate: 0.12,
+		} as unknown as CreateTransactionDto);
+
+		const planData = tx.installmentPlan.create.mock.calls[0][0].data;
+		expect(new Decimal(planData.monthlyAmount).toString()).toBe("53309");
+	});
+
+	it("(1c) MSI 3 months on 100,000 cents → monthlyAmount 33333 whole cents", async () => {
+		const tx = setupCreateMocksForPlan({ amount: 100000, creditCard: bigCard });
+
+		await service.create("p1", {
+			accountId: "acc-credit",
+			type: "EXPENSE",
+			amount: 100000,
+			msiMonths: 3,
+			msiType: "MSI",
+		} as unknown as CreateTransactionDto);
+
+		const planData = tx.installmentPlan.create.mock.calls[0][0].data;
+		// 100000 / 3 = 33333.33…
+		expect(new Decimal(planData.monthlyAmount).toString()).toBe("33333");
 	});
 
 	it.each([

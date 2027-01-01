@@ -6,6 +6,7 @@ import {
 } from "@nestjs/common";
 import { drawnFromCreditLine, isCashAdvance } from "../card-statements/card-debt-delta.util";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
+import { roundMoney } from "../common/utils/money.util";
 import type { Period } from "../common/utils/period.util";
 import { computePeriodRange, PERIODS } from "../common/utils/period.util";
 import { computePreviousRange, effectiveRangeEnd } from "../common/utils/period-comparison.util";
@@ -66,9 +67,9 @@ function appliedTotal(b: AppliedBreakdown): Decimal {
 		.add(b.appliedInstallments);
 }
 
-/** Decimal → number rounded to 2 decimals, never `-0`. */
+/** Decimal → number in whole cents, never `-0`. */
 function toMoney(value: Decimal): number {
-	return value.toDecimalPlaces(2).toNumber() || 0;
+	return roundMoney(value).toNumber() || 0;
 }
 
 function toCashFlowNumbers(totals: {
@@ -86,7 +87,7 @@ function toCashFlowNumbers(totals: {
 /** ((current − previous) / |previous|) × 100 rounded to 2 decimals; null when previous is 0. */
 function percentChange(current: Decimal, previous: Decimal): number | null {
 	if (previous.isZero()) return null;
-	return toMoney(current.sub(previous).div(previous.abs()).mul(100));
+	return current.sub(previous).div(previous.abs()).mul(100).toDecimalPlaces(2).toNumber() || 0;
 }
 
 @Injectable()
@@ -1254,7 +1255,7 @@ export class TransactionsService {
 		const principal = new Decimal(amount);
 		if (type !== "MSCI") {
 			return {
-				monthlyAmount: principal.div(totalMonths).toDecimalPlaces(2),
+				monthlyAmount: roundMoney(principal.div(totalMonths)),
 				interestRate: null,
 				amortization: "FRENCH",
 			};
@@ -1266,9 +1267,9 @@ export class TransactionsService {
 		}
 		const rate = new Decimal(annualRate);
 		return {
-			monthlyAmount: this.calculationService
-				.calculateMsciMonthlyAmount(principal, rate, totalMonths)
-				.toDecimalPlaces(2),
+			monthlyAmount: roundMoney(
+				this.calculationService.calculateMsciMonthlyAmount(principal, rate, totalMonths),
+			),
 			interestRate: rate.toDecimalPlaces(4),
 			amortization: "FRENCH",
 		};
