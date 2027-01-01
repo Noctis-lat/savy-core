@@ -1,17 +1,16 @@
 import { Injectable } from "@nestjs/common";
 import { type BudgetProgress, BudgetsService } from "../budgets/budgets.service";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
+import { toMonthlyAmount, toMonthlyIncome } from "../common/utils/frequency.util";
 import { roundMoney } from "../common/utils/money.util";
 import { computeNetWorth } from "../common/utils/net-worth.util";
 import type {
 	Account,
 	CardStatement,
 	CreditCard,
-	IncomeFrequency,
 	IncomeSource,
 	Loan,
 	RecurringExpense,
-	RecurringExpenseFrequency,
 	SavingsGoal,
 	Transaction,
 } from "../generated/prisma/client";
@@ -32,20 +31,6 @@ import type {
 	RecurringExpensesSummary,
 	SavingsGoalSummary,
 } from "./dto/dashboard.dto";
-
-/** Multipliers to normalize income frequency to a monthly estimate. BIWEEKLY means two fixed days of the month, so exactly 2 payments per month. */
-const MONTHLY_MULTIPLIER: Record<IncomeFrequency, number> = {
-	WEEKLY: 4.33,
-	BIWEEKLY: 2,
-	MONTHLY: 1,
-};
-
-const RECURRING_MONTHLY_MULTIPLIER: Record<RecurringExpenseFrequency, number> = {
-	WEEKLY: 4.33,
-	BIWEEKLY: 2,
-	MONTHLY: 1,
-	YEARLY: 1 / 12,
-};
 
 @Injectable()
 export class DashboardService {
@@ -336,7 +321,7 @@ export class DashboardService {
 		}));
 
 		const estimatedMonthlyTotal = Math.round(
-			mapped.reduce((acc, s) => acc + s.amount * MONTHLY_MULTIPLIER[s.frequency], 0),
+			mapped.reduce((acc, s) => acc + toMonthlyIncome(s.amount, s.frequency), 0),
 		);
 
 		return { sources: mapped, estimatedMonthlyTotal };
@@ -354,7 +339,7 @@ export class DashboardService {
 		}));
 
 		const estimatedMonthlyTotal = Math.round(
-			mapped.reduce((acc, e) => acc + e.amount * RECURRING_MONTHLY_MULTIPLIER[e.frequency], 0),
+			mapped.reduce((acc, e) => acc + toMonthlyAmount(e.amount, e.frequency), 0),
 		);
 
 		return { expenses: mapped, estimatedMonthlyTotal };
