@@ -167,8 +167,6 @@ describe("TransactionsService — cash-flow info", () => {
 		service = module.get(TransactionsService);
 	});
 
-	afterEach(() => jest.useRealTimers());
-
 	it("sums only INCOME and EXPENSE (fee rows included) and subtracts plan refunds from expenses", async () => {
 		mockSums({ INCOME: 1000, EXPENSE: 400.5, refunds: 100.25 });
 
@@ -218,9 +216,11 @@ describe("TransactionsService — cash-flow info", () => {
 		expect(Object.is(result.info?.netFlow, -0)).toBe(false);
 	});
 
-	it("compares month-to-date with the previous month up to the same point in time", async () => {
+	const MX = "America/Mexico_City";
+
+	it("compares month-to-date with the previous month up to the same day", async () => {
+		// 09:30 on Dec 26 in Mexico City.
 		const now = new Date("2026-12-26T15:30:00.000Z");
-		jest.useFakeTimers().setSystemTime(now);
 		const currentFrom = new Date("2026-12-01T00:00:00.000Z");
 		mockSums(
 			{ INCOME: 3000, EXPENSE: 1100, refunds: 100 },
@@ -232,6 +232,8 @@ describe("TransactionsService — cash-flow info", () => {
 			includeInfo: true,
 			period: "month",
 			categoryId: "cat-1",
+			timeZone: MX,
+			now,
 		});
 
 		expect(result.info).toEqual({
@@ -240,7 +242,7 @@ describe("TransactionsService — cash-flow info", () => {
 			netFlow: 2000,
 			comparison: {
 				from: new Date("2026-11-01T00:00:00.000Z"),
-				to: new Date("2026-11-26T15:30:00.000Z"),
+				to: new Date("2026-11-26T23:59:59.999Z"),
 				totalIncome: 2400,
 				totalExpenses: 1200,
 				netFlow: 1200,
@@ -250,8 +252,11 @@ describe("TransactionsService — cash-flow info", () => {
 
 		const groupDates = prisma.transaction.groupBy.mock.calls.map(([{ where }]) => dateOf(where));
 		expect(groupDates).toEqual([
-			{ gte: currentFrom, lte: now },
-			{ gte: new Date("2026-11-01T00:00:00.000Z"), lte: new Date("2026-11-26T15:30:00.000Z") },
+			{ gte: currentFrom, lte: new Date("2026-12-26T23:59:59.999Z") },
+			{
+				gte: new Date("2026-11-01T00:00:00.000Z"),
+				lte: new Date("2026-11-26T23:59:59.999Z"),
+			},
 		]);
 		// Filters propagate to both the current and the previous queries
 		for (const [{ where }] of [
@@ -262,33 +267,62 @@ describe("TransactionsService — cash-flow info", () => {
 		}
 	});
 
-	it("uses an exclusive end for the previous window of a rolling period", async () => {
-		const now = new Date("2026-12-26T15:30:00.000Z");
-		jest.useFakeTimers().setSystemTime(now);
+	it("uses the local day at 20:30 in Mexico City (already the next day in UTC)", async () => {
+		await service.findAllByProfile("p1", {
+			includeInfo: true,
+			period: "day",
+			timeZone: MX,
+			now: new Date("2026-12-31T02:30:00.000Z"),
+		});
 
-		await service.findAllByProfile("p1", { includeInfo: true, period: "week" });
-
+		const listWhere: Where = prisma.transaction.findMany.mock.calls[0][0].where;
+		expect(dateOf(listWhere)).toEqual({
+			gte: new Date("2026-12-30T00:00:00.000Z"),
+			lte: new Date("2026-12-30T23:59:59.999Z"),
+		});
 		const groupDates = prisma.transaction.groupBy.mock.calls.map(([{ where }]) => dateOf(where));
 		expect(groupDates[1]).toEqual({
-			gte: new Date("2026-12-12T15:30:00.000Z"),
-			lt: new Date("2026-12-19T15:30:00.000Z"),
+			gte: new Date("2026-12-29T00:00:00.000Z"),
+			lte: new Date("2026-12-29T23:59:59.999Z"),
 		});
 	});
 
+	it("compares a rolling week with the 7 calendar days before it", async () => {
+		await service.findAllByProfile("p1", {
+			includeInfo: true,
+			period: "week",
+			timeZone: MX,
+			now: new Date("2026-12-26T15:30:00.000Z"),
+		});
+
+		const groupDates = prisma.transaction.groupBy.mock.calls.map(([{ where }]) => dateOf(where));
+		expect(groupDates).toEqual([
+			{
+				gte: new Date("2026-12-20T00:00:00.000Z"),
+				lte: new Date("2026-12-26T23:59:59.999Z"),
+			},
+			{
+				gte: new Date("2026-12-13T00:00:00.000Z"),
+				lte: new Date("2026-12-19T23:59:59.999Z"),
+			},
+		]);
+	});
+
 	it("returns null changes when the previous values are 0", async () => {
-		jest.useFakeTimers().setSystemTime(new Date("2026-12-26T15:30:00.000Z"));
 		const currentFrom = new Date("2026-07-01T00:00:00.000Z");
 		mockSums({ INCOME: 100, EXPENSE: 40 }, {}, currentFrom);
 
 		const result = await service.findAllByProfile("p1", {
 			includeInfo: true,
 			from: currentFrom,
-			to: new Date("2026-07-31T00:00:00.000Z"),
+			to: new Date("2026-07-31T23:59:59.999Z"),
+			timeZone: MX,
+			now: new Date("2026-12-26T15:30:00.000Z"),
 		});
 
 		expect(result.info?.comparison).toMatchObject({
-			from: new Date("2026-06-01T00:00:00.000Z"),
-			to: currentFrom,
+			from: new Date("2026-05-31T00:00:00.000Z"),
+			to: new Date("2026-06-30T23:59:59.999Z"),
 			totalIncome: 0,
 			totalExpenses: 0,
 			netFlow: 0,

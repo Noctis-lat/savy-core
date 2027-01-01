@@ -84,7 +84,12 @@ export class BanksController {
 		@Query() query: QueryIncomeVsExpensesDto,
 		@CurrentUser() profile: Profile,
 	) {
-		return this.banksService.getIncomeVsExpenses(id, profile.id, query.period ?? "month");
+		return this.banksService.getIncomeVsExpenses(
+			id,
+			profile.id,
+			query.period ?? "month",
+			profile.timezone,
+		);
 	}
 
 	@Get(":id/accounts")
