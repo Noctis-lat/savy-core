@@ -1520,6 +1520,35 @@ describe("TransactionsService — PAYMENT application to statement", () => {
 			expect(tx.transaction.create).toHaveBeenCalled();
 		});
 
+		const payment = {
+			accountId: "acc-debit",
+			destinationAccountId: "acc-credit",
+			type: "PAYMENT" as TxType,
+			amount: 600,
+		} as unknown as CreateTransactionDto;
+
+		it("dates a payment sent without date on the local calendar day", async () => {
+			await service.create("p1", payment, "America/Mexico_City", NOW);
+
+			// Nov 9 23:00 in Mexico City is Nov 10 in UTC: stored on Nov 9
+			expect(tx.transaction.create.mock.calls[0][0].data.date).toEqual(
+				new Date("2026-11-09T00:00:00.000Z"),
+			);
+		});
+
+		it("accepts a payment without date early in the day in Tokyo", async () => {
+			// Nov 10 07:00 in Tokyo: the stored day start (Nov 10 00:00Z) is after now
+			const tokyoNow = new Date("2026-11-09T22:00:00.000Z");
+			Date.now = jest.fn(() => tokyoNow.getTime());
+			tx.profile.findFirst.mockResolvedValue({ timezone: "Asia/Tokyo" });
+
+			await service.create("p1", payment, "Asia/Tokyo", tokyoNow);
+
+			expect(tx.transaction.create.mock.calls[0][0].data.date).toEqual(
+				new Date("2026-11-10T00:00:00.000Z"),
+			);
+		});
+
 		it("rejects a payment dated tomorrow with 400, before anything is written", async () => {
 			await expect(create({ date: TOMORROW })).rejects.toThrow(
 				new BadRequestException(

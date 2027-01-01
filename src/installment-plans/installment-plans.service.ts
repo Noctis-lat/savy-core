@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { remainingPrincipal } from "../card-statements/financed-principal.util";
 import { StatementGenerationService } from "../card-statements/statement-generation.service";
+import { localToday, resolveTimeZone, toUtcDayStart } from "../common/utils/timezone.util";
 import type { InstallmentPlan, Transaction } from "../generated/prisma/client";
 import { Prisma } from "../generated/prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
@@ -136,6 +137,7 @@ export class InstallmentPlansService {
 		planId: string,
 		profileId: string,
 		dto: CreateInstallmentPlanRefundDto,
+		timeZone?: string,
 	): Promise<InstallmentPlanRefundResponseDto> {
 		return this.prisma.$transaction(async (tx) => {
 			const card = await this.syncCard(tx, cardId, profileId);
@@ -155,8 +157,13 @@ export class InstallmentPlansService {
 			}
 
 			const now = new Date(Date.now());
-			const date = dto.date ? new Date(dto.date) : now;
-			await this.assertRefundDate(tx, card.id, plan, date, now);
+			let date: Date;
+			if (dto.date) {
+				date = new Date(dto.date);
+				await this.assertRefundDate(tx, card.id, plan, date, now);
+			} else {
+				date = await this.defaultRefundDate(tx, card.id, plan, resolveTimeZone(timeZone), now);
+			}
 
 			const purchaseAmount = new Decimal(plan.transaction.amount);
 			const amount = new Decimal(dto.amount);
@@ -190,9 +197,11 @@ export class InstallmentPlansService {
 			const refunds = [...plan.refunds, { amount, date }];
 			let current: PlanWithPurchase = { ...plan, refunds };
 			if (refundedBefore.add(amount).gte(purchaseAmount)) {
+				// A refund sent without a date cancels at the real instant, not its calendar day
+				const refundedAt = dto.date ? date : now;
 				const cancelledAt = refunds.reduce(
 					(latest, r) => (r.date > latest ? r.date : latest),
-					date,
+					refundedAt,
 				);
 				current = await tx.installmentPlan.update({
 					where: { id: plan.id },
@@ -209,6 +218,30 @@ export class InstallmentPlansService {
 	 * A refund lands in the open period: after the last generated cut (frozen
 	 * statements never change), not after now and not before the purchase.
 	 */
+	/**
+	 * Date of a refund sent without one: the local today in the profile timezone,
+	 * stored as `D 00:00:00.000Z` (calendar-day rule). Falls back to `now` when that
+	 * day start breaks a refund rule: it is after `now` (zones ahead of UTC early in
+	 * the day), before a purchase made earlier today, or on a cut that closed today.
+	 */
+	private async defaultRefundDate(
+		tx: Prisma.TransactionClient,
+		cardId: string,
+		plan: PlanWithPurchase,
+		timeZone: string,
+		now: Date,
+	): Promise<Date> {
+		const dayStart = toUtcDayStart(localToday(timeZone, now));
+		try {
+			await this.assertRefundDate(tx, cardId, plan, dayStart, now);
+			return dayStart;
+		} catch (error) {
+			if (!(error instanceof BadRequestException)) throw error;
+		}
+		await this.assertRefundDate(tx, cardId, plan, now, now);
+		return now;
+	}
+
 	private async assertRefundDate(
 		tx: Prisma.TransactionClient,
 		cardId: string,

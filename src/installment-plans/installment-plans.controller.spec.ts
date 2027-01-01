@@ -11,7 +11,7 @@ describe("InstallmentPlansController", () => {
 		cancelPayoff: jest.Mock;
 		recordRefund: jest.Mock;
 	};
-	const profile = { id: "profile-1" } as Profile;
+	const profile = { id: "profile-1", timezone: "America/Mexico_City" } as Profile;
 
 	beforeEach(async () => {
 		service = {
@@ -47,6 +47,12 @@ describe("InstallmentPlansController", () => {
 	it("records a refund of a plan of the card", async () => {
 		const dto = { amount: 500, description: "Partial refund" };
 		await controller.recordRefund("card-1", "plan-1", dto, profile);
-		expect(service.recordRefund).toHaveBeenCalledWith("card-1", "plan-1", "profile-1", dto);
+		expect(service.recordRefund).toHaveBeenCalledWith(
+			"card-1",
+			"plan-1",
+			"profile-1",
+			dto,
+			profile.timezone,
+		);
 	});
 });
