@@ -2,6 +2,14 @@ import { BadRequestException, Injectable, NotFoundException } from "@nestjs/comm
 import { toAnnualAmount, toMonthlyAmount } from "../common/utils/frequency.util";
 import { roundMoney } from "../common/utils/money.util";
 import {
+	addLocalDays,
+	compareLocalDates,
+	type LocalDate,
+	localToday,
+	resolveTimeZone,
+	utcCalendarDay,
+} from "../common/utils/timezone.util";
+import {
 	Prisma,
 	type RecurringExpense,
 	type RecurringExpenseFrequency,
@@ -15,6 +23,12 @@ import type {
 	UpdateRecurringByTypeDto,
 	UpdateRecurringExpenseDto,
 } from "./dto/recurring-expense.dto";
+
+/** How far back (in days) a price change is still reported by the summary. */
+export const PRICE_CHANGE_LOOKBACK_DAYS = 90;
+
+/** Most recent charges of each recurring expense inspected to detect a price change. */
+export const PRICE_CHANGE_SAMPLE_SIZE = 6;
 
 /** Order in which the summary lists the recurring expense types. */
 const SUMMARY_TYPES: RecurringExpenseType[] = ["SUBSCRIPTION", "SERVICE", "UNCLASSIFIED"];
@@ -66,6 +80,13 @@ function toCents(value: number): number {
 	return roundMoney(value).toNumber() || 0;
 }
 
+/** `yyyy-MM-dd` of a calendar date. */
+function formatLocalDate(date: LocalDate): string {
+	const month = String(date.month).padStart(2, "0");
+	const day = String(date.day).padStart(2, "0");
+	return `${date.year}-${month}-${day}`;
+}
+
 @Injectable()
 export class RecurringExpensesService {
 	constructor(
@@ -79,7 +100,7 @@ export class RecurringExpensesService {
 	 */
 	async getSummary(
 		profile: { id: string; timezone?: string | null },
-		_now: Date = new Date(),
+		now: Date = new Date(),
 	): Promise<RecurringExpensesSummary> {
 		const [expenses, estimatedMonthlyIncome] = await Promise.all([
 			this.prisma.recurringExpense.findMany({
@@ -131,7 +152,79 @@ export class RecurringExpensesService {
 						.toDecimalPlaces(4)
 						.toNumber() || 0;
 
-		return { byType, total, estimatedMonthlyIncome, incomeShare, priceChanges: [] };
+		const priceChanges = await this.detectPriceChanges(expenses, profile.timezone, now);
+
+		return { byType, total, estimatedMonthlyIncome, incomeShare, priceChanges };
+	}
+
+	/**
+	 * Most recent price change of each expense, read from its generated EXPENSE charges:
+	 * the newest consecutive pair of charges (among the last PRICE_CHANGE_SAMPLE_SIZE)
+	 * with different amounts. Only changes within PRICE_CHANGE_LOOKBACK_DAYS of the
+	 * profile's local today are reported, newest first.
+	 */
+	private async detectPriceChanges(
+		expenses: { id: string; name: string; type: RecurringExpenseType }[],
+		timezone: string | null | undefined,
+		now: Date,
+	): Promise<RecurringExpensePriceChange[]> {
+		if (expenses.length === 0) return [];
+
+		const charges = await this.prisma.transaction.findMany({
+			where: { recurringExpenseId: { in: expenses.map((e) => e.id) }, type: "EXPENSE" },
+			select: { recurringExpenseId: true, amount: true, date: true },
+			orderBy: { date: "desc" },
+		});
+
+		const samples = new Map<string, { amount: Prisma.Decimal; date: Date }[]>();
+		for (const charge of charges) {
+			if (!charge.recurringExpenseId) continue;
+			const sample = samples.get(charge.recurringExpenseId) ?? [];
+			if (sample.length < PRICE_CHANGE_SAMPLE_SIZE) {
+				sample.push({ amount: new Prisma.Decimal(charge.amount), date: charge.date });
+				samples.set(charge.recurringExpenseId, sample);
+			}
+		}
+
+		const cutoff = addLocalDays(
+			localToday(resolveTimeZone(timezone), now),
+			-PRICE_CHANGE_LOOKBACK_DAYS,
+		);
+		const changes: { day: LocalDate; change: RecurringExpensePriceChange }[] = [];
+		for (const expense of expenses) {
+			const sample = samples.get(expense.id) ?? [];
+			for (let i = 0; i < sample.length - 1; i++) {
+				const current = sample[i];
+				const previous = sample[i + 1];
+				if (current.amount.equals(previous.amount)) continue;
+
+				const day = utcCalendarDay(current.date);
+				if (compareLocalDates(day, cutoff) >= 0 && !previous.amount.isZero()) {
+					changes.push({
+						day,
+						change: {
+							recurringExpenseId: expense.id,
+							name: expense.name,
+							type: expense.type,
+							previousAmount: previous.amount.toNumber(),
+							newAmount: current.amount.toNumber(),
+							changedOn: formatLocalDate(day),
+							percentChange:
+								current.amount
+									.minus(previous.amount)
+									.div(previous.amount)
+									.times(100)
+									.toDecimalPlaces(1)
+									.toNumber() || 0,
+							direction: current.amount.greaterThan(previous.amount) ? "UP" : "DOWN",
+						},
+					});
+				}
+				break;
+			}
+		}
+
+		return changes.sort((a, b) => compareLocalDates(b.day, a.day)).map(({ change }) => change);
 	}
 
 	async findAllByProfile(
